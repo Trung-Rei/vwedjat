@@ -48,7 +48,7 @@ build/cpu-debug/bin/vwedjat inspect <model.gguf>   # detection, hparams, pipelin
 - hparams are `Key{"gguf.key", "config.json.path"}` constants in `<name>.cpp`. For a format
   we define (CosyVoice3), those keys and the tensor names are the contract the converter
   must write.
-- Weights: the model declares every tensor with `WeightLoader::require` / `optional` and
+- Weights: the model declares every tensor with `ModelLoader::require` / `optional` and
   the shape its hparams imply, in ggml order (innermost first: PyTorch `[out, in]` is
   `{in, out}`). `load()` refuses missing, mis-shaped, truncated and unused tensors; do not
   weaken these checks to make a file load. Use `ignore_prefix` only for tensors the model
