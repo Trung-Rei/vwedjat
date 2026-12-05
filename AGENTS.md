@@ -100,5 +100,5 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **`asr.rnnt.prompt_dictionary`** holds `"lang:id"` aliases (`en-US:0`, `en:0`,
   `auto:101`), 121 entries for 128 prompt ids; it is not one language per id.
 - **`preprocessor.fb`** is only written when the converter had librosa; NVIDIA's file has it.
-- **Safetensors shapes** are outermost-first; `ModelFile` reverses them to ggml order. The
+- **Safetensors shapes** are outermost-first; `SafetensorsLoader` reverses them to ggml order. The
   bytes need no change.
