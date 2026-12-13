@@ -21,6 +21,8 @@
 
 #include "pipeline/messages.hpp"
 
+#include <vwedjat/metrics.hpp>
+
 #include <atomic>
 #include <deque>
 #include <map>
@@ -36,7 +38,8 @@ class Coordinator;
 
 class Stage {
 public:
-    Stage(const StageConfig & config, std::unique_ptr<ModelRunner> model_runner, Coordinator & coordinator);
+    Stage(const StageConfig & config, std::unique_ptr<ModelRunner> model_runner, Coordinator & coordinator,
+          const std::string & model_name);
     ~Stage(); // stop()
 
     const std::string & name() const { return config_.name; }
@@ -65,6 +68,7 @@ private:
     };
 
     StageConfig                    config_;
+    std::string                    model_name_;
     std::unique_ptr<Scheduler>     scheduler_;
     std::unique_ptr<ModelRunner>   model_runner_;
     Coordinator &                  coordinator_;
@@ -79,6 +83,13 @@ private:
     std::map<RequestId, std::string> request_of_; // scheduler id -> request id
     std::map<RequestId, StagePayload> input_;     // received, not scheduled yet
     std::deque<std::pair<std::string, Waiting>> waiting_queue_; // arrival order
+
+    // vwedjat_stage_* series of this stage
+    metrics::Histogram & batch_latency_;
+    metrics::Histogram & batch_size_;
+    metrics::Counter &   busy_;
+    metrics::Gauge &     running_reqs_;
+    metrics::Gauge &     queue_reqs_;
 
     // aborted request ids, so input that was already on its way is dropped
     std::set<std::string>   aborted_;

@@ -9,10 +9,13 @@
 // Thread-safe: client threads call submit / append / recv / abort; stage threads
 // call handle_stream / handle_completion.
 
+#include <vwedjat/metrics.hpp>
+#include <vwedjat/model.hpp>
 #include <vwedjat/proto.hpp>
 
 #include "pipeline/messages.hpp"
 
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -28,6 +31,8 @@ class Stage;
 
 class Coordinator {
 public:
+    explicit Coordinator(const Model & model); // labels the request metrics
+
     void register_stage(Stage * stage); // the first one is the entry stage
 
     // a new request; more input follows through append() unless input_done
@@ -45,15 +50,35 @@ public:
     void fail_pending_requests(const std::string & error); // e.g. the pipeline stops
 
 private:
+    using Clock = std::chrono::steady_clock;
+
     struct RequestInfo {
         RequestState            state = RequestState::Pending;
         std::deque<StreamItem>  items; // not received yet
         std::condition_variable cv;
+        Clock::time_point       submitted;
+        Clock::time_point       input_closed;  // valid once input_done
+        bool                    input_done = false;
+        bool                    has_output = false;
     };
+
+    // vwedjat_* request series of this model
+    struct Metrics {
+        explicit Metrics(const std::string & model);
+        metrics::Counter &   requests, & failed, & aborted;
+        metrics::Gauge &     active;
+        metrics::Histogram & e2e, & first_output, & final_output;
+        metrics::Counter &   audio_in, & audio_out, & text_in, & text_out;
+    };
+
+    void count_input(RequestInfo & info, const StagePayload & data, bool input_done);
+    void count_end(const RequestInfo & info, RequestState state); // with the final state set
 
     // with mu_ held: end the request, abort it in every stage
     void end(RequestInfo & info, const std::string & request_id, RequestState state, const std::string & error);
 
+    double                                              sample_rate_;
+    Metrics                                             metrics_;
     std::mutex                                          mu_;
     std::vector<Stage *>                                stages_;
     std::map<std::string, std::shared_ptr<RequestInfo>> requests_;
