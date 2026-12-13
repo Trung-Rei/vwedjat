@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" width="128" alt="vwedjat logo: the wedjat eye over a V">
+  </picture>
+</p>
+
 # vwedjat
 
 Speech models on [ggml](https://github.com/ggml-org/ggml), in C++17, behind an
@@ -92,10 +99,6 @@ serve several models; `--format`, `--quant` and `--served-model-name` apply to t
 | `GET /metrics` | Prometheus, with `--enable-metrics` |
 | `GET /docs`, `GET /openapi.json` | Swagger UI to try the API from a browser, and its OpenAPI description |
 
-![The web UI at /: a WAV file transcribed by Nemotron, with the time to the first text and the real-time factor](docs/images/webui.png)
-
-![Swagger UI at /docs: upload a WAV file to /v1/audio/transcriptions and run it](docs/images/swagger.png)
-
 ```sh
 curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true
 ```
@@ -128,7 +131,6 @@ cd examples/monitoring && docker compose up -d     # Grafana at http://localhost
 The [dashboard](examples/monitoring) shows requests, latency, throughput and each
 stage's batches.
 
-![The vwedjat Grafana dashboard with Nemotron ASR on an Apple M5: requests, latency percentiles, throughput, stage batches and slots](docs/images/grafana.png)
  The metrics are listed in [docs/development.md](docs/development.md#metrics).
 
 ### Run on a rented GPU
