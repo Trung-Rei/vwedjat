@@ -148,7 +148,7 @@ def main():
         f.write("\n")
     shutil.copyfile(args.bpe_model, os.path.join(args.out, "bpe.model"))
     with open(os.path.join(args.out, "README.md"), "w") as f:
-        f.write(model_card(config, len(weights), dropped))
+        f.write(model_card(config, len(weights), sum(v.numel() for v in weights.values()), dropped))
 
     # the written weights read back equal to the checkpoint's, tensor by tensor
     back = load_file(weights_path)
@@ -160,32 +160,53 @@ def main():
           f"dropped {len(dropped)} training-only tensors; verified")
 
 
-def model_card(config, n_tensors, dropped):
+def model_card(config, n_tensors, n_params, dropped):
     src = config["source"]["repo"]
     enc = config["encoder"]
+    dec = config["decoder"]
+    fb = config["fbank"]
+    training_only = ", ".join(f"`{k}`" for k in sorted(set(k.split(".")[0] for k in dropped)))
     return f"""---
 license: apache-2.0
 language: en
-library_name: vwedjat
 pipeline_tag: automatic-speech-recognition
-tags: [zipformer, transducer, streaming, icefall, k2]
+tags: [zipformer, transducer, rnnt, streaming, icefall, k2, safetensors]
 ---
 
-# Streaming Zipformer transducer (English, LibriSpeech), safetensors
+# Streaming Zipformer transducer (English)
 
-The causal (streaming) Zipformer transducer of [{src}](https://huggingface.co/{src}),
-trained by the k2-fsa / icefall team on LibriSpeech (960 h), converted for
-[vwedjat](https://github.com/dotieuthien/vwedjat): `model.safetensors` (float32, {n_tensors} tensors named
-as in icefall) and `config.json` (architecture, fbank, streaming settings, the {config['decoder']['vocab_size']}
-BPE tokens).
+Causal Zipformer transducer for streaming speech recognition,
+trained by the k2-fsa / icefall team on LibriSpeech (960 h).
 
-- Streaming: chunks of {enc['chunk_size']} encoder frames (320 ms), {enc['left_context_frames']} frames of left context.
-- Weights are the checkpoint's, unchanged; {len(dropped)} tensors used only in training
-  ({', '.join(sorted(set(k.split('.')[0] for k in dropped)))}) are left out.
-- Converted with `tools/convert/zipformer_to_safetensors.py` of vwedjat; `config.json` records the
-  checkpoint's sha256.
+Original checkpoint: [{src}](https://huggingface.co/{src})
 
-License: Apache-2.0, as the original checkpoint.
+## Model
+
+| | |
+|---|---|
+| Architecture | Zipformer2 encoder, stateless decoder, joiner (RNN-T) |
+| Parameters | {n_params / 1e6:.1f} M |
+| Input | {fb['num_mel_bins']}-dim Kaldi fbank, {config['sample_rate'] // 1000} kHz |
+| Output | {dec['vocab_size']} BPE tokens |
+| Streaming | chunks of {enc['chunk_size']} encoder frames (320 ms), {enc['left_context_frames']} frames of left context |
+
+## Files
+
+| File | |
+|---|---|
+| `model.safetensors` | weights, float32, {n_tensors} tensors with their original names |
+| `config.json` | architecture, fbank and streaming settings, tokens |
+| `bpe.model` | SentencePiece model |
+
+## Notes
+
+- The weights are the original checkpoint's, unchanged.
+- Tensors used only in training ({training_only}) are left out.
+- `config.json` records the sha256 of the original checkpoint.
+
+## License
+
+Apache-2.0, as the original checkpoint.
 """
 
 
