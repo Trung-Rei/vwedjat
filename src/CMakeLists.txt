@@ -49,6 +49,7 @@ if (VWEDJAT_BUILD_SERVER)
     add_library(vwedjat_serve STATIC
         serve/launcher.cpp
         serve/openai_api.cpp
+        serve/openapi.cpp
         serve/protocol.cpp
         serve/audio.cpp
     )

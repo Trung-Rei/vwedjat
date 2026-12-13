@@ -78,6 +78,7 @@ serve several models.
 | `POST /v1/audio/speech` | JSON `input`, `model`, `voice`, `response_format` (`wav`, `pcm`), `stream` |
 | `GET /v1/models`, `GET /model_info`, `GET /health` | |
 | `GET /metrics` | Prometheus, with `--enable-metrics` |
+| `GET /docs`, `GET /openapi.json` | Swagger UI to try the API from a browser, and its OpenAPI description |
 
 ```sh
 curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true

@@ -1,6 +1,7 @@
 #include "serve/openai_api.hpp"
 
 #include "serve/audio.hpp"
+#include "serve/openapi.hpp"
 #include "serve/protocol.hpp"
 
 #include <vwedjat/metrics.hpp>
@@ -230,6 +231,12 @@ void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool e
     });
     app.Post("/v1/audio/speech", [&models](const httplib::Request & req, httplib::Response & res) {
         speech(models, req, res);
+    });
+    app.Get("/openapi.json", [&models, enable_metrics](const httplib::Request &, httplib::Response & res) {
+        send_json(res, openapi_spec(models, enable_metrics));
+    });
+    app.Get("/docs", [](const httplib::Request &, httplib::Response & res) {
+        res.set_content(swagger_page(), "text/html; charset=utf-8");
     });
     if (enable_metrics) {
         app.Get("/metrics", [](const httplib::Request &, httplib::Response & res) {

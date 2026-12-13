@@ -22,6 +22,11 @@ if (TARGET vwedjat_serve) # server-side code: WAV
     target_link_libraries(test_audio PRIVATE vwedjat_serve) # carries vwedjat
     target_include_directories(test_audio PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME test_audio COMMAND test_audio)
+
+    add_executable(test_openapi test_openapi.cpp)
+    target_link_libraries(test_openapi PRIVATE vwedjat_serve nlohmann_json::nlohmann_json)
+    target_include_directories(test_openapi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_test(NAME test_openapi COMMAND test_openapi)
 endif()
 
 if (TARGET vwedjat-bin)
