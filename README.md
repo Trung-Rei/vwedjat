@@ -78,6 +78,9 @@ serve several models.
 | `POST /v1/audio/speech` | JSON `input`, `model`, `voice`, `response_format` (`wav`, `pcm`), `stream` |
 | `GET /v1/models`, `GET /model_info`, `GET /health` | |
 | `GET /metrics` | Prometheus, with `--enable-metrics` |
+| `GET /docs`, `GET /openapi.json` | Swagger UI to try the API from a browser, and its OpenAPI description |
+
+![Swagger UI at /docs: upload a WAV file to /v1/audio/transcriptions and run it](docs/images/swagger.png)
 
 ```sh
 curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true
@@ -109,7 +112,10 @@ cd examples/monitoring && docker compose up -d     # Grafana at http://localhost
 ```
 
 The [dashboard](examples/monitoring) shows requests, latency, throughput and each
-stage's batches. The metrics are listed in [docs/development.md](docs/development.md#metrics).
+stage's batches.
+
+![The vwedjat Grafana dashboard with Nemotron ASR on an Apple M5: requests, latency percentiles, throughput, stage batches and slots](docs/images/grafana.png)
+ The metrics are listed in [docs/development.md](docs/development.md#metrics).
 
 ### Run on a rented GPU
 

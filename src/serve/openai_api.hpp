@@ -8,6 +8,7 @@
 //   POST /v1/audio/transcriptions
 //   POST /v1/audio/speech
 //   GET  /metrics                    (with enable_metrics)
+//   GET  /openapi.json, GET /docs    OpenAPI description, Swagger UI
 
 #include <vwedjat/client.hpp>
 #include <vwedjat/model.hpp>

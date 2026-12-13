@@ -15,10 +15,9 @@ docker compose up -d
 - Grafana: http://localhost:3000 (anonymous viewer; `admin` / `admin` to edit)
 - Prometheus: http://localhost:9090
 
-Both containers use the host network, so Prometheus reaches the server at
-`127.0.0.1:8080`. For another address or port, edit `prometheus.yaml`. Docker Desktop
-(macOS, Windows) needs host networking enabled in its settings, or replace
-`127.0.0.1` with `host.docker.internal` and publish the ports instead.
+Prometheus scrapes the server on this machine at `host.docker.internal:8080` (Docker
+Desktop on macOS and Windows, and Docker on Linux through `host-gateway`). For another
+address or port, edit `prometheus.yaml`.
 
 ## Files
 

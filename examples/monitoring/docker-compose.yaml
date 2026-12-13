@@ -1,9 +1,13 @@
-# Prometheus (scrapes vwedjat's /metrics) and Grafana (the vwedjat dashboard), on the host network.
+# Prometheus (scrapes vwedjat's /metrics on the host) and Grafana (the vwedjat dashboard).
+# Works with Docker Desktop (macOS, Windows) and Docker on Linux.
 services:
   prometheus:
     image: prom/prometheus:v2.55.1
     container_name: vwedjat-prometheus
-    network_mode: host
+    ports:
+      - "9090:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # the host, also on Linux
     volumes:
       - ./prometheus.yaml:/etc/prometheus/prometheus.yml
     command:
@@ -13,7 +17,8 @@ services:
   grafana:
     image: grafana/grafana:11.6.0
     container_name: vwedjat-grafana
-    network_mode: host
+    ports:
+      - "3000:3000"
     volumes:
       - ./grafana/datasources:/etc/grafana/provisioning/datasources
       - ./grafana/dashboards/config:/etc/grafana/provisioning/dashboards
