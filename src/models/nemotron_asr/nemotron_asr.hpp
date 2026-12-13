@@ -1,60 +1,79 @@
 #pragma once
 
 // Nemotron 3.5 ASR internals, shared by the files of this folder:
-//   nemotron_asr.cpp  hparams, weights, pipeline, stage runner (glue)
+//   nemotron_asr.cpp  hparams, weights, pipeline, stage runner (glue, streaming geometry)
+//   features.cpp      log-mel front end (CPU)
 //   encoder.cpp       cache-aware FastConformer
 //   decoder.cpp       RNNT predictor + joint, greedy decode, detokenize
 
 #include <vwedjat/model_runner.hpp>
 
+#include <ggml-backend.h>
 #include <ggml.h>
 
 #include <cstdint>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vwedjat {
 
+class GraphRunner;
 class ModelLoader;
 
 namespace nemotron_asr {
 
 struct Params {
     // audio front end
-    uint32_t sample_rate   = 0;
-    uint32_t n_mels        = 0;
-    uint32_t n_fft         = 0;
-    uint32_t hop_length    = 0;     // samples per mel frame (window_stride * sample_rate)
-    uint32_t win_length    = 0;     // samples per STFT window (window_size * sample_rate)
-    float    preemph       = 0.0f;
-    float    dither        = 0.0f;
+    uint32_t sample_rate    = 0;
+    uint32_t n_mels         = 0;
+    uint32_t n_fft          = 0;
+    uint32_t hop_length     = 0;     // samples per mel frame (window_stride * sample_rate)
+    uint32_t win_length     = 0;     // samples per STFT window (window_size * sample_rate)
+    float    preemph        = 0.0f;
+    float    dither         = 0.0f;  // training only; streaming inference adds none
+    float    log_zero_guard = 0.0f;  // log(mel + guard)
+    bool     hann_periodic  = false; // false: symmetric Hann, as torch.hann_window(periodic=False)
 
     // encoder
-    uint32_t n_layer       = 0;
-    uint32_t n_embd        = 0;     // d_model
-    uint32_t n_head        = 0;
-    uint32_t n_ff          = 0;     // d_ff
-    uint32_t conv_kernel   = 0;     // depthwise conv of the conformer conv module
-    uint32_t subsampling   = 1;
-    uint32_t sub_channels  = 0;     // channels of the subsampling convs
-    uint32_t pos_emb_max   = 0;     // relative positions: 2 * pos_emb_max - 1
-    uint32_t left_context  = 0;     // encoder frames of attention cache
-    uint32_t right_context = 0;     // encoder frames of lookahead
+    uint32_t n_layer        = 0;
+    uint32_t n_embd         = 0;     // d_model
+    uint32_t n_head         = 0;
+    uint32_t n_ff           = 0;     // d_ff
+    uint32_t conv_kernel    = 0;     // depthwise conv of the conformer conv module
+    uint32_t subsampling    = 1;
+    uint32_t sub_channels   = 0;     // channels of the subsampling convs
+    uint32_t pos_emb_max    = 0;     // relative positions: 2 * pos_emb_max - 1
+    uint32_t left_context   = 0;     // encoder frames of attention cache
+    uint32_t right_context  = 0;     // encoder frames of lookahead
+    bool     xscaling       = false; // scale the subsampled input by sqrt(d_model)
+
+    // NeMo's cache-aware streaming geometry (CacheAwareStreamingConfig), fixed by the
+    // subsampling: a chunk after the first re-reads `pre_encode_cache` mel frames of the
+    // previous one and drops the `drop_extra` encoder frames they produce.
+    uint32_t pre_encode_cache = 9;
+    uint32_t drop_extra       = 2;
 
     // RNNT decoder
-    uint32_t vocab_size    = 0;     // text pieces + blank
-    uint32_t blank_id      = 0;
-    uint32_t pred_embd     = 0;
-    uint32_t pred_hidden   = 0;
-    uint32_t pred_layers   = 0;
-    uint32_t joint_dim     = 0;
-    uint32_t max_symbols   = 0;     // per encoder frame
-    uint32_t n_prompts     = 0;     // language prompts
+    uint32_t vocab_size     = 0;     // text pieces + blank
+    uint32_t blank_id       = 0;
+    uint32_t pred_embd      = 0;
+    uint32_t pred_hidden    = 0;
+    uint32_t pred_layers    = 0;
+    uint32_t joint_dim      = 0;
+    uint32_t max_symbols    = 0;     // per encoder frame
+    uint32_t n_prompts      = 0;     // language prompts
 
-    // mel frames per streaming step: (right context + 1) encoder frames
-    int64_t chunk_frames() const { return int64_t(right_context + 1) * subsampling; }
+    // encoder frames per streaming step
+    int64_t chunk_enc() const { return int64_t(right_context) + 1; }
+    // new mel frames per streaming step: (right context + 1) encoder frames
+    int64_t chunk_frames() const { return chunk_enc() * subsampling; }
     // the same in PCM samples, the unit of the asr stage
     int64_t chunk_samples() const { return chunk_frames() * hop_length; }
+    // mel frames the encoder reads per step: the causal first chunk, then overlap + new frames
+    int64_t first_chunk_mel() const { return 1 + int64_t(subsampling) * right_context; }
+    int64_t chunk_mel() const { return pre_encode_cache + chunk_frames(); }
     // mel bins left after the subsampling convs (stride 2 each, causal padding)
     int64_t sub_bins() const;
 };
@@ -96,47 +115,104 @@ struct DecoderWeights {
     static DecoderWeights declare(ModelLoader & ml, const Params & p);
 };
 
-// Everything the runners share, owned by the model.
+// Everything the runners share, owned by the model. Read-only once loaded.
 struct Shared {
-    Params                   p;
-    EncoderWeights           enc;
-    DecoderWeights           dec;
-    std::vector<float>       mel_fb;       // [n_fft / 2 + 1, n_mels], on the CPU
-    std::vector<std::string> vocab;        // SentencePiece pieces, without blank
-    std::vector<std::string> prompts;      // language of each prompt id
+    Params                         p;
+    ggml_backend_dev_t             device = nullptr; // where the weights are; null without weights
+    EncoderWeights                 enc;
+    DecoderWeights                 dec;
+    std::vector<float>             mel_fb;     // [n_fft / 2 + 1, n_mels], on the CPU
+    std::vector<std::string>       vocab;      // SentencePiece pieces, without blank
+    std::map<std::string, int32_t> prompt_ids; // "en-US" -> prompt id, from "lang:id" entries
 };
 
-// Cache-aware FastConformer: one chunk per item, attention / conv caches per slot.
+// Log-mel spectrogram on the CPU, as NeMo's FilterbankFeatures without normalization:
+// pre-emphasis, centered STFT (n_fft / 2 zeros each side), Hann window centered in
+// n_fft, power spectrum, mel filterbank, log(x + guard).
+class Features {
+public:
+    explicit Features(const Shared & s);
+
+    // Frames of audio[0, n), n_mels floats each, appended to `out`. pad_left: the
+    // stream starts here (n_fft / 2 zeros in front); otherwise audio[0, n_fft / 2)
+    // is the left context of the first frame. Returns the number of frames.
+    int compute(const float * audio, size_t n, bool pad_left, std::vector<float> & out) const;
+
+private:
+    const Params &                    p_;
+    const std::vector<float> &        fb_;     // [n_mels][n_bins]
+    std::vector<float>                window_; // [win_length]
+    std::vector<std::pair<int, int>>  swaps_;  // FFT bit reversal
+    std::vector<float>                tw_re_, tw_im_;
+    std::vector<int>                  fb_begin_, fb_end_; // nonzero span of each filter
+};
+
+// Cache-aware FastConformer, one chunk of one stream per call. Keeps the attention
+// K/V and conv caches of `max_slots` streams on the device.
 class Encoder {
 public:
-    explicit Encoder(const Shared & s);
+    Encoder(const Shared & s, GraphRunner & gr, int max_slots);
+    ~Encoder();
+    Encoder(const Encoder &) = delete;
+    Encoder & operator=(const Encoder &) = delete;
 
-    // inputs[i].pcm: the new samples of item i. TODO: return encoder frames per item
-    void forward(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs);
+    // mel: n_frames frames of n_mels (first_chunk_mel() for the stream's first chunk,
+    // else chunk_mel()). cache_filled: encoder frames already in this slot's cache.
+    // prompt: language prompt id, -1 for none. out: chunk_enc() joint-projected
+    // frames of joint_dim floats.
+    void forward(int slot, const float * mel, int n_frames, int cache_filled, int prompt,
+                 std::vector<float> & out);
 
     void reset_slot(int slot); // a new stream starts in this slot
 
 private:
-    const Shared & s_;
-    // TODO: cache pool [max_slots x n_layer x ...]
+    void precompute();
+
+    const Shared &        s_;
+    GraphRunner &         gr_;
+    int                   max_slots_;
+    ggml_context *        ctx_ = nullptr;      // state tensors
+    ggml_backend_buffer_t buf_ = nullptr;      // on the weights' device
+    struct LayerState {
+        ggml_tensor * k, * v;                  // [n_embd, left_context, max_slots] projected keys / values
+        ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots] depthwise conv inputs
+        ggml_tensor * pos;                     // [head_dim, rows, n_head] linear_pos(pos_emb window), chunk-invariant
+    };
+    std::vector<LayerState> state_;
 };
 
-// RNNT predictor + joint, greedy decode over the encoder frames of each item.
+// RNNT predictor + joint, greedy decode. Predictor state per slot, on the CPU.
 class Decoder {
 public:
-    explicit Decoder(const Shared & s);
+    Decoder(const Shared & s, GraphRunner & gr, int max_slots);
 
-    // text tokens emitted for each item
-    std::vector<std::vector<int32_t>> greedy(const ScheduleBatch & batch);
+    // enc: n_frames joint-projected encoder frames. Returns the tokens to show.
+    std::vector<int32_t> greedy(int slot, const float * enc, int n_frames);
 
-    // tokens -> text, SentencePiece style ("▁" starts a word)
-    std::string detokenize(const std::vector<int32_t> & tokens) const;
+    // tokens -> text, SentencePiece style ("▁" starts a word); language tags dropped,
+    // no leading space at the start of a stream
+    std::string detokenize(int slot, const std::vector<int32_t> & tokens);
 
     void reset_slot(int slot);
 
 private:
-    const Shared & s_;
-    // TODO: predictor state per slot
+    struct Slot {
+        std::vector<float> state, next;    // [h, c] per LSTM layer: committed, after the last prediction
+        std::vector<float> pred;           // joint.pred of the last prediction
+        int32_t prev        = 0;           // last emitted token (blank at the start)
+        bool    pred_valid  = false;       // `pred` / `next` were computed from `prev` and `state`
+        bool    has_content = false;       // a word was shown (punctuation can follow)
+        bool    last_punct  = false;       // the last shown token was punctuation
+        bool    has_text    = false;       // text was returned (later text keeps its leading space)
+    };
+
+    void predict(Slot & st);
+    void joint_argmax(const float * enc, int n_frames, const float * pred, int32_t * ids);
+    bool show(Slot & st, int32_t token) const;
+
+    const Shared &    s_;
+    GraphRunner &     gr_;
+    std::vector<Slot> slots_;
 };
 
 } // namespace nemotron_asr
