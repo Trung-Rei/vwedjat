@@ -3,6 +3,7 @@
 //   vwedjat serve -m MODEL [-m MODEL ...] [--device D] [--host H] [--port P] [--threads N]
 //                 [--enable-metrics] [--trace FILE]
 //   vwedjat bench -m MODEL [--device D] [--streams N] [--rounds R] [--realtime] [--trace FILE] (AUDIO.wav | --text T)
+//   vwedjat transcribe -m MODEL [--device D] AUDIO.wav
 //   vwedjat inspect MODEL
 //   vwedjat devices
 
@@ -11,14 +12,19 @@
 #ifdef VWEDJAT_HAS_SERVER
 #include <vwedjat/serve.hpp>
 
+#include "serve/audio.hpp"
+
 namespace vwedjat {
 int bench(int argc, char ** argv); // bench.cpp
 }
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <exception>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -45,6 +51,8 @@ static int usage(FILE * out, int code) {
         "        --realtime                 ASR: feed the audio at its pace (default: as fast as possible)\n"
         "        --no-warmup                measure the first round too\n"
         "        --trace FILE               Chrome trace of the measured rounds\n"
+        "  transcribe -m MODEL AUDIO.wav    stream a WAV file (at the model's rate) through an ASR model\n"
+        "        --device NAME              as for serve\n"
         "  inspect MODEL                    model, hparams and pipeline of a checkpoint (no weights read)\n"
         "  devices                          ggml devices of this build\n"
         "\n"
@@ -96,6 +104,61 @@ static int serve(int argc, char ** argv) {
     }
     return launch_server(args);
 }
+
+// Feeds the file in 160 ms pieces, as a live client would, and prints the text as it comes.
+static int transcribe(int argc, char ** argv) {
+    std::string model_path, device, wav_path;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
+            return argv[++i];
+        };
+        if (a == "-m" || a == "--model") model_path = value();
+        else if (a == "--device")        device = value();
+        else if (!a.empty() && a[0] == '-') throw std::invalid_argument("unknown option " + a);
+        else if (wav_path.empty())       wav_path = a;
+        else throw std::invalid_argument("more than one audio file");
+    }
+    if (model_path.empty() || wav_path.empty()) throw std::invalid_argument("transcribe needs -m MODEL and AUDIO.wav");
+
+    std::ifstream file(wav_path, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot open " + wav_path);
+    std::stringstream bytes;
+    bytes << file.rdbuf();
+    const Audio audio = decode_wav(bytes.str());
+
+    LoadOptions opts;
+    opts.device = device;
+    const auto model = load_model(model_path, opts);
+    if (model->task() != Task::ASR) throw std::runtime_error(model_path + " is not an ASR model");
+    if (uint32_t(audio.sample_rate) != model->sample_rate()) {
+        throw std::runtime_error(wav_path + " is " + std::to_string(audio.sample_rate) + " Hz, the model takes " +
+                                 std::to_string(model->sample_rate()) + " Hz");
+    }
+    std::fprintf(stderr, "%s: %s\n", model->arch(), model->describe().c_str());
+
+    PipelineRunner runner(*model);
+    runner.start();
+    Client client(runner);
+    const std::string id = client.open_session();
+    const size_t piece = size_t(audio.sample_rate) * 160 / 1000;
+    for (size_t i = 0; i < audio.samples.size(); i += piece) {
+        StagePayload chunk;
+        chunk.pcm.assign(audio.samples.begin() + long(i),
+                         audio.samples.begin() + long(std::min(audio.samples.size(), i + piece)));
+        client.append_session(id, chunk);
+    }
+    client.close_session(id);
+    for (;;) {
+        const StreamItem item = client.recv(id);
+        if (!item.error.empty()) throw std::runtime_error(item.error);
+        std::cout << item.data.text << std::flush;
+        if (item.done) break;
+    }
+    std::cout << '\n';
+    return 0;
+}
 #endif
 
 int main(int argc, char ** argv) {
@@ -106,8 +169,9 @@ int main(int argc, char ** argv) {
 #ifdef VWEDJAT_HAS_SERVER
         if (cmd == "serve") return serve(argc, argv);
         if (cmd == "bench") return bench(argc, argv);
+        if (cmd == "transcribe") return transcribe(argc, argv);
 #else
-        if (cmd == "serve" || cmd == "bench") {
+        if (cmd == "serve" || cmd == "bench" || cmd == "transcribe") {
             std::fprintf(stderr, "error: built without the server (VWEDJAT_BUILD_SERVER=OFF)\n");
             return 1;
         }
