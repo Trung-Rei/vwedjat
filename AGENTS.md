@@ -1,8 +1,9 @@
 # Agent guide
 
-Instructions for coding agents (and a short checklist for humans). `README.md` is the
-source of truth for the layout, the runtime ("How it works") and the recipes
-("Development"); read the parts you touch rather than relying on this summary.
+Instructions for coding agents (and a short checklist for humans). `docs/development.md`
+is the source of truth for the layout, the runtime ("How it works") and the recipes
+("Add a model", "Add a scheduler"); read the parts you touch rather than relying on this
+summary. `README.md` is for users: keep it to what they need to build and run.
 
 ## Commands
 
@@ -47,7 +48,7 @@ build/cpu-debug/bin/vwedjat inspect <model.gguf>   # detection, hparams, pipelin
 
 ## Models and weights
 
-- A model lives in `src/models/<name>/`; the README's "Add a model" has the steps.
+- A model lives in `src/models/<name>/`; `docs/development.md` "Add a model" has the steps.
 - hparams are `Key{"gguf.key", "config.json.path"}` constants in `<name>.cpp`. For a format
   we define (CosyVoice3), those keys and the tensor names are the contract the converter
   must write.
