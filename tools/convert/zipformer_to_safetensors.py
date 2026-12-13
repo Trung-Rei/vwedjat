@@ -1,0 +1,193 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["torch", "safetensors", "sentencepiece", "numpy"]
+# ///
+"""Convert an icefall streaming Zipformer transducer to a vwedjat model folder.
+
+    uv run tools/convert/zipformer_to_safetensors.py \
+        --checkpoint pretrained.pt --bpe-model bpe.model --out models/zipformer-streaming-en
+
+writes
+
+    config.json        architecture, fbank and streaming settings, tokens
+    model.safetensors  the inference weights (float32), named as in icefall
+    bpe.model          the SentencePiece model, unchanged
+    README.md          model card: source and license
+
+The architecture values are icefall's zipformer/train.py defaults, which the
+reference checkpoint (Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17,
+trained with --causal 1) uses; pass --encoder-* to convert one trained with others.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+
+import torch
+from safetensors.torch import load_file, save_file
+import sentencepiece as spm
+
+# used to train the transducer, not to run it
+TRAINING_ONLY = ("simple_am_proj.", "simple_lm_proj.")
+
+
+def ints(text):
+    return [int(v) for v in text.split(",")]
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--checkpoint", required=True, help="icefall pretrained.pt ({'model': state_dict})")
+    p.add_argument("--bpe-model", required=True, help="data/lang_bpe_500/bpe.model")
+    p.add_argument("--out", required=True, help="output folder")
+    p.add_argument("--source", default="Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17",
+                   help="where the checkpoint comes from, for config.json and the model card")
+    # icefall zipformer/train.py defaults
+    p.add_argument("--num-encoder-layers", default="2,2,3,4,3,2")
+    p.add_argument("--downsampling-factor", default="1,2,4,8,4,2")
+    p.add_argument("--feedforward-dim", default="512,768,1024,1536,1024,768")
+    p.add_argument("--num-heads", default="4,4,4,8,4,4")
+    p.add_argument("--encoder-dim", default="192,256,384,512,384,256")
+    p.add_argument("--encoder-unmasked-dim", default="192,192,256,256,256,192")
+    p.add_argument("--cnn-module-kernel", default="31,31,15,15,15,31")
+    p.add_argument("--query-head-dim", type=int, default=32)
+    p.add_argument("--value-head-dim", type=int, default=12)
+    p.add_argument("--pos-head-dim", type=int, default=4)
+    p.add_argument("--pos-dim", type=int, default=48)
+    p.add_argument("--decoder-dim", type=int, default=512)
+    p.add_argument("--joiner-dim", type=int, default=512)
+    p.add_argument("--context-size", type=int, default=2)
+    # streaming settings of the release (its export.sh)
+    p.add_argument("--chunk-size", type=int, default=16, help="encoder frames per chunk, after the x2 embed")
+    p.add_argument("--left-context-frames", type=int, default=128)
+    args = p.parse_args()
+
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    state = checkpoint.get("model", checkpoint)
+    weights = {k: v.detach().to(torch.float32).contiguous() for k, v in state.items() if not k.startswith(TRAINING_ONLY)}
+    dropped = sorted(k for k in state if k.startswith(TRAINING_ONLY))
+
+    sp = spm.SentencePieceProcessor(model_file=args.bpe_model)
+    tokens = [sp.id_to_piece(i) for i in range(sp.get_piece_size())]
+
+    vocab_size, decoder_dim = weights["decoder.embedding.weight"].shape
+    if vocab_size != len(tokens):
+        raise SystemExit(f"decoder.embedding has {vocab_size} rows, bpe.model has {len(tokens)} pieces")
+    if decoder_dim != args.decoder_dim:
+        raise SystemExit(f"decoder.embedding is {decoder_dim} wide, --decoder-dim is {args.decoder_dim}")
+    if tokens[0] != "<blk>":
+        raise SystemExit(f"token 0 is {tokens[0]!r}, expected <blk> (blank)")
+
+    config = {
+        "architecture": "zipformer2-transducer",
+        "source": {
+            "repo": args.source,
+            "checkpoint": os.path.basename(args.checkpoint),
+            "sha256": sha256(args.checkpoint),
+            "license": "apache-2.0",
+        },
+        "sample_rate": 16000,
+        "fbank": {  # Kaldi fbank, as kaldifeat / kaldi-native-fbank compute it for this model
+            "num_mel_bins": 80,
+            "frame_length_ms": 25.0,
+            "frame_shift_ms": 10.0,
+            "dither": 0.0,
+            "snip_edges": False,
+            "preemph_coeff": 0.97,
+            "remove_dc_offset": True,
+            "window_type": "povey",
+            "round_to_power_of_two": True,
+            "low_freq": 20.0,
+            "high_freq": -400.0,
+            "use_energy": False,
+            "use_log_fbank": True,
+            "use_power": True,
+        },
+        "encoder": {
+            "num_encoder_layers": ints(args.num_encoder_layers),
+            "downsampling_factor": ints(args.downsampling_factor),
+            "feedforward_dim": ints(args.feedforward_dim),
+            "num_heads": ints(args.num_heads),
+            "encoder_dim": ints(args.encoder_dim),
+            "encoder_unmasked_dim": ints(args.encoder_unmasked_dim),
+            "cnn_module_kernel": ints(args.cnn_module_kernel),
+            "query_head_dim": args.query_head_dim,
+            "value_head_dim": args.value_head_dim,
+            "pos_head_dim": args.pos_head_dim,
+            "pos_dim": args.pos_dim,
+            "output_downsampling_factor": 2,
+            "causal": True,
+            "chunk_size": args.chunk_size,
+            "left_context_frames": args.left_context_frames,
+        },
+        "decoder": {
+            "vocab_size": vocab_size,
+            "decoder_dim": decoder_dim,
+            "context_size": args.context_size,
+            "blank_id": 0,
+        },
+        "joiner": {"joiner_dim": args.joiner_dim},
+        "tokens": tokens,
+    }
+
+    os.makedirs(args.out, exist_ok=True)
+    weights_path = os.path.join(args.out, "model.safetensors")
+    save_file(weights, weights_path, metadata={"format": "pt", "source": args.source})
+    with open(os.path.join(args.out, "config.json"), "w") as f:
+        json.dump(config, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    shutil.copyfile(args.bpe_model, os.path.join(args.out, "bpe.model"))
+    with open(os.path.join(args.out, "README.md"), "w") as f:
+        f.write(model_card(config, len(weights), dropped))
+
+    # the written weights read back equal to the checkpoint's, tensor by tensor
+    back = load_file(weights_path)
+    if back.keys() != weights.keys() or any(not torch.equal(back[k], weights[k]) for k in weights):
+        raise SystemExit("model.safetensors does not read back equal to the checkpoint")
+
+    params = sum(v.numel() for v in weights.values())
+    print(f"{args.out}: {len(weights)} tensors, {params / 1e6:.1f} M parameters, {len(tokens)} tokens; "
+          f"dropped {len(dropped)} training-only tensors; verified")
+
+
+def model_card(config, n_tensors, dropped):
+    src = config["source"]["repo"]
+    enc = config["encoder"]
+    return f"""---
+license: apache-2.0
+language: en
+library_name: vwedjat
+pipeline_tag: automatic-speech-recognition
+tags: [zipformer, transducer, streaming, icefall, k2]
+---
+
+# Streaming Zipformer transducer (English, LibriSpeech), safetensors
+
+The causal (streaming) Zipformer transducer of [{src}](https://huggingface.co/{src}),
+trained by the k2-fsa / icefall team on LibriSpeech (960 h), converted for
+[vwedjat](https://github.com/dotieuthien/vwedjat): `model.safetensors` (float32, {n_tensors} tensors named
+as in icefall) and `config.json` (architecture, fbank, streaming settings, the {config['decoder']['vocab_size']}
+BPE tokens).
+
+- Streaming: chunks of {enc['chunk_size']} encoder frames (320 ms), {enc['left_context_frames']} frames of left context.
+- Weights are the checkpoint's, unchanged; {len(dropped)} tensors used only in training
+  ({', '.join(sorted(set(k.split('.')[0] for k in dropped)))}) are left out.
+- Converted with `tools/convert/zipformer_to_safetensors.py` of vwedjat; `config.json` records the
+  checkpoint's sha256.
+
+License: Apache-2.0, as the original checkpoint.
+"""
+
+
+if __name__ == "__main__":
+    main()
