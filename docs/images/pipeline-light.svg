@@ -1,55 +1,77 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1110 352" width="1110" height="352" role="img" aria-label="A request goes from the client to the Coordinator, through stage threads that each run a scheduler and a model runner on CPU, CUDA or Metal, and its outputs stream back">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1190 602" width="1190" height="602" role="img" aria-label="Each model is a pipeline: the Coordinator sends a request to one thread per stage, each running a scheduler and a model runner on CPU, CUDA or Metal; outputs stream back. ASR has one stage, TTS three.">
 <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#59636e"/></marker></defs>
-<rect x="20" y="120" width="130" height="64" rx="8" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
-<text x="85" y="148" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">Client</text>
-<text x="85" y="168" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">HTTP · app</text>
-<rect x="200" y="120" width="150" height="64" rx="8" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
-<text x="275" y="148" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">Coordinator</text>
-<text x="275" y="168" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">request ids · state</text>
-<polyline points="150,140 198,140" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
-<text x="174" y="132" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">submit</text>
-<polyline points="200,166 152,166" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
-<text x="176" y="182" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">recv</text>
-<rect x="410" y="50" width="180" height="205" rx="10" fill="#f6f8fa" stroke="#59636e" stroke-width="1.2"/>
-<text x="500.0" y="74" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">preprocessing</text>
-<text x="500.0" y="91" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">one thread</text>
-<rect x="425" y="104" width="150" height="32" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
-<text x="500.0" y="125" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">inbox</text>
-<line x1="500.0" y1="136" x2="500.0" y2="148" stroke="#59636e" stroke-width="1.2" marker-end="url(#arrow)"/>
-<rect x="425" y="150" width="150" height="32" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
-<text x="500.0" y="171" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">SimpleScheduler</text>
-<line x1="500.0" y1="182" x2="500.0" y2="194" stroke="#59636e" stroke-width="1.2" marker-end="url(#arrow)"/>
-<rect x="425" y="196" width="150" height="32" rx="6" fill="#ddf4ff" stroke="#0969da" stroke-width="1.2"/>
-<text x="500.0" y="217" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">ModelRunner</text>
-<rect x="640" y="50" width="180" height="205" rx="10" fill="#f6f8fa" stroke="#59636e" stroke-width="1.2"/>
-<text x="730.0" y="74" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">tts_engine</text>
-<text x="730.0" y="91" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">one thread</text>
-<rect x="655" y="104" width="150" height="32" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
-<text x="730.0" y="125" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">inbox</text>
-<line x1="730.0" y1="136" x2="730.0" y2="148" stroke="#59636e" stroke-width="1.2" marker-end="url(#arrow)"/>
-<rect x="655" y="150" width="150" height="32" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
-<text x="730.0" y="171" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">OmniScheduler</text>
-<line x1="730.0" y1="182" x2="730.0" y2="194" stroke="#59636e" stroke-width="1.2" marker-end="url(#arrow)"/>
-<rect x="655" y="196" width="150" height="32" rx="6" fill="#ddf4ff" stroke="#0969da" stroke-width="1.2"/>
-<text x="730.0" y="217" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">ModelRunner</text>
-<rect x="870" y="50" width="180" height="205" rx="10" fill="#f6f8fa" stroke="#59636e" stroke-width="1.2"/>
-<text x="960.0" y="74" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">vocoder</text>
-<text x="960.0" y="91" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">one thread</text>
-<rect x="885" y="104" width="150" height="32" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
-<text x="960.0" y="125" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">inbox</text>
-<line x1="960.0" y1="136" x2="960.0" y2="148" stroke="#59636e" stroke-width="1.2" marker-end="url(#arrow)"/>
-<rect x="885" y="150" width="150" height="32" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
-<text x="960.0" y="171" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">StreamingVocoder</text>
-<line x1="960.0" y1="182" x2="960.0" y2="194" stroke="#59636e" stroke-width="1.2" marker-end="url(#arrow)"/>
-<rect x="885" y="196" width="150" height="32" rx="6" fill="#ddf4ff" stroke="#0969da" stroke-width="1.2"/>
-<text x="960.0" y="217" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">ModelRunner</text>
-<polyline points="575,212 615.0,212 615.0,120 653,120" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
-<text x="615.0" y="230" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">payload</text>
-<polyline points="805,212 845.0,212 845.0,120 883,120" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
-<text x="845.0" y="230" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">payload</text>
-<polyline points="350,140 380,140 380,120 423,120" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
-<text x="380" y="108" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">input</text>
-<polyline points="1035,212 1075,212 1075,322 275,322 275,186" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
-<text x="662.5" y="342" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">outputs stream back to the client (text, PCM)</text>
-<text x="730.0" y="281" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="600" fill="#0969da" text-anchor="middle">ggml graphs on CPU · CUDA · Metal</text>
+<rect x="20" y="90" width="130" height="330" rx="8" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
+<text x="85" y="251.0" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">Client</text>
+<text x="85" y="271.0" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">HTTP · app</text>
+<text x="260" y="50" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="600" fill="#0969da" text-anchor="start">nemotron-asr</text>
+<rect x="260" y="92" width="150" height="64" rx="8" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
+<text x="335" y="120" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">Coordinator</text>
+<text x="335" y="140" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">request ids · state</text>
+<rect x="490" y="62" width="180" height="186" rx="10" fill="#f6f8fa" stroke="#59636e" stroke-width="1.2"/>
+<text x="580.0" y="85" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">asr</text>
+<text x="580.0" y="102" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">one thread</text>
+<rect x="505" y="116" width="150" height="28" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
+<text x="580.0" y="135" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">inbox</text>
+<rect x="505" y="158" width="150" height="28" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
+<text x="580.0" y="177" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">SessionScheduler</text>
+<rect x="505" y="200" width="150" height="28" rx="6" fill="#ddf4ff" stroke="#0969da" stroke-width="1.2"/>
+<text x="580.0" y="219" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">ModelRunner</text>
+<text x="515.0" y="286" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">text, chunk by chunk</text>
+<text x="260" y="316" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="600" fill="#0969da" text-anchor="start">cosyvoice3</text>
+<rect x="260" y="358" width="150" height="64" rx="8" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
+<text x="335" y="386" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">Coordinator</text>
+<text x="335" y="406" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">request ids · state</text>
+<rect x="490" y="328" width="180" height="186" rx="10" fill="#f6f8fa" stroke="#59636e" stroke-width="1.2"/>
+<text x="580.0" y="351" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">preprocessing</text>
+<text x="580.0" y="368" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">one thread</text>
+<rect x="505" y="382" width="150" height="28" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
+<text x="580.0" y="401" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">inbox</text>
+<rect x="505" y="424" width="150" height="28" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
+<text x="580.0" y="443" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">SimpleScheduler</text>
+<rect x="505" y="466" width="150" height="28" rx="6" fill="#ddf4ff" stroke="#0969da" stroke-width="1.2"/>
+<text x="580.0" y="485" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">ModelRunner</text>
+<text x="695.0" y="498" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">payload</text>
+<rect x="720" y="328" width="180" height="186" rx="10" fill="#f6f8fa" stroke="#59636e" stroke-width="1.2"/>
+<text x="810.0" y="351" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">tts_engine</text>
+<text x="810.0" y="368" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">one thread</text>
+<rect x="735" y="382" width="150" height="28" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
+<text x="810.0" y="401" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">inbox</text>
+<rect x="735" y="424" width="150" height="28" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
+<text x="810.0" y="443" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">OmniScheduler</text>
+<rect x="735" y="466" width="150" height="28" rx="6" fill="#ddf4ff" stroke="#0969da" stroke-width="1.2"/>
+<text x="810.0" y="485" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">ModelRunner</text>
+<text x="925.0" y="498" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">payload</text>
+<rect x="950" y="328" width="180" height="186" rx="10" fill="#f6f8fa" stroke="#59636e" stroke-width="1.2"/>
+<text x="1040.0" y="351" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">vocoder</text>
+<text x="1040.0" y="368" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">one thread</text>
+<rect x="965" y="382" width="150" height="28" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
+<text x="1040.0" y="401" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">inbox</text>
+<rect x="965" y="424" width="150" height="28" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
+<text x="1040.0" y="443" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">StreamingVocoder</text>
+<rect x="965" y="466" width="150" height="28" rx="6" fill="#ddf4ff" stroke="#0969da" stroke-width="1.2"/>
+<text x="1040.0" y="485" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="normal" fill="#1f2328" text-anchor="middle">ModelRunner</text>
+<text x="745.0" y="552" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">PCM, chunk by chunk</text>
+<text x="810.0" y="590" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="600" fill="#0969da" text-anchor="middle">ModelRunner: ggml graphs on CPU · CUDA · Metal</text>
+<polyline points="150,112 258,112" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<text x="205.0" y="104" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">transcriptions</text>
+<polyline points="260,136 152,136" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="580.0,145 580.0,157" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="580.0,187 580.0,199" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="410,112 465,112 465,130 503,130" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<text x="437.5" y="104" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">input</text>
+<polyline points="655,214 695,214 695,270 335,270 335,158" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="150,378 258,378" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<text x="205.0" y="370" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">speech</text>
+<polyline points="260,402 152,402" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="580.0,411 580.0,423" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="580.0,453 580.0,465" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="655,480 695.0,480 695.0,396 733,396" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="810.0,411 810.0,423" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="810.0,453 810.0,465" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="885,480 925.0,480 925.0,396 963,396" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="1040.0,411 1040.0,423" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="1040.0,453 1040.0,465" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<polyline points="410,378 465,378 465,396 503,396" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
+<text x="437.5" y="370" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="normal" fill="#59636e" text-anchor="middle">input</text>
+<polyline points="1115,480 1155,480 1155,536 335,536 335,424" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
 </svg>

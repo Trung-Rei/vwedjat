@@ -4,7 +4,7 @@ Speech models on [ggml](https://github.com/ggml-org/ggml), in C++17, behind an
 OpenAI-compatible server. Streaming speech recognition on CPU, NVIDIA GPUs and Apple GPUs,
 many streams at once, with Prometheus metrics built in.
 
-[![CI](https://github.com/dotieuthien/vwedjat/actions/workflows/ci.yml/badge.svg)](https://github.com/dotieuthien/vwedjat/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ```sh
 vwedjat serve -m nemotron-3.5-asr-streaming-0.6b.q8_0.gguf --port 8080
@@ -127,13 +127,15 @@ See [examples/vkong](examples/vkong).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/pipeline-dark.svg">
-  <img alt="A request flows from the client to the Coordinator, through one thread per stage (inbox, scheduler, model runner), and its outputs stream back" src="docs/images/pipeline-light.svg">
+  <img alt="Each model is a pipeline: its Coordinator sends a request through one thread per stage (inbox, scheduler, model runner) and the outputs stream back. Nemotron ASR has one stage; CosyVoice3 TTS has three." src="docs/images/pipeline-light.svg">
 </picture>
 
-A model is a pipeline of stages, as in [sglang-omni](https://github.com/sgl-project/sglang-omni).
-Each stage runs on its own thread with a scheduler that batches the requests it holds,
-and a model runner that runs ggml graphs. Outputs stream back to the client as they are
-produced. Speech recognition is one stage; text to speech is three.
+Each model is a pipeline of stages, as in [sglang-omni](https://github.com/sgl-project/sglang-omni).
+A stage runs on its own thread: its scheduler picks which requests run together, and its
+model runner runs them as ggml graphs. Speech recognition is one stage: the
+`SessionScheduler` takes one chunk of audio per stream per step, so many live streams
+share the encoder, and text comes back chunk by chunk. Text to speech is three stages,
+and audio comes back as soon as the vocoder makes it.
 
 ## Contributing
 
