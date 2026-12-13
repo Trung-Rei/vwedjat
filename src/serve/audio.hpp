@@ -23,6 +23,13 @@ std::string encode_wav(const std::vector<float> & samples, int sample_rate);
 // mono float -> raw 16-bit little-endian PCM (OpenAI response_format "pcm")
 std::string encode_pcm16(const std::vector<float> & samples);
 
+// raw 16-bit little-endian PCM -> mono float. Throws std::runtime_error on an odd byte count.
+std::vector<float> decode_pcm16(const std::string & bytes);
+
+// base64 (RFC 4648, padded or not) -> bytes, as the realtime API sends audio.
+// Throws std::runtime_error on characters outside the alphabet.
+std::string decode_base64(const std::string & text);
+
 // TODO: resample(const Audio &, int sample_rate) so clients can send any rate
 
 } // namespace vwedjat

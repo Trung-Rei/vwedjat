@@ -62,7 +62,7 @@ int launch_server(const ServerArgs & args) {
         std::printf("%s %s -> %d\n", req.method.c_str(), req.path.c_str(), res.status);
         std::fflush(stdout);
     });
-    serve::create_app(app, models, args.enable_metrics);
+    serve::create_app(app, models, args.enable_metrics, args.webui);
 
     g_app = &app;
     std::signal(SIGINT,  [](int) { if (g_app) g_app->stop(); });
@@ -74,6 +74,10 @@ int launch_server(const ServerArgs & args) {
     }
     std::printf("listening on http://%s:%d%s\n", args.host.c_str(), args.port,
                 args.enable_metrics ? " (metrics at /metrics)" : "");
+    if (args.webui) {
+        const bool any = args.host == "0.0.0.0" || args.host == "::";
+        std::printf("web UI at http://%s:%d/\n", any ? "localhost" : args.host.c_str(), args.port);
+    }
     std::fflush(stdout);
     app.listen_after_bind();
     g_app = nullptr;

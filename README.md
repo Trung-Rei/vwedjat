@@ -11,6 +11,8 @@ vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --format gguf --por
 curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav
 ```
 
+Or open http://localhost:8080 to upload audio, or record and see the text as you speak.
+
 ## Models
 
 | Model | Task | Checkpoint |
@@ -59,7 +61,7 @@ Binaries go to `build/<preset>/bin/`.
 ```sh
 vwedjat devices                              # CPU, CUDA0, Metal, ...
 vwedjat transcribe --model M [--device D] speech.wav
-vwedjat serve --model M [--device D] [--host 0.0.0.0] [--port 8080] [--enable-metrics]
+vwedjat serve --model M [--device D] [--host 0.0.0.0] [--port 8080] [--enable-metrics] [--no-webui]
 vwedjat bench --model M [--device D] [--streams N] [--realtime] speech.wav
 vwedjat inspect --model M                    # hparams and pipeline, without loading weights
 ```
@@ -82,11 +84,15 @@ serve several models; `--format`, `--quant` and `--served-model-name` apply to t
 
 | Endpoint | |
 |---|---|
+| `GET /` | Web UI: upload audio (any format the browser decodes), or record and watch the text appear as you speak; text to speech when a TTS model is served. `--no-webui` turns it off |
 | `POST /v1/audio/transcriptions` | multipart `file` (WAV at the model's rate), `model`, `response_format` (`json`, `text`), `stream` (SSE `transcript.text.delta` events) |
+| `GET /v1/realtime` (WebSocket) | Live transcription, OpenAI Realtime events: send `input_audio_buffer.append` (base64 PCM16, or binary frames of raw PCM16) at the model's rate, then `input_audio_buffer.commit`; receive `conversation.item.input_audio_transcription.delta` as you speak and `.completed` |
 | `POST /v1/audio/speech` | JSON `input`, `model`, `voice`, `response_format` (`wav`, `pcm`), `stream` |
 | `GET /v1/models`, `GET /model_info`, `GET /health` | |
 | `GET /metrics` | Prometheus, with `--enable-metrics` |
 | `GET /docs`, `GET /openapi.json` | Swagger UI to try the API from a browser, and its OpenAPI description |
+
+![The web UI at /: a WAV file transcribed by Nemotron, with the time to the first text and the real-time factor](docs/images/webui.png)
 
 ![Swagger UI at /docs: upload a WAV file to /v1/audio/transcriptions and run it](docs/images/swagger.png)
 

@@ -1,0 +1,755 @@
+<!doctype html>
+<!--
+  The page `vwedjat serve` shows at /: try the served models from a browser.
+  One self-contained file (no CDN, no build step); CMake embeds it in the binary.
+  It calls the server's public API only: /v1/models, /model_info,
+  /v1/audio/transcriptions, /v1/audio/speech.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vwedjat</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #ffffff; --fg: #0a0a0a; --muted: #f4f4f5; --muted-fg: #71717a; --border: #e4e4e7;
+    --card: #ffffff; --hover: #f1f1f2; --primary: #18181b; --primary-fg: #fafafa;
+    --wave: #d4d4d8; --rec: #ef4444; --ok: #22c55e; --danger: #dc2626; --shadow: 0 1px 2px rgba(0,0,0,.04), 0 8px 24px rgba(0,0,0,.06);
+    --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color-scheme: light;
+  }
+  :root[data-theme="dark"] {
+    --bg: #18181b; --fg: #fafafa; --muted: #27272a; --muted-fg: #a1a1aa; --border: #2e2e33;
+    --card: #1f1f23; --hover: #2a2a2f; --primary: #fafafa; --primary-fg: #18181b;
+    --wave: #3f3f46; --shadow: 0 1px 2px rgba(0,0,0,.3), 0 8px 24px rgba(0,0,0,.35);
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.55 var(--font); -webkit-font-smoothing: antialiased; }
+  button, select, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  a { color: inherit; }
+  svg.i { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+  [hidden] { display: none !important; }
+
+  .app { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+
+  /* top bar */
+  .topbar { display: flex; align-items: center; gap: 14px; padding: 10px 16px; height: 56px; flex: none; border-bottom: 1px solid var(--border); }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; letter-spacing: -.01em; }
+  .logo { width: 26px; height: 26px; border-radius: 8px; background: var(--primary); color: var(--primary-fg); display: grid; place-items: center; }
+  .logo svg { width: 15px; height: 15px; }
+  .seg { display: inline-flex; padding: 3px; border-radius: 10px; background: var(--muted); }
+  .seg button { border: 0; background: transparent; padding: 5px 14px; border-radius: 8px; color: var(--muted-fg); font-weight: 500; }
+  .seg button.on { background: var(--card); color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+  .seg button:disabled { opacity: .45; cursor: default; }
+  .spacer { flex: 1; }
+  .server { display: flex; align-items: center; gap: 8px; color: var(--muted-fg); font-size: 13px; cursor: default; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted-fg); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent); }
+  .dot.down { background: var(--danger); }
+  .links { display: flex; gap: 14px; color: var(--muted-fg); font-size: 13px; }
+  .links a { text-decoration: none; }
+  .links a:hover { color: var(--fg); }
+  .icon-btn { width: 32px; height: 32px; display: grid; place-items: center; border: 0; background: transparent; border-radius: 8px; color: var(--muted-fg); }
+  .icon-btn:hover { background: var(--hover); color: var(--fg); }
+
+  /* shared controls */
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border);
+         background: var(--card); color: var(--fg); font-weight: 500; }
+  .btn:hover { background: var(--hover); }
+  .btn.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-fg); }
+  .btn.primary:hover { opacity: .9; }
+  .btn.danger { background: var(--rec); border-color: var(--rec); color: #fff; }
+  .btn:disabled { opacity: .35; cursor: default; }
+  .pill { appearance: none; border: 1px solid var(--border); background-color: transparent; border-radius: 999px; padding: 5px 28px 5px 12px; font-size: 13px;
+          color: var(--fg); max-width: 300px; text-overflow: ellipsis;
+          background-image: linear-gradient(45deg, transparent 50%, var(--muted-fg) 50%), linear-gradient(135deg, var(--muted-fg) 50%, transparent 50%);
+          background-position: right 14px top 52%, right 9px top 52%; background-size: 5px 5px; background-repeat: no-repeat; }
+  .pill:hover { background-color: var(--hover); }
+  input.pill { background-image: none; padding-right: 12px; width: 120px; }
+  .toggle { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted-fg); padding: 0 6px; cursor: pointer; user-select: none; }
+  .toggle input { position: absolute; opacity: 0; pointer-events: none; }
+  .toggle .sw { width: 30px; height: 18px; border-radius: 999px; background: var(--wave); position: relative; transition: background .15s; }
+  .toggle .sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .15s; }
+  .toggle input:checked + .sw { background: var(--primary); }
+  .toggle input:checked + .sw::after { transform: translateX(12px); background: var(--primary-fg); }
+
+  .view { flex: 1; min-height: 0; overflow-y: auto; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 28px 20px 40px; }
+
+  /* text and stats under a result */
+  .answer { font-size: 15.5px; line-height: 1.65; white-space: pre-wrap; word-wrap: break-word; }
+  .answer.dim { color: var(--muted-fg); font-size: 14px; }
+  .answer.error { color: var(--danger); font-size: 14px; }
+  .caret::after { content: ""; display: inline-block; width: 8px; height: 1.05em; margin-left: 2px; vertical-align: -2px;
+                  background: var(--fg); border-radius: 1px; animation: blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; color: var(--muted-fg); font: 12px var(--mono); }
+  .meta .act { font: 13px var(--font); display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: var(--muted-fg);
+               padding: 3px 6px; margin-left: -6px; border-radius: 6px; text-decoration: none; }
+  .meta .act:hover { background: var(--hover); color: var(--fg); }
+  .meta .act svg { width: 14px; height: 14px; }
+
+  /* audio card with a waveform */
+  .player { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 14px 10px 10px; border-radius: 14px; background: var(--muted); }
+  .player .play { width: 36px; height: 36px; flex: none; border-radius: 50%; border: 0; background: var(--primary); color: var(--primary-fg);
+                  display: grid; place-items: center; }
+  .player .play svg { width: 16px; height: 16px; }
+  .player .body { flex: 1; min-width: 0; display: grid; gap: 2px; }
+  .player canvas { width: 100%; height: 34px; display: block; cursor: pointer; }
+  .player .info { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted-fg); }
+  .player .info span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* speech to text: an input panel, then the results */
+  .panel { border: 1px solid var(--border); border-radius: 18px; background: var(--card); box-shadow: var(--shadow); overflow: hidden; }
+  .stage { min-height: 220px; display: grid; place-items: center; padding: 28px; transition: background .15s; }
+  .panel.over .stage { background: var(--muted); }
+  .idle { text-align: center; display: grid; justify-items: center; gap: 6px; }
+  .idle .big { width: 52px; height: 52px; border-radius: 14px; background: var(--muted); display: grid; place-items: center; margin-bottom: 6px; }
+  .idle .big svg { width: 24px; height: 24px; }
+  .idle .title { font-size: 17px; font-weight: 600; letter-spacing: -.01em; }
+  .idle .sub { color: var(--muted-fg); font-size: 13px; max-width: 440px; }
+  .idle .row { display: flex; gap: 10px; margin-top: 12px; }
+  .idle .err { color: var(--danger); font-size: 13px; }
+  .live { width: 100%; display: grid; gap: 16px; justify-items: center; }
+  .live canvas { width: 100%; height: 72px; }
+  .live .row { display: flex; align-items: center; gap: 14px; }
+  .live .time { font: 15px var(--mono); }
+  .pulse { width: 10px; height: 10px; border-radius: 50%; background: var(--rec); animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .ready { width: 100%; display: flex; align-items: center; gap: 10px; }
+  .options { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px 12px 16px; border-top: 1px solid var(--border); }
+  .results { display: grid; gap: 14px; margin-top: 22px; }
+  .result { border: 1px solid var(--border); border-radius: 16px; padding: 14px 16px; display: grid; gap: 10px; background: var(--card); }
+  .result .head { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; color: var(--muted-fg); }
+  .result .head b { color: var(--fg); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* text to speech: a chat */
+  .tts-view { display: flex; flex-direction: column; }
+  .thread { flex: 1; overflow-y: auto; }
+  .messages { max-width: 760px; margin: 0 auto; padding: 20px 20px 24px; display: flex; flex-direction: column; gap: 22px; }
+  .empty { max-width: 760px; margin: 14vh auto 0; padding: 0 20px; text-align: center; }
+  .empty h2 { font-size: 26px; font-weight: 600; letter-spacing: -.02em; margin: 0 0 8px; }
+  .empty p { color: var(--muted-fg); margin: 0; }
+  .msg { display: flex; flex-direction: column; gap: 6px; }
+  .msg.user { align-items: flex-end; }
+  .msg .player { width: min(420px, 85vw); border: 1px solid var(--border); background: var(--card); }
+  .bubble { max-width: 85%; background: var(--muted); border-radius: 18px; padding: 10px 16px; white-space: pre-wrap; word-wrap: break-word; }
+  .composer-wrap { padding: 0 20px 14px; flex: none; }
+  .composer { max-width: 760px; margin: 0 auto; border: 1px solid var(--border); border-radius: 22px; background: var(--card);
+              box-shadow: var(--shadow); padding: 12px 12px 10px 16px; }
+  .composer:focus-within { border-color: color-mix(in srgb, var(--fg) 25%, var(--border)); }
+  .composer textarea { width: 100%; border: 0; outline: 0; background: transparent; resize: none; min-height: 46px; max-height: 220px; padding: 4px 0; line-height: 1.5; }
+  .bar { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+  .send { width: 34px; height: 34px; border-radius: 50%; border: 0; background: var(--primary); color: var(--primary-fg); display: grid; place-items: center; }
+  .send:disabled { opacity: .25; cursor: default; }
+
+  .veil { position: fixed; inset: 0; background: color-mix(in srgb, var(--bg) 80%, transparent); backdrop-filter: blur(2px); display: grid;
+          place-items: center; z-index: 10; pointer-events: none; }
+  .veil div { padding: 28px 40px; border: 2px dashed var(--fg); border-radius: 18px; font-size: 16px; font-weight: 500; background: var(--card); }
+
+  @media (max-width: 720px) {
+    .links, #status, .brand .name { display: none; }
+    .wrap, .messages, .empty { padding-left: 14px; padding-right: 14px; }
+    .composer-wrap { padding: 0 10px 10px; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand"><span class="logo"><svg class="i" viewBox="0 0 24 24"><path d="M2 12h2M6 8v8M10 5v14M14 9v6M18 7v10M22 12h-2"/></svg></span><span class="name">vwedjat</span></div>
+    <div class="seg" id="modes">
+      <button data-mode="asr" class="on">Speech to text</button>
+      <button data-mode="tts">Text to speech</button>
+    </div>
+    <div class="spacer"></div>
+    <div class="server" id="server"><span class="dot" id="dot"></span><span id="status">Connecting…</span></div>
+    <nav class="links"><a href="/docs">API docs</a><a href="/metrics" id="metrics" hidden>Metrics</a></nav>
+    <button class="icon-btn" id="clear" title="Clear results" hidden><svg class="i" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg></button>
+    <button class="icon-btn" id="theme" title="Toggle theme"></button>
+  </header>
+
+  <main class="view" id="asr-view">
+    <div class="wrap">
+      <div class="panel" id="panel">
+        <div class="stage" id="stage"></div>
+        <div class="options">
+          <select class="pill" id="asr-model" title="Model"></select>
+          <label class="toggle" title="Show the text as it is decoded"><input type="checkbox" id="stream" checked><span class="sw"></span>Stream</label>
+          <div class="spacer"></div>
+          <button class="btn primary" id="transcribe" disabled>Transcribe</button>
+        </div>
+      </div>
+      <div class="results" id="results"></div>
+    </div>
+  </main>
+
+  <main class="view tts-view" id="tts-view" hidden>
+    <div class="thread" id="thread">
+      <div class="empty" id="empty">
+        <h2>What should we say?</h2>
+        <p>Type some text and press Enter to hear it.</p>
+      </div>
+      <div class="messages" id="messages"></div>
+    </div>
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="tts-text" rows="1" placeholder="Type something to say…"></textarea>
+        <div class="bar">
+          <select class="pill" id="tts-model" title="Model"></select>
+          <input class="pill" id="voice" value="default" title="Voice">
+          <div class="spacer"></div>
+          <button class="send" id="send" title="Speak" disabled><svg class="i" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+<input type="file" id="file" accept="audio/*" hidden>
+<div class="veil" id="veil" hidden><div>Drop audio to transcribe</div></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const svg = (paths) => `<svg class="i" viewBox="0 0 24 24">${paths}</svg>`;
+const ICON = {
+  play: svg('<path d="M7 4v16l13-8z" fill="currentColor" stroke="none"/>'),
+  pause: svg('<path d="M7 4h3v16H7zM14 4h3v16h-3z" fill="currentColor" stroke="none"/>'),
+  copy: svg('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>'),
+  check: svg('<path d="M20 6 9 17l-5-5"/>'),
+  download: svg('<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>'),
+  x: svg('<path d="M18 6 6 18M6 6l12 12"/>'),
+  stop: svg('<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>'),
+  mic: svg('<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1M12 18v4"/>'),
+  upload: svg('<path d="M12 15V3M7 8l5-5 5 5M5 21h14"/>'),
+  wave: svg('<path d="M2 12h2M6 8v8M10 5v14M14 9v6M18 7v10M22 12h-2"/>'),
+  sun: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
+  moon: svg('<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/>'),
+};
+
+// the theme choice; browser storage can be missing (private mode)
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+
+const state = {
+  mode: "asr",
+  models: { asr: [], tts: [] },
+  info: {},      // model id -> /model_info entry
+  input: null,   // {blob, name, seconds, peaks, decoded}: the audio to transcribe
+  busy: false,
+};
+let live = null; // the live transcription while the microphone is on
+
+// --- theme -------------------------------------------------------------------
+
+function redrawWaves() { document.querySelectorAll("canvas[data-wave]").forEach((c) => c._draw && c._draw()); }
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  $("theme").innerHTML = t === "dark" ? ICON.sun : ICON.moon;
+  redrawWaves();
+}
+applyTheme(store.get("vwedjat.theme", matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+$("theme").onclick = () => {
+  const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  store.set("vwedjat.theme", t);
+  applyTheme(t);
+};
+
+// --- server ------------------------------------------------------------------
+
+async function apiError(res) {
+  try { return (await res.json()).error.message; } catch { return res.status + " " + res.statusText; }
+}
+
+async function loadModels() {
+  try {
+    const [models, details] = await Promise.all([fetch("/v1/models").then((r) => r.json()), fetch("/model_info").then((r) => r.json())]);
+    for (const m of details.models) state.info[m.id] = m;
+    state.models.asr = models.data.filter((m) => m.task === "asr");
+    state.models.tts = models.data.filter((m) => m.task === "tts");
+    $("server").title = models.data.map((m) => m.id + " (" + m.task + ")").join("\n");
+    $("dot").className = "dot ok";
+    $("status").textContent = "Connected · " + models.data.length + (models.data.length === 1 ? " model" : " models");
+    for (const [mode, select] of [["asr", $("asr-model")], ["tts", $("tts-model")]]) {
+      select.replaceChildren(...state.models[mode].map((m) => new Option(m.id, m.id)));
+      const tab = $("modes").querySelector(`[data-mode=${mode}]`);
+      tab.disabled = state.models[mode].length === 0;
+      tab.title = tab.disabled ? "No " + mode.toUpperCase() + " model is served" : "";
+    }
+    setMode(state.models.asr.length || !state.models.tts.length ? "asr" : "tts");
+  } catch {
+    $("dot").className = "dot down";
+    $("status").textContent = "Server not reachable";
+  }
+}
+fetch("/metrics", { method: "HEAD" }).then((r) => { $("metrics").hidden = !r.ok; }).catch(() => {});
+
+function setMode(mode) {
+  state.mode = mode;
+  for (const b of $("modes").children) b.classList.toggle("on", b.dataset.mode === mode);
+  $("asr-view").hidden = mode !== "asr";
+  $("tts-view").hidden = mode !== "tts";
+  updateClear();
+  updateButtons();
+  if (mode === "tts") $("tts-text").focus();
+}
+$("modes").onclick = (e) => { const b = e.target.closest("button"); if (b && !b.disabled) setMode(b.dataset.mode); };
+
+function updateButtons() {
+  $("transcribe").disabled = state.busy || !state.input || !!live || !$("asr-model").value;
+  $("send").disabled = state.busy || !$("tts-text").value.trim() || !$("tts-model").value;
+}
+function updateClear() {
+  $("clear").hidden = state.mode === "asr" ? !$("results").children.length : !$("messages").children.length;
+}
+$("clear").onclick = () => {
+  if (state.mode === "asr") $("results").replaceChildren();
+  else { $("messages").replaceChildren(); $("empty").hidden = false; }
+  updateClear();
+};
+
+// --- audio helpers -------------------------------------------------------------
+
+function fmtTime(s) { s = Math.max(0, s || 0); return Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0"); }
+function fmtSize(b) { return b < 1048576 ? (b / 1024).toFixed(0) + " KB" : (b / 1048576).toFixed(1) + " MB"; }
+function clock() { return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); }
+
+async function decode(blob) {
+  const ctx = new AudioContext();
+  try { return await ctx.decodeAudioData(await blob.arrayBuffer()); } finally { ctx.close(); }
+}
+
+function peaksOf(samples, n = 80) {
+  const out = new Array(n).fill(0), step = Math.max(1, Math.floor(samples.length / n));
+  for (let i = 0; i < n; i++) {
+    let m = 0;
+    for (let j = i * step; j < Math.min(samples.length, (i + 1) * step); j++) m = Math.max(m, Math.abs(samples[j]));
+    out[i] = m;
+  }
+  const top = Math.max(...out, 1e-6);
+  return out.map((v) => v / top);
+}
+
+// mono float PCM -> 16-bit WAV
+function wavOf(pcm, rate) {
+  const buf = new ArrayBuffer(44 + pcm.length * 2), v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + pcm.length * 2, true); str(8, "WAVE");
+  str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, pcm[i])) * 0x7fff, true);
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+// decoded audio -> mono 16-bit WAV at `rate`
+async function toWav(decoded, rate) {
+  const off = new OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * rate)), rate);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination);
+  src.start();
+  return wavOf((await off.startRendering()).getChannelData(0), rate);
+}
+
+function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+function drawWave(canvas, peaks, progress) {
+  const dpr = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w) return;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const g = canvas.getContext("2d");
+  g.scale(dpr, dpr);
+  const n = peaks.length, gap = 2, bw = Math.max(1.5, (w - gap * (n - 1)) / n), on = css("--fg"), off = css("--wave");
+  for (let i = 0; i < n; i++) {
+    const bh = Math.max(3, peaks[i] * (h - 4)), x = i * (bw + gap), y = (h - bh) / 2;
+    g.fillStyle = (i + 0.5) / n <= progress ? on : off;
+    g.beginPath();
+    if (g.roundRect) g.roundRect(x, y, bw, bh, bw / 2); else g.rect(x, y, bw, bh);
+    g.fill();
+  }
+}
+
+// an audio card: play / pause, waveform with progress (click to seek), name, duration
+function player({ blob, peaks, name, seconds }) {
+  const card = el("div", "player"), btn = el("button", "play"), body = el("div", "body"), canvas = el("canvas"), info = el("div", "info");
+  const time = el("span", "", fmtTime(seconds));
+  btn.innerHTML = ICON.play;
+  btn.title = "Play";
+  canvas.dataset.wave = "1";
+  info.append(el("span", "", name == null ? "audio" : name), time);
+  body.append(canvas, info);
+  card.append(btn, body);
+  const p = peaks || new Array(80).fill(0.15);
+  let audio = null, progress = 0;
+  canvas._draw = () => drawWave(canvas, p, progress);
+  requestAnimationFrame(canvas._draw);
+  const tick = () => {
+    progress = audio.duration ? audio.currentTime / audio.duration : 0;
+    time.textContent = fmtTime(audio.currentTime) + " / " + fmtTime(seconds || audio.duration);
+    canvas._draw();
+    if (!audio.paused) requestAnimationFrame(tick);
+  };
+  const ensure = () => {
+    if (audio) return audio;
+    audio = new Audio(URL.createObjectURL(blob));
+    audio.onplay = () => { btn.innerHTML = ICON.pause; tick(); };
+    audio.onpause = () => { btn.innerHTML = ICON.play; };
+    audio.onended = () => { btn.innerHTML = ICON.play; progress = 0; canvas._draw(); time.textContent = fmtTime(seconds || audio.duration); };
+    return audio;
+  };
+  btn.onclick = () => { const a = ensure(); a.paused ? a.play() : a.pause(); };
+  canvas.onclick = (e) => {
+    const a = ensure(), r = canvas.getBoundingClientRect();
+    const seek = () => { a.currentTime = (e.clientX - r.left) / r.width * a.duration; tick(); };
+    a.readyState >= 1 ? seek() : a.addEventListener("loadedmetadata", seek, { once: true });
+  };
+  return card;
+}
+
+function statsOf(s) {
+  return [s.seconds != null && "audio " + s.seconds.toFixed(2) + " s", s.first && "first text " + s.first.toFixed(2) + " s",
+          s.final != null && "final text " + s.final.toFixed(2) + " s after stop",
+          s.total != null && "total " + s.total.toFixed(2) + " s", s.rtf != null && "RTF " + s.rtf.toFixed(3),
+          s.bytes && fmtSize(s.bytes)].filter(Boolean);
+}
+
+function copyButton(text) {
+  const b = el("button", "act");
+  b.innerHTML = ICON.copy + "Copy";
+  b.onclick = async () => {
+    try { await navigator.clipboard.writeText(text); } catch { return; }
+    b.innerHTML = ICON.check + "Copied";
+    setTimeout(() => (b.innerHTML = ICON.copy + "Copy"), 1500);
+  };
+  return b;
+}
+
+// --- speech to text: the input panel -----------------------------------------
+
+function stageIdle(error) {
+  const box = el("div", "idle"), big = el("div", "big"), row = el("div", "row");
+  big.innerHTML = ICON.wave;
+  const up = el("button", "btn"), rec = el("button", "btn");
+  up.innerHTML = ICON.upload + "Upload audio";
+  up.id = "upload";
+  up.onclick = () => $("file").click();
+  rec.innerHTML = ICON.mic + "Record";
+  rec.id = "record";
+  rec.title = "Live: the text appears as you speak";
+  rec.onclick = startRecording;
+  row.append(up, rec);
+  box.append(big, el("div", "title", "Drop an audio file here"),
+             el("div", "sub", "WAV, MP3, M4A, FLAC, WebM… or record and watch the text appear as you speak."), row);
+  if (error) box.append(el("div", "err", error));
+  $("stage").replaceChildren(box);
+  state.input = null;
+  updateButtons();
+}
+
+function stageReady() {
+  const box = el("div", "ready"), x = el("button", "icon-btn");
+  x.innerHTML = ICON.x;
+  x.title = "Remove";
+  x.onclick = () => stageIdle();
+  box.append(player(state.input), x);
+  $("stage").replaceChildren(box);
+  updateButtons();
+}
+
+async function setInput(blob, name) {
+  if (state.mode !== "asr") setMode("asr");
+  let decoded;
+  try { decoded = await decode(blob); } catch { return stageIdle(name + " is not audio the browser can decode."); }
+  state.input = { blob, name, decoded, seconds: decoded.duration, peaks: peaksOf(decoded.getChannelData(0)) };
+  stageReady();
+}
+
+$("file").onchange = (e) => { const f = e.target.files[0]; if (f) setInput(f, f.name); e.target.value = ""; };
+
+let drag = 0;
+addEventListener("dragenter", (e) => { if (e.dataTransfer.types.includes("Files")) { drag++; $("veil").hidden = false; $("panel").classList.add("over"); } });
+addEventListener("dragleave", () => { if (--drag <= 0) { drag = 0; $("veil").hidden = true; $("panel").classList.remove("over"); } });
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("drop", (e) => {
+  e.preventDefault();
+  drag = 0;
+  $("veil").hidden = true;
+  $("panel").classList.remove("over");
+  const f = e.dataTransfer.files[0];
+  if (f) setInput(f, f.name);
+});
+
+// --- speech to text: live, over /v1/realtime ---------------------------------------
+// The microphone's samples go to the server every 100 ms as PCM16 at the model's rate;
+// the text comes back as it is decoded. Stop commits the utterance.
+
+// hands the microphone's samples to the page
+const TAP = `registerProcessor("tap", class extends AudioWorkletProcessor {
+  process(inputs) { const c = inputs[0] && inputs[0][0]; if (c) this.port.postMessage(c.slice(0)); return true; }
+});`;
+
+async function startRecording() {
+  if (!navigator.mediaDevices) return stageIdle("The microphone needs https or localhost.");
+  const model = $("asr-model").value, rate = (state.info[model] && state.info[model].sample_rate) || 16000;
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
+  catch (e) { return stageIdle("Microphone: " + e.message); }
+
+  // capture at the model's rate when the browser can, else resample here (Firefox)
+  let ctx, src;
+  try { ctx = new AudioContext({ sampleRate: rate }); src = ctx.createMediaStreamSource(stream); }
+  catch { if (ctx) ctx.close(); ctx = new AudioContext(); src = ctx.createMediaStreamSource(stream); }
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP], { type: "text/javascript" })));
+  const tap = new AudioWorkletNode(ctx, "tap");
+  src.connect(tap);
+  tap.connect(ctx.destination); // pulls the graph; the tap outputs silence
+
+  // the result card, filled as the text comes
+  const card = el("div", "result"), head = el("div", "head"), when = el("span", "", "listening…");
+  const answer = el("div", "answer dim caret"), meta = el("div", "meta");
+  head.append(el("b", "", "Live " + clock()), when);
+  card.append(head, answer, meta);
+  $("results").prepend(card);
+  updateClear();
+
+  const L = live = { stream, ctx, rate, ratio: ctx.sampleRate / rate, tail: new Float32Array(0), pos: 0,
+                     pcm: [], buf: [], queued: [], text: "", first: 0, t0: performance.now(), done: false };
+  const url = new URL("/v1/realtime", location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  url.searchParams.set("model", model);
+  const ws = L.ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  const send = (data) => (ws.readyState === WebSocket.OPEN ? ws.send(data) : L.queued.push(data));
+  ws.onopen = () => { for (const d of L.queued) ws.send(d); L.queued = []; };
+  ws.onmessage = (e) => {
+    const ev = JSON.parse(e.data);
+    if (ev.type === "conversation.item.input_audio_transcription.delta") {
+      if (!L.first) L.first = (performance.now() - L.t0) / 1000;
+      L.text += ev.delta;
+      answer.className = "answer caret";
+      answer.textContent = L.text;
+    } else if (ev.type === "conversation.item.input_audio_transcription.completed") {
+      L.text = ev.transcript;
+      finish(null);
+    } else if (ev.type === "error") {
+      L.error = ev.error.message;
+    }
+  };
+  ws.onclose = () => finish(L.error || "The connection to the server closed.");
+
+  // 100 ms of PCM16 per message
+  const frame = Math.round(rate / 10);
+  const flush = (all) => {
+    while (L.buf.length >= frame || (all && L.buf.length)) {
+      const part = L.buf.splice(0, frame), out = new Int16Array(part.length);
+      for (let i = 0; i < part.length; i++) out[i] = Math.max(-1, Math.min(1, part[i])) * 0x7fff;
+      send(out.buffer);
+    }
+  };
+  const levels = new Array(90).fill(0.04);
+  tap.port.onmessage = (e) => {
+    let x = e.data;
+    if (L.ratio !== 1) { // linear interpolation to the model's rate
+      const v = new Float32Array(L.tail.length + x.length);
+      v.set(L.tail);
+      v.set(x, L.tail.length);
+      const out = [];
+      let p = L.pos;
+      for (; p + 1 < v.length; p += L.ratio) { const i = Math.floor(p), f = p - i; out.push(v[i] + (v[i + 1] - v[i]) * f); }
+      L.pos = p - (v.length - 1);
+      L.tail = v.slice(v.length - 1);
+      x = out;
+    }
+    let m = 0;
+    for (const s of x) { L.pcm.push(s); L.buf.push(s); m = Math.max(m, Math.abs(s)); }
+    levels.push(Math.min(1, 0.04 + m * 1.6));
+    levels.shift();
+    flush(false);
+  };
+
+  // the stage: level meter, time, stop
+  const meter = el("div", "live"), canvas = el("canvas"), row = el("div", "row"), time = el("span", "time", "0:00"), stop = el("button", "btn danger");
+  stop.innerHTML = ICON.stop + "Stop";
+  stop.id = "stop";
+  row.append(el("span", "pulse"), time, stop);
+  meter.append(canvas, row);
+  $("stage").replaceChildren(meter);
+  let raf = 0;
+  const frameLoop = () => {
+    drawWave(canvas, levels, 1);
+    time.textContent = fmtTime((performance.now() - L.t0) / 1000);
+    raf = requestAnimationFrame(frameLoop);
+  };
+  raf = requestAnimationFrame(frameLoop);
+
+  const release = () => {
+    cancelAnimationFrame(raf);
+    stream.getTracks().forEach((t) => t.stop());
+    if (ctx.state !== "closed") ctx.close();
+  };
+  stop.onclick = () => {
+    release();
+    flush(true);
+    send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+    L.stopAt = performance.now();
+    when.textContent = "finishing…";
+    live = null;
+    stageIdle();
+  };
+  function finish(error) {
+    if (L.done) return;
+    L.done = true;
+    if (live === L) { release(); live = null; stageIdle(); }
+    if (ws.readyState <= WebSocket.OPEN) ws.close();
+    const seconds = L.pcm.length / rate;
+    when.textContent = fmtTime(seconds) + " · " + clock();
+    if (L.pcm.length) card.insertBefore(player({ blob: wavOf(L.pcm, rate), peaks: peaksOf(L.pcm), name: "", seconds }), answer);
+    if (error && !L.text) {
+      answer.className = "answer error";
+      answer.textContent = error;
+      return;
+    }
+    answer.className = "answer" + (L.text ? "" : " dim");
+    answer.textContent = L.text || "(no speech recognized)";
+    if (L.text) meta.append(copyButton(L.text));
+    const stats = { seconds, first: L.first, final: L.stopAt ? (performance.now() - L.stopAt) / 1000 : undefined };
+    for (const s of statsOf(stats)) meta.append(el("span", "", s));
+    meta.title = model;
+  }
+  updateButtons();
+}
+
+// --- speech to text: a request and its result card ----------------------------
+
+async function transcribe() {
+  const input = state.input, model = $("asr-model").value, stream = $("stream").checked;
+  const card = el("div", "result"), head = el("div", "head"), answer = el("div", "answer dim caret"), meta = el("div", "meta");
+  const name = el("b", "", input.name);
+  head.append(name, el("span", "", fmtTime(input.seconds) + " · " + clock()));
+  card.append(head, player({ ...input, name: "" }), answer, meta);
+  $("results").prepend(card);
+  updateClear();
+  state.busy = true;
+  updateButtons();
+  let text = "", first = 0;
+  try {
+    const rate = (state.info[model] && state.info[model].sample_rate) || 16000;
+    const form = new FormData();
+    form.append("file", await toWav(input.decoded, rate), "audio.wav");
+    form.append("model", model);
+    form.append("stream", String(stream));
+    const t0 = performance.now();
+    const res = await fetch("/v1/audio/transcriptions", { method: "POST", body: form });
+    if (!res.ok) throw new Error(await apiError(res));
+    const show = (t) => {
+      if (!first && t) first = performance.now() - t0;
+      text = t;
+      answer.className = "answer caret";
+      answer.textContent = t;
+    };
+    if (stream) {
+      const reader = res.body.getReader(), dec = new TextDecoder();
+      let pending = "", acc = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        pending += dec.decode(value, { stream: true });
+        let cut;
+        while ((cut = pending.indexOf("\n\n")) >= 0) {
+          const line = pending.slice(0, cut).trim();
+          pending = pending.slice(cut + 2);
+          if (!line.startsWith("data:")) continue;
+          const ev = JSON.parse(line.slice(5));
+          if (ev.type === "transcript.text.delta") show(acc += ev.delta);
+          else if (ev.type === "transcript.text.done") show(acc = ev.text);
+          else if (ev.type === "error") throw new Error(ev.error.message);
+        }
+      }
+    } else {
+      show((await res.json()).text);
+    }
+    const total = (performance.now() - t0) / 1000;
+    answer.className = "answer" + (text ? "" : " dim");
+    answer.textContent = text || "(no speech recognized)";
+    if (text) meta.append(copyButton(text));
+    for (const s of statsOf({ seconds: input.seconds, first: stream && first ? first / 1000 : 0, total, rtf: total / input.seconds })) {
+      meta.append(el("span", "", s));
+    }
+    meta.title = model;
+  } catch (e) {
+    answer.className = "answer error";
+    answer.textContent = e.message;
+  }
+  state.busy = false;
+  updateButtons();
+}
+$("transcribe").onclick = () => { if (!$("transcribe").disabled) transcribe(); };
+
+// --- text to speech: a chat ------------------------------------------------------
+
+async function speak() {
+  const text = $("tts-text").value.trim(), model = $("tts-model").value;
+  $("tts-text").value = "";
+  autosize();
+  $("empty").hidden = true;
+  const user = el("div", "msg user"), bot = el("div", "msg"), answer = el("div", "answer dim caret"), meta = el("div", "meta");
+  user.append(el("div", "bubble", text));
+  bot.append(answer, meta);
+  $("messages").append(user, bot);
+  updateClear();
+  state.busy = true;
+  updateButtons();
+  $("thread").scrollTop = $("thread").scrollHeight;
+  try {
+    const t0 = performance.now();
+    const res = await fetch("/v1/audio/speech", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, input: text, voice: $("voice").value || "default", response_format: "wav" }),
+    });
+    if (!res.ok) throw new Error(await apiError(res));
+    const blob = await res.blob(), total = (performance.now() - t0) / 1000;
+    let seconds, peaks;
+    try { const d = await decode(blob); seconds = d.duration; peaks = peaksOf(d.getChannelData(0)); } catch {}
+    const card = player({ blob, peaks, name: "speech.wav", seconds });
+    answer.className = "answer";
+    answer.replaceChildren(card);
+    const dl = el("a", "act");
+    dl.innerHTML = ICON.download + "Download";
+    dl.href = URL.createObjectURL(blob);
+    dl.download = "speech.wav";
+    meta.append(dl);
+    for (const s of statsOf({ total, seconds, rtf: seconds ? total / seconds : undefined, bytes: blob.size })) meta.append(el("span", "", s));
+    meta.title = model;
+    card.querySelector(".play").click();
+  } catch (e) {
+    answer.className = "answer error";
+    answer.textContent = e.message;
+  }
+  state.busy = false;
+  updateButtons();
+  $("thread").scrollTop = $("thread").scrollHeight;
+}
+$("send").onclick = () => { if (!$("send").disabled) speak(); };
+
+function autosize() { const t = $("tts-text"); t.style.height = "auto"; t.style.height = Math.min(220, t.scrollHeight) + "px"; }
+$("tts-text").oninput = () => { autosize(); updateButtons(); };
+$("tts-text").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("send").click(); } };
+addEventListener("keydown", (e) => { if (e.key === "Enter" && state.mode === "asr" && document.activeElement === document.body) $("transcribe").click(); });
+$("asr-model").onchange = $("tts-model").onchange = updateButtons;
+addEventListener("resize", redrawWaves);
+
+stageIdle();
+loadModels();
+</script>
+</body>
+</html>

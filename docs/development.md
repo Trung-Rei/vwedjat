@@ -111,7 +111,8 @@ src/
   scheduling/                 one file per scheduler
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
-                              downloads)   (library vwedjat_serve)
+                              downloads), webui/index.html (the page at GET /, embedded by
+                              cmake/embed.cmake)   (library vwedjat_serve)
   models/
     registry.cpp              list of supported models
     <name>/
@@ -122,7 +123,7 @@ tools/cli/                    the vwedjat command: serve, bench, inspect, device
 tests/                        scheduler, pipeline (threaded), model loading, layers, WAV, metrics, downloads
 examples/monitoring/          Prometheus + Grafana with the vwedjat dashboard
 examples/vkong/               build, benchmark and serve on a rented GPU
-cmake/                        ggml, nlohmann_json, cpp-httplib
+cmake/                        ggml, nlohmann_json, cpp-httplib (+ OpenSSL), embed.cmake
 ```
 
 The engine (library `vwedjat`) takes and returns mono float PCM. File formats (WAV) and

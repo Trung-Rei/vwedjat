@@ -3,6 +3,7 @@
 #include "serve/audio.hpp"
 #include "serve/openapi.hpp"
 #include "serve/protocol.hpp"
+#include "serve/webui.hpp"
 
 #include <vwedjat/metrics.hpp>
 
@@ -11,6 +12,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <thread>
 
 namespace vwedjat::serve {
 
@@ -39,14 +41,19 @@ std::string sse(const json & event) {
 // The model named in the request (by its served name or its architecture) when it
 // serves this task, otherwise the first one that does, so clients sending
 // "whisper-1" or "tts-1" still work.
-Client * pick(std::vector<ServedModel> & models, Task task, const std::string & name) {
-    Client * first = nullptr;
+ServedModel * pick_model(std::vector<ServedModel> & models, Task task, const std::string & name) {
+    ServedModel * first = nullptr;
     for (auto & m : models) {
         if (m.model->task() != task) continue;
-        if (name == m.name || name == m.model->arch()) return m.client.get();
-        if (!first) first = m.client.get();
+        if (name == m.name || name == m.model->arch()) return &m;
+        if (!first) first = &m;
     }
     return first;
+}
+
+Client * pick(std::vector<ServedModel> & models, Task task, const std::string & name) {
+    ServedModel * m = pick_model(models, task, name);
+    return m ? m->client.get() : nullptr;
 }
 
 // Output of a request read on a streaming response. The first item is read before
@@ -203,7 +210,88 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
 
 } // namespace
 
-void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics) {
+// OpenAI's Realtime transcription over a WebSocket, the part a live microphone needs:
+//   client  input_audio_buffer.append {audio: base64 PCM16}, or a binary frame of raw
+//           PCM16; input_audio_buffer.commit when the speaker is done
+//   server  transcription_session.created; conversation.item.input_audio_transcription.delta
+//           as text is decoded; ...completed with the whole transcript; error
+// PCM16 is mono at the model's sample rate (session.created says which), not OpenAI's
+// 24 kHz, as the server does not resample yet. One utterance per connection.
+// TODO: several utterances per connection (server VAD), and input_audio_transcription.model in session.update
+void realtime(std::vector<ServedModel> & models, const httplib::Request & req, httplib::ws::WebSocket & ws) {
+    auto send = [&ws](const json & event) { ws.send(event.dump()); };
+    auto error = [](const std::string & message) {
+        return json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", message}}}};
+    };
+    ServedModel * m = pick_model(models, Task::ASR, req.get_param_value("model"));
+    if (!m) {
+        send(error("no ASR model is loaded"));
+        ws.close();
+        return;
+    }
+    Client &          client = *m->client;
+    const std::string id     = client.open_session();
+    const std::string item   = "item_" + id;
+    send({{"type", "transcription_session.created"},
+          {"session", {{"model", m->name}, {"input_audio_format", "pcm16"}, {"input_sample_rate", m->model->sample_rate()}}}});
+
+    // text goes out as it is decoded, while audio keeps coming in
+    std::thread out([&] {
+        std::string text;
+        for (;;) {
+            const StreamItem it = client.recv(id);
+            if (!it.error.empty()) {
+                send(error(it.error));
+                break;
+            }
+            if (!it.data.text.empty()) {
+                text += it.data.text;
+                send({{"type", "conversation.item.input_audio_transcription.delta"}, {"item_id", item},
+                      {"content_index", 0}, {"delta", it.data.text}});
+            }
+            if (it.done) {
+                send({{"type", "conversation.item.input_audio_transcription.completed"}, {"item_id", item},
+                      {"content_index", 0}, {"transcript", text}});
+                break;
+            }
+        }
+    });
+
+    auto append = [&](std::vector<float> pcm) {
+        if (pcm.empty()) return;
+        StagePayload chunk;
+        chunk.pcm = std::move(pcm);
+        client.append_session(id, chunk);
+    };
+    std::string msg;
+    bool committed = false;
+    while (!committed) {
+        const httplib::ws::ReadResult r = ws.read(msg);
+        if (r == httplib::ws::Fail) break;
+        try {
+            if (r == httplib::ws::Binary) {
+                append(decode_pcm16(msg));
+            } else if (r == httplib::ws::Text) {
+                const json event = json::parse(msg);
+                const std::string type = event.value("type", "");
+                if (type == "input_audio_buffer.append") {
+                    append(decode_pcm16(decode_base64(event.at("audio").get<std::string>())));
+                } else if (type == "input_audio_buffer.commit") {
+                    committed = true;
+                } else if (type != "session.update" && type != "transcription_session.update") {
+                    send(error("unsupported event type '" + type + "'"));
+                }
+            }
+        } catch (const std::exception & e) {
+            send(error(e.what()));
+        }
+    }
+    client.close_session(id); // committed, or the client went away: flush what was sent
+    out.join();
+    ws.close();
+}
+
+void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics, bool webui) {
     app.set_exception_handler([](const httplib::Request &, httplib::Response & res, std::exception_ptr ep) {
         try {
             std::rethrow_exception(ep);
@@ -239,12 +327,21 @@ void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool e
     app.Get("/docs", [](const httplib::Request &, httplib::Response & res) {
         res.set_content(swagger_page(), "text/html; charset=utf-8");
     });
+    app.WebSocket("/v1/realtime", [&models](const httplib::Request & req, httplib::ws::WebSocket & ws) {
+        realtime(models, req, ws);
+    });
+    if (webui) {
+        app.Get("/", [](const httplib::Request &, httplib::Response & res) {
+            const std::string_view page = webui_page();
+            res.set_content(page.data(), page.size(), "text/html; charset=utf-8");
+        });
+    }
     if (enable_metrics) {
         app.Get("/metrics", [](const httplib::Request &, httplib::Response & res) {
             res.set_content(metrics::render(), "text/plain; version=0.0.4; charset=utf-8");
         });
     }
-    // TODO: /v1/realtime and /v1/audio/speech/stream (WebSocket), /v1/audio/voices
+    // TODO: /v1/audio/speech/stream (WebSocket), /v1/audio/voices
 }
 
 } // namespace vwedjat::serve

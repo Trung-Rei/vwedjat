@@ -38,5 +38,19 @@ int main() {
         threw = true;
     }
     CHECK(threw);
+
+    // raw PCM16 and base64, as the realtime API receives audio
+    const std::vector<float> pcm = decode_pcm16(std::string("\x00\x80\xff\x7f\x00\x00", 6));
+    CHECK(pcm.size() == 3 && pcm[0] == -1.0f && pcm[1] == 32767.0f / 32768.0f && pcm[2] == 0.0f);
+    CHECK(decode_pcm16(encode_pcm16({0.25f, -0.5f}))[1] == -0.5f);
+    threw = false;
+    try { decode_pcm16("abc"); } catch (const std::runtime_error &) { threw = true; }
+    CHECK(threw);
+    CHECK(decode_base64("aGVsbG8gd29ybGQ=") == "hello world");
+    CHECK(decode_base64("aGVsbG8gd29ybGQ") == "hello world"); // padding is optional
+    CHECK(decode_base64("_-8=") == "\xff\xef");              // URL-safe alphabet
+    threw = false;
+    try { decode_base64("aGV*"); } catch (const std::runtime_error &) { threw = true; }
+    CHECK(threw);
     return 0;
 }

@@ -117,3 +117,6 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **Fetched headers keep their archive time** with `DOWNLOAD_EXTRACT_TIMESTAMP TRUE`: after a
   version bump, objects built against the old header are not rebuilt and mix two ABIs
   (a crash in httplib). Keep it `FALSE`.
+- **`CPPHTTPLIB_OPENSSL_SUPPORT` changes httplib's classes.** Every file that includes
+  `httplib.h` must see the same value, so it is set on the `httplib` target
+  (`cmake/httplib.cmake`), never on one library or test.

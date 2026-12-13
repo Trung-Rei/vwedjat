@@ -64,26 +64,17 @@ if (VWEDJAT_BUILD_SERVER)
         target_compile_options(vwedjat_serve PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    # --model user/name downloads from Hugging Face over HTTPS
-    if (VWEDJAT_HF_DOWNLOAD)
-        if (APPLE AND NOT OPENSSL_ROOT_DIR)
-            foreach (prefix /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3)
-                if (EXISTS "${prefix}")
-                    set(OPENSSL_ROOT_DIR "${prefix}")
-                    break()
-                endif()
-            endforeach()
-        endif()
-        find_package(OpenSSL 3 QUIET)
+    if (VWEDJAT_HAS_HF) # cmake/httplib.cmake found OpenSSL
+        target_compile_definitions(vwedjat_serve PRIVATE VWEDJAT_HAS_HF)
     endif()
-    if (OpenSSL_FOUND)
-        message(STATUS "vwedjat: Hugging Face downloads (OpenSSL ${OPENSSL_VERSION})")
-        target_compile_definitions(vwedjat_serve PRIVATE VWEDJAT_HAS_HF CPPHTTPLIB_OPENSSL_SUPPORT)
-        target_link_libraries(vwedjat_serve PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-        if (APPLE) # httplib reads the CA certificates from the keychain
-            target_link_libraries(vwedjat_serve PRIVATE "-framework CoreFoundation" "-framework Security")
-        endif()
-    else()
-        message(STATUS "vwedjat: no OpenSSL 3, --model takes local paths only")
-    endif()
+
+    # the page at GET /, embedded in the binary
+    set(webui_html ${CMAKE_CURRENT_SOURCE_DIR}/serve/webui/index.html)
+    set(webui_cpp  ${CMAKE_CURRENT_BINARY_DIR}/webui_index.cpp)
+    add_custom_command(OUTPUT ${webui_cpp}
+        COMMAND ${CMAKE_COMMAND} -DIN=${webui_html} -DOUT=${webui_cpp} -DNAME=vwedjat_webui_index
+                -P ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
+        DEPENDS ${webui_html} ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
+        COMMENT "Embedding the web UI")
+    target_sources(vwedjat_serve PRIVATE serve/webui.cpp ${webui_cpp})
 endif()
