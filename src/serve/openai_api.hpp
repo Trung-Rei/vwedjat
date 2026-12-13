@@ -7,6 +7,7 @@
 //   GET  /model_info
 //   POST /v1/audio/transcriptions
 //   POST /v1/audio/speech
+//   GET  /metrics                    (with enable_metrics)
 
 #include <vwedjat/client.hpp>
 #include <vwedjat/model.hpp>
@@ -28,6 +29,6 @@ struct ServedModel {
     std::unique_ptr<Client>         client;
 };
 
-void create_app(httplib::Server & app, std::vector<ServedModel> & models);
+void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics = false);
 
 } // namespace vwedjat::serve

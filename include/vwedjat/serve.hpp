@@ -13,6 +13,8 @@ struct ServerArgs {
     int                      port      = 8080;
     int                      n_threads = 16;    // HTTP threads; each open request holds one
     std::string              device;            // where the weights go; empty = first GPU, else CPU
+    bool                     enable_metrics = false; // GET /metrics, Prometheus text format
+    std::string              trace_path;        // Chrome trace of stage batches and model spans; empty = none
 };
 
 // Loads the models, starts their pipelines and serves until SIGINT / SIGTERM.

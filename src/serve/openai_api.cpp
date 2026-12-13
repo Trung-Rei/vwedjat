@@ -3,6 +3,7 @@
 #include "serve/audio.hpp"
 #include "serve/protocol.hpp"
 
+#include <vwedjat/metrics.hpp>
 
 #include <httplib.h>
 
@@ -200,7 +201,7 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
 
 } // namespace
 
-void create_app(httplib::Server & app, std::vector<ServedModel> & models) {
+void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics) {
     app.set_exception_handler([](const httplib::Request &, httplib::Response & res, std::exception_ptr ep) {
         try {
             std::rethrow_exception(ep);
@@ -230,6 +231,11 @@ void create_app(httplib::Server & app, std::vector<ServedModel> & models) {
     app.Post("/v1/audio/speech", [&models](const httplib::Request & req, httplib::Response & res) {
         speech(models, req, res);
     });
+    if (enable_metrics) {
+        app.Get("/metrics", [](const httplib::Request &, httplib::Response & res) {
+            res.set_content(metrics::render(), "text/plain; version=0.0.4; charset=utf-8");
+        });
+    }
     // TODO: /v1/realtime and /v1/audio/speech/stream (WebSocket), /v1/audio/voices
 }
 

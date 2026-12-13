@@ -5,6 +5,8 @@
 
 #include "serve/openai_api.hpp"
 
+#include <vwedjat/metrics.hpp>
+
 #include <httplib.h>
 
 #include <csignal>
@@ -24,6 +26,10 @@ int launch_server(const ServerArgs & args) {
             throw std::invalid_argument("no model given (-m)");
         }
         init_backends();
+        if (!args.trace_path.empty()) {
+            trace::start(args.trace_path);
+            std::printf("tracing to %s\n", args.trace_path.c_str());
+        }
         for (const std::string & path : args.model_paths) {
             serve::ServedModel m;
             LoadOptions opts;
@@ -51,7 +57,7 @@ int launch_server(const ServerArgs & args) {
         std::printf("%s %s -> %d\n", req.method.c_str(), req.path.c_str(), res.status);
         std::fflush(stdout);
     });
-    serve::create_app(app, models);
+    serve::create_app(app, models, args.enable_metrics);
 
     g_app = &app;
     std::signal(SIGINT,  [](int) { if (g_app) g_app->stop(); });
@@ -61,7 +67,8 @@ int launch_server(const ServerArgs & args) {
         std::fprintf(stderr, "error: cannot listen on %s:%d\n", args.host.c_str(), args.port);
         return 1;
     }
-    std::printf("listening on http://%s:%d\n", args.host.c_str(), args.port);
+    std::printf("listening on http://%s:%d%s\n", args.host.c_str(), args.port,
+                args.enable_metrics ? " (metrics at /metrics)" : "");
     std::fflush(stdout);
     app.listen_after_bind();
     g_app = nullptr;
@@ -71,6 +78,7 @@ int launch_server(const ServerArgs & args) {
         m.client.reset();
         m.runner->stop();
     }
+    trace::stop();
     return 0;
 }
 
