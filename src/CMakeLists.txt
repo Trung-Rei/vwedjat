@@ -1,5 +1,6 @@
 add_library(vwedjat STATIC
     core/backend.cpp
+    core/metrics.cpp
     core/model_loader.cpp
     core/gguf_loader.cpp
     core/safetensors_loader.cpp

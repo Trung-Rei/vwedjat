@@ -34,6 +34,9 @@ build/cpu-debug/bin/vwedjat inspect <model.gguf>   # detection, hparams, pipelin
 - Errors: `std::runtime_error` for bad input and checkpoints, `std::logic_error` for code
   not implemented yet. Messages name the file, the tensor or key, and both values.
 - Unfinished code is `// TODO: <what is missing>`.
+- Measure with the framework, not ad hoc timers: time model steps with `metrics::Span`
+  (`<vwedjat/metrics.hpp>`), and report numbers from `vwedjat bench`. New runtime metrics
+  are `vwedjat_<name>` with a `model` label (Prometheus names have no `:`).
 - Only `include/vwedjat/` is public (`<vwedjat/...>`); internal headers are included as
   `"core/..."`, `"pipeline/..."`, `"models/..."`.
 - The engine takes and returns mono float PCM. WAV and HTTP stay in `src/serve/`.

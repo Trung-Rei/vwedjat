@@ -1,0 +1,263 @@
+// vwedjat bench: latency and throughput of a model, from the client's side and from the
+// framework metrics (stage batches, model spans) over the measured rounds only.
+//
+//   ASR:  vwedjat bench -m MODEL [--device D] [--streams N] [--rounds R] [--realtime] AUDIO.wav
+//   TTS:  vwedjat bench -m MODEL [--device D] [--streams N] [--rounds R] --text "..."
+//
+// Every stream of a round gets the same input; their outputs must be identical,
+// which also checks that streams sharing a stage keep separate state.
+
+#include <vwedjat/vwedjat.hpp>
+
+#include "serve/audio.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace vwedjat {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double seconds(Clock::duration d) {
+    return std::chrono::duration<double>(d).count();
+}
+
+struct Options {
+    std::string model_path, device, audio_path, text, trace_path;
+    int  n_streams = 1;
+    int  rounds    = 3;
+    bool realtime  = false;
+    bool warmup    = true;
+};
+
+// One request as the client sees it.
+struct Run {
+    std::string       id, text, error;
+    std::vector<float> pcm;
+    Clock::time_point first_output, done, input_closed;
+    bool              has_output = false;
+};
+
+double percentile(std::vector<double> v, double q) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return v[std::min(v.size() - 1, size_t(q * double(v.size())))];
+}
+
+std::string ms(double s) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.1f ms", 1000.0 * s);
+    return buf;
+}
+
+std::string label(const metrics::Labels & labels, const std::string & key) {
+    for (const auto & [k, v] : labels) if (k == key) return v;
+    return "";
+}
+
+// One round: n_streams requests at once, fed in 160 ms pieces (ASR) or whole (TTS).
+std::vector<Run> run_round(Client & client, const Options & o, const std::vector<float> & audio, int sample_rate,
+                           Clock::time_point & start) {
+    const bool asr = client.model().task() == Task::ASR;
+    std::vector<Run> runs(static_cast<size_t>(o.n_streams));
+    start = Clock::now();
+    for (auto & r : runs) {
+        if (asr) {
+            r.id = client.open_session();
+        } else {
+            OmniRequest req;
+            req.inputs.text = o.text;
+            r.id = client.submit(req);
+            r.input_closed = Clock::now();
+        }
+    }
+    std::vector<std::thread> readers;
+    for (auto & r : runs) {
+        readers.emplace_back([&client, &r] {
+            for (;;) {
+                const StreamItem item = client.recv(r.id);
+                if (!item.error.empty()) r.error = item.error;
+                if (!r.has_output && !item.data.empty()) {
+                    r.has_output   = true;
+                    r.first_output = Clock::now();
+                }
+                r.text += item.data.text;
+                r.pcm.insert(r.pcm.end(), item.data.pcm.begin(), item.data.pcm.end());
+                if (item.done) break;
+            }
+            r.done = Clock::now();
+        });
+    }
+    if (asr) {
+        const size_t piece = size_t(sample_rate) * 160 / 1000;
+        for (size_t i = 0, k = 0; i < audio.size(); i += piece, ++k) {
+            if (o.realtime) std::this_thread::sleep_until(start + std::chrono::milliseconds(160 * k));
+            StagePayload chunk;
+            chunk.pcm.assign(audio.begin() + std::ptrdiff_t(i), audio.begin() + std::ptrdiff_t(std::min(audio.size(), i + piece)));
+            for (const auto & r : runs) client.append_session(r.id, chunk);
+        }
+        if (o.realtime) { // the input ends when its audio does
+            std::this_thread::sleep_until(start + std::chrono::duration_cast<Clock::duration>(
+                                                      std::chrono::duration<double>(double(audio.size()) / sample_rate)));
+        }
+        const auto closed = Clock::now();
+        for (auto & r : runs) {
+            r.input_closed = closed;
+            client.close_session(r.id);
+        }
+    }
+    for (auto & t : readers) t.join();
+    for (const auto & r : runs) {
+        if (!r.error.empty()) throw std::runtime_error(r.error);
+        if (r.text != runs[0].text || r.pcm.size() != runs[0].pcm.size()) {
+            throw std::runtime_error("streams of one round gave different outputs");
+        }
+    }
+    return runs;
+}
+
+} // namespace
+
+int bench(int argc, char ** argv) {
+    Options o;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
+            return argv[++i];
+        };
+        if (a == "-m" || a == "--model") o.model_path = value();
+        else if (a == "--device")        o.device = value();
+        else if (a == "--streams")       o.n_streams = std::stoi(value());
+        else if (a == "--rounds")        o.rounds = std::stoi(value());
+        else if (a == "--realtime")      o.realtime = true;
+        else if (a == "--no-warmup")     o.warmup = false;
+        else if (a == "--text")          o.text = value();
+        else if (a == "--trace")         o.trace_path = value();
+        else if (!a.empty() && a[0] == '-') throw std::invalid_argument("unknown option " + a);
+        else if (o.audio_path.empty())   o.audio_path = a;
+        else throw std::invalid_argument("more than one input file");
+    }
+    if (o.model_path.empty()) throw std::invalid_argument("bench needs -m MODEL");
+    if (o.n_streams < 1 || o.rounds < 1) throw std::invalid_argument("--streams and --rounds must be at least 1");
+
+    const auto t_load = Clock::now();
+    LoadOptions lo;
+    lo.device = o.device;
+    const auto model = load_model(o.model_path, lo);
+    PipelineRunner runner(*model);
+    runner.start();
+    Client client(runner);
+    const double load_s = seconds(Clock::now() - t_load);
+    const bool   asr    = model->task() == Task::ASR;
+    const int    sample_rate = int(model->sample_rate());
+
+    std::vector<float> audio;
+    if (asr) {
+        if (o.audio_path.empty()) throw std::invalid_argument("an ASR bench needs AUDIO.wav");
+        std::ifstream file(o.audio_path, std::ios::binary);
+        if (!file) throw std::runtime_error("cannot open " + o.audio_path);
+        std::stringstream bytes;
+        bytes << file.rdbuf();
+        Audio a = decode_wav(bytes.str());
+        if (a.sample_rate != sample_rate) {
+            throw std::runtime_error(o.audio_path + " is " + std::to_string(a.sample_rate) + " Hz, the model takes " +
+                                     std::to_string(sample_rate) + " Hz");
+        }
+        audio = std::move(a.samples);
+    } else if (o.text.empty()) {
+        throw std::invalid_argument("a TTS bench needs --text");
+    }
+
+    std::printf("model   %s: %s\n", model->arch(), model->describe().c_str());
+    std::printf("load    %.2f s\n", load_s);
+
+    Clock::time_point start;
+    if (o.warmup) { // first graphs, allocations, caches: not measured
+        Options w = o;
+        w.n_streams = 1;
+        w.realtime  = false;
+        run_round(client, w, audio, sample_rate, start);
+    }
+    if (!o.trace_path.empty()) trace::start(o.trace_path);
+    const auto before = metrics::snapshot();
+
+    std::vector<double> first, final_, e2e, round_s;
+    double audio_in = 0.0, audio_out = 0.0;
+    std::string text;
+    for (int r = 0; r < o.rounds; ++r) {
+        const auto runs = run_round(client, o, audio, sample_rate, start);
+        double last = 0.0;
+        for (const auto & x : runs) {
+            if (x.has_output) first.push_back(seconds(x.first_output - start));
+            final_.push_back(seconds(x.done - x.input_closed));
+            e2e.push_back(seconds(x.done - start));
+            last = std::max(last, seconds(x.done - start));
+            audio_in  += double(audio.size()) / sample_rate;
+            audio_out += double(x.pcm.size()) / sample_rate;
+        }
+        round_s.push_back(last);
+        text = runs[0].text;
+    }
+    const auto after = metrics::snapshot();
+    if (!o.trace_path.empty()) trace::stop();
+
+    double busy = 0.0;
+    for (double s : round_s) busy += s;
+    const double media = asr ? audio_in : audio_out; // seconds of audio handled
+    char input[64];
+    if (asr) std::snprintf(input, sizeof(input), "%.2f s of audio", double(audio.size()) / sample_rate);
+    else     std::snprintf(input, sizeof(input), "%zu bytes of text", o.text.size());
+    std::printf("input   %s, %d stream(s) x %d round(s), %s\n", input, o.n_streams, o.rounds,
+                o.realtime ? "fed at real time" : "as fast as possible");
+    if (!o.realtime) {
+        std::printf("speed   RTF %.4f per stream (processing / audio), %.1fx real time in total\n",
+                    percentile(round_s, 0.5) / (media / o.rounds / o.n_streams), media / busy);
+    }
+    std::printf("client  %-22s p50 %-10s p95 %-10s max %s\n", "first output", ms(percentile(first, .5)).c_str(),
+                ms(percentile(first, .95)).c_str(), ms(percentile(first, 1)).c_str());
+    std::printf("        %-22s p50 %-10s p95 %-10s max %s\n", asr ? "end of audio -> final" : "end of input -> final",
+                ms(percentile(final_, .5)).c_str(), ms(percentile(final_, .95)).c_str(), ms(percentile(final_, 1)).c_str());
+    std::printf("        %-22s p50 %-10s p95 %-10s max %s\n", "whole request", ms(percentile(e2e, .5)).c_str(),
+                ms(percentile(e2e, .95)).c_str(), ms(percentile(e2e, 1)).c_str());
+
+    // stage batches and model spans over the measured rounds
+    std::map<std::string, const metrics::Sample *> base;
+    for (const auto & s : before) base[s.name + label(s.labels, "stage") + label(s.labels, "span") + label(s.labels, "model")] = &s;
+    for (const auto & s : after) {
+        if (!s.is_histogram || label(s.labels, "model") != model->arch()) continue;
+        const bool batch = s.name == "vwedjat_stage_batch_latency_seconds";
+        const bool span  = s.name == "vwedjat_model_span_seconds";
+        if (!batch && !span) continue;
+        std::vector<uint64_t> c = s.counts;
+        double sum = s.sum;
+        auto it = base.find(s.name + label(s.labels, "stage") + label(s.labels, "span") + label(s.labels, "model"));
+        if (it != base.end()) {
+            for (size_t i = 0; i < c.size(); ++i) c[i] -= it->second->counts[i];
+            sum -= it->second->sum;
+        }
+        uint64_t n = 0;
+        for (uint64_t k : c) n += k;
+        if (n == 0) continue;
+        const std::string what = batch ? "stage " + label(s.labels, "stage") + " batch"
+                                       : label(s.labels, "stage") + "/" + label(s.labels, "span");
+        std::printf("%-7s %-22s n %-7llu mean %-10s p95~ %-10s total %.2f s (%.0f%% of wall)\n", batch ? "stage" : "span",
+                    what.c_str(), (unsigned long long) n, ms(sum / double(n)).c_str(),
+                    ms(metrics::quantile(s.bounds, c, 0.95)).c_str(), sum, 100.0 * sum / busy);
+    }
+    if (asr) std::printf("text    %s\n", text.c_str());
+    if (!o.trace_path.empty()) std::printf("trace   %s (open in https://ui.perfetto.dev)\n", o.trace_path.c_str());
+    return 0;
+}
+
+} // namespace vwedjat

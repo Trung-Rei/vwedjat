@@ -3,6 +3,7 @@
 #include "pipeline/coordinator.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 
 namespace vwedjat {
@@ -11,11 +12,26 @@ namespace {
 constexpr size_t kMaxAbortedIds = 4096;
 }
 
-Stage::Stage(const StageConfig & config, std::unique_ptr<ModelRunner> model_runner, Coordinator & coordinator)
+Stage::Stage(const StageConfig & config, std::unique_ptr<ModelRunner> model_runner, Coordinator & coordinator,
+             const std::string & model_name)
     : config_(config),
+      model_name_(model_name),
       scheduler_(make_scheduler(config.scheduler, config.params)),
       model_runner_(std::move(model_runner)),
-      coordinator_(coordinator) {}
+      coordinator_(coordinator),
+      batch_latency_(metrics::histogram("vwedjat_stage_batch_latency_seconds", "Time of one run_batch of a stage",
+                                        {{"model", model_name}, {"stage", config.name}})),
+      batch_size_(metrics::histogram("vwedjat_stage_batch_size", "Requests in one batch of a stage",
+                                     {{"model", model_name}, {"stage", config.name}}, metrics::size_buckets())),
+      busy_(metrics::counter("vwedjat_stage_busy_seconds_total", "Time a stage spent in run_batch",
+                             {{"model", model_name}, {"stage", config.name}})),
+      running_reqs_(metrics::gauge("vwedjat_stage_running_reqs", "Requests holding a slot of a stage",
+                                   {{"model", model_name}, {"stage", config.name}})),
+      queue_reqs_(metrics::gauge("vwedjat_stage_queue_reqs", "Requests waiting for a slot of a stage",
+                                 {{"model", model_name}, {"stage", config.name}})) {
+    metrics::gauge("vwedjat_stage_max_slots", "Slots (request states) of a stage",
+                   {{"model", model_name}, {"stage", config.name}}).set(config.params.max_slots);
+}
 
 Stage::~Stage() {
     stop();
@@ -37,6 +53,9 @@ void Stage::stop() {
 }
 
 void Stage::event_loop() {
+    metrics::set_thread_labels(model_name_, config_.name);
+    trace::set_thread_name(model_name_ + "/" + config_.name);
+
     bool busy = false; // something changed last iteration: don't sleep
     while (running_) {
         std::vector<IncomingMessage> messages = inbox_.get_all(/*block =*/ !busy);
@@ -55,6 +74,9 @@ void Stage::event_loop() {
 
         busy |= retire_done();
         busy |= admit_waiting(); // slots freed by retired requests
+
+        running_reqs_.set(double(scheduler_->n_active()));
+        queue_reqs_.set(double(waiting_queue_.size()));
     }
 }
 
@@ -129,6 +151,25 @@ void Stage::run_batch(const ScheduleBatch & batch) {
     for (const BatchItem & item : batch.items) {
         inputs.push_back(item.phase == Phase::Prefill ? input_[item.id].take_front(item.n_units) : StagePayload{});
     }
+
+    const auto start = std::chrono::steady_clock::now();
+    struct Timer { // also when run_batch throws
+        Stage & stage;
+        const ScheduleBatch & batch;
+        std::chrono::steady_clock::time_point start;
+        ~Timer() {
+            const auto end = std::chrono::steady_clock::now();
+            const double s = std::chrono::duration<double>(end - start).count();
+            stage.batch_latency_.observe(s);
+            stage.batch_size_.observe(double(batch.items.size()));
+            stage.busy_.inc(s);
+            if (trace::enabled()) {
+                trace::event("batch", "stage", start, end,
+                             "{\"requests\":" + std::to_string(batch.items.size()) +
+                             ",\"units\":" + std::to_string(batch.n_units()) + "}");
+            }
+        }
+    } timer{*this, batch, start};
 
     try {
         for (ModelRunnerOutput & out : model_runner_->run_batch(batch, inputs)) {

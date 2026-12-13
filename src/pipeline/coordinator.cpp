@@ -12,6 +12,43 @@ bool ended(RequestState state) {
 
 } // namespace
 
+Coordinator::Metrics::Metrics(const std::string & model)
+    : requests(metrics::counter("vwedjat_num_requests_total", "Requests received", {{"model", model}})),
+      failed(metrics::counter("vwedjat_num_failed_requests_total", "Requests that ended with an error", {{"model", model}})),
+      aborted(metrics::counter("vwedjat_num_aborted_requests_total", "Requests aborted by the client", {{"model", model}})),
+      active(metrics::gauge("vwedjat_num_active_requests", "Requests in the pipeline", {{"model", model}})),
+      e2e(metrics::histogram("vwedjat_e2e_request_latency_seconds", "From submit to the last output", {{"model", model}})),
+      first_output(metrics::histogram("vwedjat_time_to_first_output_seconds",
+                                      "From submit to the first output (text for ASR, audio for TTS)", {{"model", model}})),
+      final_output(metrics::histogram("vwedjat_final_latency_seconds",
+                                      "From the end of the input to the last output", {{"model", model}})),
+      audio_in(metrics::counter("vwedjat_audio_input_seconds_total", "Seconds of audio received", {{"model", model}})),
+      audio_out(metrics::counter("vwedjat_audio_output_seconds_total", "Seconds of audio produced", {{"model", model}})),
+      text_in(metrics::counter("vwedjat_text_input_bytes_total", "Bytes of text received", {{"model", model}})),
+      text_out(metrics::counter("vwedjat_text_output_bytes_total", "Bytes of text produced", {{"model", model}})) {}
+
+Coordinator::Coordinator(const Model & model)
+    : sample_rate_(model.sample_rate() > 0 ? double(model.sample_rate()) : 1.0), metrics_(model.arch()) {}
+
+void Coordinator::count_input(RequestInfo & info, const StagePayload & data, bool input_done) {
+    metrics_.audio_in.inc(double(data.pcm.size()) / sample_rate_);
+    metrics_.text_in.inc(double(data.text.size()));
+    if (input_done && !info.input_done) {
+        info.input_done   = true;
+        info.input_closed = Clock::now();
+    }
+}
+
+void Coordinator::count_end(const RequestInfo & info, RequestState state) {
+    metrics_.active.dec();
+    if (state == RequestState::Failed)  metrics_.failed.inc();
+    if (state == RequestState::Aborted) metrics_.aborted.inc();
+    if (state != RequestState::Completed) return;
+    const auto now = Clock::now();
+    metrics_.e2e.observe(std::chrono::duration<double>(now - info.submitted).count());
+    if (info.input_done) metrics_.final_output.observe(std::chrono::duration<double>(now - info.input_closed).count());
+}
+
 void Coordinator::register_stage(Stage * stage) {
     std::lock_guard<std::mutex> lock(mu_);
     stages_.push_back(stage);
@@ -20,9 +57,13 @@ void Coordinator::register_stage(Stage * stage) {
 std::string Coordinator::submit(const OmniRequest & request, bool input_done) {
     std::lock_guard<std::mutex> lock(mu_);
     const std::string id = "req-" + std::to_string(next_id_++);
-    auto info   = std::make_shared<RequestInfo>();
-    info->state = RequestState::Running;
+    auto info       = std::make_shared<RequestInfo>();
+    info->state     = RequestState::Running;
+    info->submitted = Clock::now();
     requests_[id] = info;
+    metrics_.requests.inc();
+    metrics_.active.inc();
+    count_input(*info, request.inputs, input_done);
 
     // TODO: request.params for stages that read them (voice, language)
     Stage * entry = stages_.front();
@@ -39,6 +80,7 @@ void Coordinator::append(const std::string & request_id, const StagePayload & ch
     if (it == requests_.end() || ended(it->second->state)) {
         return;
     }
+    count_input(*it->second, chunk, input_done);
     Stage * entry = stages_.front();
     if (!chunk.empty()) {
         entry->submit({request_id, IncomingMessage::Type::StreamChunk, chunk});
@@ -86,8 +128,15 @@ void Coordinator::handle_stream(const StreamMessage & msg) {
     if (it == requests_.end() || ended(it->second->state)) {
         return; // aborted or failed meanwhile
     }
-    it->second->items.push_back({msg.data, false, ""});
-    it->second->cv.notify_all();
+    RequestInfo & info = *it->second;
+    if (!info.has_output && !msg.data.empty()) {
+        info.has_output = true;
+        metrics_.first_output.observe(std::chrono::duration<double>(Clock::now() - info.submitted).count());
+    }
+    metrics_.audio_out.inc(double(msg.data.pcm.size()) / sample_rate_);
+    metrics_.text_out.inc(double(msg.data.text.size()));
+    info.items.push_back({msg.data, false, ""});
+    info.cv.notify_all();
 }
 
 void Coordinator::handle_completion(const CompleteMessage & msg) {
@@ -98,6 +147,7 @@ void Coordinator::handle_completion(const CompleteMessage & msg) {
     }
     if (msg.success) {
         it->second->state = RequestState::Completed;
+        count_end(*it->second, RequestState::Completed);
         it->second->items.push_back({{}, true, ""});
         it->second->cv.notify_all();
     } else {
@@ -116,6 +166,7 @@ void Coordinator::fail_pending_requests(const std::string & error) {
 
 void Coordinator::end(RequestInfo & info, const std::string & request_id, RequestState state, const std::string & error) {
     info.state = state;
+    count_end(info, state);
     info.items.push_back({{}, true, error});
     info.cv.notify_all();
     for (Stage * stage : stages_) {

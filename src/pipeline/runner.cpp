@@ -12,7 +12,7 @@
 namespace vwedjat {
 
 PipelineRunner::PipelineRunner(const Model & model)
-    : model_(model), config_(model.pipeline_config()), coordinator_(std::make_unique<Coordinator>()) {
+    : model_(model), config_(model.pipeline_config()), coordinator_(std::make_unique<Coordinator>(model)) {
     if (config_.stages.empty()) {
         throw std::invalid_argument(std::string(model.arch()) + ": pipeline has no stages");
     }
@@ -22,7 +22,7 @@ PipelineRunner::PipelineRunner(const Model & model)
         if (by_name.count(stage.name)) {
             throw std::invalid_argument("duplicate stage " + stage.name);
         }
-        stages_.push_back(std::make_unique<Stage>(stage, model.create_model_runner(stage), *coordinator_));
+        stages_.push_back(std::make_unique<Stage>(stage, model.create_model_runner(stage), *coordinator_, model.arch()));
         by_name[stage.name] = stages_.back().get();
         coordinator_->register_stage(stages_.back().get());
     }

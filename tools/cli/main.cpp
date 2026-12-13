@@ -1,6 +1,8 @@
 // vwedjat: command line (sglang_omni/cli/).
 //
 //   vwedjat serve -m MODEL [-m MODEL ...] [--device D] [--host H] [--port P] [--threads N]
+//                 [--enable-metrics] [--trace FILE]
+//   vwedjat bench -m MODEL [--device D] [--streams N] [--rounds R] [--realtime] [--trace FILE] (AUDIO.wav | --text T)
 //   vwedjat inspect MODEL
 //   vwedjat devices
 
@@ -8,6 +10,10 @@
 
 #ifdef VWEDJAT_HAS_SERVER
 #include <vwedjat/serve.hpp>
+
+namespace vwedjat {
+int bench(int argc, char ** argv); // bench.cpp
+}
 #endif
 
 #include <cstdio>
@@ -29,6 +35,16 @@ static int usage(FILE * out, int code) {
         "        --host HOST                address to listen on (default 127.0.0.1)\n"
         "        --port PORT                port (default 8080)\n"
         "        --threads N                HTTP threads = concurrent requests (default 16)\n"
+        "        --enable-metrics           Prometheus metrics at GET /metrics\n"
+        "        --trace FILE               Chrome trace of stage batches and model steps (ui.perfetto.dev)\n"
+        "  bench -m MODEL (AUDIO.wav | --text TEXT)\n"
+        "                                   latency and throughput, client side and per stage / model step\n"
+        "        --device NAME              as for serve\n"
+        "        --streams N                requests at once per round (default 1)\n"
+        "        --rounds R                 measured rounds (default 3), after one warm-up round\n"
+        "        --realtime                 ASR: feed the audio at its pace (default: as fast as possible)\n"
+        "        --no-warmup                measure the first round too\n"
+        "        --trace FILE               Chrome trace of the measured rounds\n"
         "  inspect MODEL                    model, hparams and pipeline of a checkpoint (no weights read)\n"
         "  devices                          ggml devices of this build\n"
         "\n"
@@ -74,6 +90,8 @@ static int serve(int argc, char ** argv) {
         else if (a == "--host")          args.host = value();
         else if (a == "--port")          args.port = std::stoi(value());
         else if (a == "--threads")       args.n_threads = std::stoi(value());
+        else if (a == "--enable-metrics") args.enable_metrics = true;
+        else if (a == "--trace")         args.trace_path = value();
         else throw std::invalid_argument("unknown option " + a);
     }
     return launch_server(args);
@@ -87,8 +105,9 @@ int main(int argc, char ** argv) {
         if (cmd == "inspect" && argc == 3) return inspect(argv[2]);
 #ifdef VWEDJAT_HAS_SERVER
         if (cmd == "serve") return serve(argc, argv);
+        if (cmd == "bench") return bench(argc, argv);
 #else
-        if (cmd == "serve") {
+        if (cmd == "serve" || cmd == "bench") {
             std::fprintf(stderr, "error: built without the server (VWEDJAT_BUILD_SERVER=OFF)\n");
             return 1;
         }

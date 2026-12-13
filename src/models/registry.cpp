@@ -6,11 +6,13 @@
 // To add one: create the folder, declare load_<name>() below, add it to kModels,
 // and list the .cpp files in src/CMakeLists.txt.
 
+#include <vwedjat/metrics.hpp>
 #include <vwedjat/model.hpp>
 
 #include "core/backend.hpp"
 #include "core/model_loader.hpp"
 
+#include <chrono>
 #include <stdexcept>
 
 namespace vwedjat {
@@ -36,10 +38,16 @@ const char * to_string(Task task) {
 }
 
 std::unique_ptr<Model> load_model(const std::string & path, const LoadOptions & opts) {
+    const auto start = std::chrono::steady_clock::now();
     const auto ml = ModelLoader::open(path);
     ggml_backend_dev_t device = opts.weights ? find_device(opts.device) : nullptr;
     for (Loader load : kModels) {
         if (auto model = load(*ml, device)) {
+            if (device) {
+                metrics::gauge("vwedjat_engine_load_weights_time", "Seconds to read the checkpoint and load its weights",
+                               {{"model", model->arch()}})
+                    .set(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+            }
             return model;
         }
     }
