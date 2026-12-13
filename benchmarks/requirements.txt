@@ -1,0 +1,8 @@
+# python -m benchmarks: uv venv && uv pip install -r benchmarks/requirements.txt
+aiohttp
+datasets
+jiwer
+numpy
+soundfile
+whisper-normalizer   # Whisper's English text normalizer, without torch
+# nvidia-ml-py       # optional: GPU utilization and memory per level (NVIDIA)

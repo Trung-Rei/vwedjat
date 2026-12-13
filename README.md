@@ -121,6 +121,26 @@ vwedjat bench --model models/nemotron.gguf --device CUDA0 --streams 8 --realtime
 and the time of each stage and model step. `--trace out.json` writes a trace for
 [Perfetto](https://ui.perfetto.dev).
 
+Accuracy and capacity under load, on a running server (any OpenAI-compatible one), on
+public test sets:
+
+```sh
+uv venv && uv pip install -r benchmarks/requirements.txt
+vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --threads 256 --enable-metrics
+python -m benchmarks --dataset librispeech-clean --concurrency 1,8,32                    # N requests in flight
+python -m benchmarks --dataset librispeech-clean --min-seconds 9.75 --max-seconds 10.25 \
+    --mode sustain --concurrency 64,128,256                                             # N users talking
+python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 8,32      # streaming, /v1/realtime
+```
+
+Per level: latency p50 / p90 / p95 / p99, RTFx (seconds of audio per second), WER, the share
+of texts equal to the sample transcribed alone, and each stage's batch size and busy share
+(from `/metrics`). `--mode` is `closed` (N requests in flight), `burst`
+(N at the same instant), `sustain` (N users, each utterance sent when it ends; delay
+includes queueing) or `realtime` (N live sessions; end of speech to final text). Give
+`serve` at least as many `--threads` as requests in flight. Results go to
+`bench-results/`; `python -m benchmarks --help` has the options.
+
 ### Monitoring
 
 ```sh
