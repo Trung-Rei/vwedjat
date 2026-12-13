@@ -5,7 +5,7 @@ Two recipes that build vwedjat from GitHub on an RTX 4090 and run Nemotron 3.5 A
 
 | Folder | VKong App | What it does |
 |---|---|---|
-| [bench](bench) | task `vwedjat-bench` | builds `cpu-release` and `cuda-release`, runs `ctest` with the real checkpoint (including a transcription of `jfk.wav` that must match NeMo-Speech.cpp), then `vwedjat bench` on CPU and GPU: one stream, 4 and 16 streams, and 1 and 8 streams fed at real time |
+| [bench](bench) | task `vwedjat-bench` | builds `cpu-release` and `cuda-release`, runs `ctest` with the real checkpoint (including a transcription of `jfk.wav` that must match the expected text), then `vwedjat bench` on CPU and GPU: one stream, 4 and 16 streams, and 1 and 8 streams fed at real time |
 | [serve](serve) | service `vwedjat-serve` | builds `cuda-release` and runs `vwedjat serve --enable-metrics` on port 8080 at a public URL |
 
 ## Prerequisites
@@ -26,7 +26,7 @@ vkong validate
 vkong run          # shows the machine and its price, asks, then streams the output
 ```
 
-Setup (tools, two builds, the 742 MB checkpoint, two test WAVs) takes 10-15 minutes
+Setup (tools, two builds, the 742 MB checkpoint, test audio) takes 10-15 minutes
 the first time; `bench.sh` then takes a few minutes. Run it again on the same machine
 after a change with `vkong attach <machine> --update` (the `vk_...` id `vkong run`
 prints). The main README explains the bench output under "Metrics, tracing and

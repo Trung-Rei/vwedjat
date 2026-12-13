@@ -7,7 +7,7 @@
 <!-- Commands and results, pasted. "Should work" is not a result. -->
 
 - Build and tests: <!-- e.g. `ctest --preset cpu-debug`: 6/6 passed -->
-- Reference parity (network code): <!-- NeMo-Speech.cpp commit, checkpoint, input, what matched -->
+- Reference parity (network code): <!-- reference implementation and commit, checkpoint, input, what matched -->
 - Not run: <!-- presets, GPUs, platforms, the real-checkpoint test -->
 
 ## AI usage

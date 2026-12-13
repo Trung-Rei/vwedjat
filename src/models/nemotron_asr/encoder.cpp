@@ -5,13 +5,12 @@
 // Copyright (c) 2025 Jason Ni
 // Licensed under the MIT License.
 //
-// Cache-aware FastConformer encoder, ported from NeMo-Speech.cpp src/asr/encoder/
-// (fastconformer.cpp, cache_aware_encoder.cpp; stock-ggml path only, no
-// NEMO_SPEECH_CUDA_FAST_PATHS, no planar Q8).
+// Modified for vwedjat.
 //
-// Per chunk: causal conv subsampling (x subsampling) -> drop the overlap frames ->
-// n_layer conformer blocks (FF/2, rel-pos MHSA over [K/V cache | chunk], causal conv
-// over [conv cache | chunk], FF/2, LN) -> language prompt fusion -> joint.enc.
+// Cache-aware FastConformer encoder. Per chunk: causal conv subsampling (x subsampling)
+// -> drop the overlap frames -> n_layer conformer blocks (FF/2, rel-pos MHSA over
+// [K/V cache | chunk], causal conv over [conv cache | chunk], FF/2, LN) -> language
+// prompt fusion -> joint.enc.
 // The caches of every slot live on the device; each graph reads the slot's rows
 // and writes them back.
 
@@ -37,7 +36,7 @@ int64_t Params::sub_bins() const {
     return f;
 }
 
-// Tensor names are the NeMo module paths, as NeMo-Speech.cpp's converter writes them.
+// Tensor names are the NeMo module paths, as the GGUF converter writes them.
 EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
     const int64_t d = p.n_embd, ff = p.n_ff, c = p.sub_channels;
     EncoderWeights w;

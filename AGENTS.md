@@ -62,10 +62,11 @@ build/cpu-debug/bin/vwedjat inspect <model.gguf>   # detection, hparams, pipelin
 ## Porting
 
 - Rewrite networks as plain ggml graph code; do not vendor another project's runtime.
-- Keep the original SPDX / license header on every ported file.
-- Nemotron ASR comes from NeMo-Speech.cpp (Apache-2.0). Port the stock-ggml path only,
-  never `NEMO_SPEECH_CUDA_FAST_PATHS`. The README maps our files to theirs.
+- Keep the original SPDX / license header on every ported file, and add "Modified for
+  vwedjat." under it (Apache-2.0 asks modified files to say so).
+- Port the stock-ggml path of a reference only; leave out vendor-specific fast paths.
 - Port one module at a time and compare it with the reference on the same GGUF and input.
+- Name the reference in the PR, not in the code or the README.
 
 ## Verification
 
@@ -73,7 +74,7 @@ Before saying a change is done:
 
 1. `cmake --build --preset cpu-debug` has no warnings and `ctest --preset cpu-debug` passes.
 2. New behavior has a test that fails without the change.
-3. Network code: final tokens match NeMo-Speech.cpp exactly on the same GGUF and audio;
+3. Network code: final tokens match the reference implementation exactly on the same GGUF and audio;
    intermediate tensors are within a stated tolerance. Record the reference commit, the
    checkpoint, the input and the commands.
 4. Say what you did not run (other presets, GPUs, Windows, the real-checkpoint test).
@@ -96,7 +97,7 @@ Causes of wrong results found so far. Add one whenever you find another.
 
 - **Nemotron `conv.batch_norm.*` is a LayerNorm** (`asr.encoder.conv_norm = layer_norm`):
   weight and bias only, no running statistics.
-- **Planar Q8.** NeMo-Speech.cpp can store encoder Q8_0 tensors in a planar layout for its
+- **Planar Q8.** A converter can store encoder Q8_0 tensors in a planar layout for custom
   CUDA kernels: same type tag, different bytes. Only `asr.encoder.q8_layout = block_q8_0`
   works with stock ggml.
 - **Mel hop length** comes from `asr.preprocessor.window_stride` (seconds), not a constant.

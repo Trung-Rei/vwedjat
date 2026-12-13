@@ -5,7 +5,7 @@ REF=main   # the vwedjat branch, tag or commit to build
 W=/work
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq build-essential cmake ninja-build git wget ca-certificates >/dev/null
+apt-get install -y -qq build-essential cmake ninja-build git wget ca-certificates python3 >/dev/null
 
 [ -d $W/vwedjat/.git ] || git clone -q https://github.com/dotieuthien/vwedjat.git $W/vwedjat
 git -C $W/vwedjat fetch -q origin "$REF"
@@ -27,7 +27,13 @@ fetch() { # url, file
 }
 fetch https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/resolve/main/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf \
       $W/models/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf
-# test audio of NeMo-Speech.cpp (Apache-2.0): 11 s of read speech, 60 s of a meeting (AMI corpus)
-NS=https://raw.githubusercontent.com/NVIDIA/NeMo-Speech.cpp/abb0523/test_files
-fetch $NS/asr/wav/test/jfk.wav $W/audio/jfk.wav
-fetch $NS/diar/ami_en2002d_2132.wav $W/audio/ami.wav
+# test audio: 11 s of speech from whisper.cpp's samples (MIT), and the same 5 times (55 s)
+fetch https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.7.6/samples/jfk.wav $W/audio/jfk.wav
+[ -s $W/audio/jfk5.wav ] || python3 - $W/audio/jfk.wav $W/audio/jfk5.wav <<'PY'
+import sys, wave
+src = wave.open(sys.argv[1])
+frames = src.readframes(src.getnframes())
+out = wave.open(sys.argv[2], "wb")
+out.setparams(src.getparams())
+out.writeframes(frames * 5)
+PY

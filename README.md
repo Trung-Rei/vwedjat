@@ -29,7 +29,7 @@ Supported devices: CPU, CUDA and Metal.
 | Pipeline runtime: Coordinator, one thread per Stage, payloads, abort, errors | done, tested (also with ThreadSanitizer) |
 | `Client`, OpenAI-compatible server (`vwedjat serve`), `transcribe`, `bench` | done |
 | Metrics (Prometheus), traces (Perfetto), Grafana dashboard | done |
-| Nemotron ASR: log-mel, cache-aware encoder, RNNT greedy | done. Same transcripts as NeMo-Speech.cpp on the same ggml; checked on CPU and CUDA, **Metal not checked yet**. TODO: `language`, batched encoder, right context other than 3 |
+| Nemotron ASR: log-mel, cache-aware encoder, RNNT greedy | done; checked on CPU and CUDA, **Metal not checked yet**. TODO: `language`, batched encoder, right context other than 3 |
 | CosyVoice3: detection, pipeline config | done; network compute **TODO** (requests return 501) |
 
 ## Build
@@ -312,8 +312,7 @@ The stage names are the same as in sglang-omni's `nemotron3_5_asr` and `fun_cosy
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
-  [nvidia/nemotron-3.5-asr-streaming-0.6b](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b),
-  written by [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) `conversion/asr.py`.
+  [nvidia/nemotron-3.5-asr-streaming-0.6b](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b).
   Other GGUFs of this model on Hugging Face use other schemas and do not load.
 - **Nemotron, safetensors:** hparams only. The official `model.safetensors` uses transformers names and config (TODO).
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice3.cpp` define what our converter must write.
@@ -387,18 +386,8 @@ The pipeline, Client and server need no change for a new model.
 ### Port code from another project
 
 Rewrite networks as plain ggml graph code in this layout; don't vendor another
-project's runtime. Keep the original license header on every ported file.
-
-Nemotron ASR comes from NeMo-Speech.cpp (Apache-2.0). Port only its stock-ggml path,
-skipping the `NEMO_SPEECH_CUDA_FAST_PATHS` code:
-
-| vwedjat | NeMo-Speech.cpp |
-|---|---|
-| `nemotron_asr/encoder.cpp` | `src/asr/encoder/fastconformer.cpp`, `rel_pos_attention.cpp`, `cache_aware_encoder.cpp` |
-| `nemotron_asr/decoder.cpp` | `src/asr/decoders/rnnt_modules.cpp`, `rnnt_greedy_decoder.cpp` |
-| `nemotron_asr/features.cpp` (new) | `src/asr/features/fe.cpp`, CPU path |
-
-To check correctness, compare the tokens from our build with theirs on the same GGUF.
+project's runtime. Keep the original license header on every ported file, and note
+that the file was modified.
 
 ### Conventions
 

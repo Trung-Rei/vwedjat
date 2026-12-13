@@ -3,8 +3,7 @@
 // Pipeline:  asr [session]  PCM chunk -> Encoder (cache per slot) -> Decoder (RNNT greedy) -> text
 //
 // Checkpoints:
-//   - GGUF from NeMo-Speech.cpp (https://github.com/NVIDIA/NeMo-Speech.cpp/blob/main/conversion/asr.py).
-//     NVIDIA publishes one: nemotron-3.5-asr-streaming-0.6b.q8_0.gguf in
+//   - GGUF: NVIDIA publishes nemotron-3.5-asr-streaming-0.6b.q8_0.gguf in
 //     https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b
 //   - safetensors folder: config.json = the NeMo model config as JSON. hparams only:
 //     TODO: weights (the official model.safetensors uses transformers names and config)
@@ -136,7 +135,7 @@ void check_supported(const ModelLoader & ml, const Params & p) {
     if (ml.format() != Format::GGUF) {
         refuse("weights load from GGUF only for now (use NVIDIA's .gguf)");
     }
-    // NeMo-Speech.cpp can store encoder Q8_0 tensors in a "planar" layout for its CUDA
+    // A converter can store encoder Q8_0 tensors in a "planar" layout for custom CUDA
     // kernels: same type tag, different bytes. Only ggml's own block layout works here.
     for (const Key & key : {kQ8Layout, kQkvQ8Layout}) {
         const std::string layout = ml.get_str(key, "block_q8_0");
