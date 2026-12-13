@@ -39,7 +39,7 @@ class Model {
 public:
     virtual ~Model() = default;
 
-    virtual const char * arch() const = 0; // "nemotron-3.5-asr-streaming", "fun-cosyvoice3-tts-streaming"; the model id in the API
+    virtual const char * arch() const = 0; // "nemotron-3.5-asr-streaming", "cosyvoice-3-tts-streaming"; the model id in the API
     virtual Task         task() const = 0;
     virtual uint32_t     sample_rate() const = 0;
     virtual std::string  describe() const = 0;

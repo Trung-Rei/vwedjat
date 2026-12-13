@@ -20,7 +20,7 @@ namespace vwedjat {
 // nullptr when the checkpoint is not this model. With a device, the model loads
 // its weights onto it; with nullptr, hparams only.
 std::unique_ptr<Model> load_nemotron_3_5_asr_streaming(ModelLoader & ml, ggml_backend_dev_t device);
-std::unique_ptr<Model> load_fun_cosyvoice3_tts_streaming  (ModelLoader & ml, ggml_backend_dev_t device);
+std::unique_ptr<Model> load_cosyvoice_3_tts_streaming(ModelLoader & ml, ggml_backend_dev_t device);
 
 namespace {
 
@@ -28,7 +28,7 @@ using Loader = std::unique_ptr<Model> (*)(ModelLoader &, ggml_backend_dev_t);
 
 const Loader kModels[] = {
     load_nemotron_3_5_asr_streaming,
-    load_fun_cosyvoice3_tts_streaming,
+    load_cosyvoice_3_tts_streaming,
 };
 
 } // namespace

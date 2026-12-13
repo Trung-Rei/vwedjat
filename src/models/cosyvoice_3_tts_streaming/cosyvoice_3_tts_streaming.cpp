@@ -8,7 +8,7 @@
 // Checkpoints: no upstream GGUF or safetensors export yet. The keys below are
 // what our converter must write (TODO: scripts/convert_cosyvoice3.py, both formats).
 
-#include "models/fun_cosyvoice3_tts_streaming/fun_cosyvoice3_tts_streaming.hpp"
+#include "models/cosyvoice_3_tts_streaming/cosyvoice_3_tts_streaming.hpp"
 
 #include <vwedjat/model.hpp>
 
@@ -19,7 +19,7 @@
 #include <stdexcept>
 
 namespace vwedjat {
-namespace fun_cosyvoice3_tts_streaming {
+namespace cosyvoice_3_tts_streaming {
 namespace {
 
 //
@@ -46,7 +46,7 @@ Params load_params(const ModelLoader & ml) {
     p.speech_vocab_size = ml.get_u32(kSpeechVocab);
     p.token_rate        = ml.get_u32(kTokenRate);
     if (p.sample_rate == 0 || p.token_rate == 0) {
-        throw std::runtime_error("fun-cosyvoice3-tts-streaming: invalid audio hparams");
+        throw std::runtime_error("cosyvoice-3-tts-streaming: invalid audio hparams");
     }
     return p;
 }
@@ -142,7 +142,7 @@ public:
     explicit CosyVoice3(const ModelLoader & ml)
         : p_(load_params(ml)), n_tensors_(ml.tensors().size()) {}
 
-    const char * arch() const override { return "fun-cosyvoice3-tts-streaming"; }
+    const char * arch() const override { return "cosyvoice-3-tts-streaming"; }
     Task         task() const override { return Task::TTS; }
     uint32_t     sample_rate() const override { return p_.sample_rate; }
 
@@ -174,7 +174,7 @@ public:
         if (stage.name == "preprocessing") return std::make_unique<PreprocessingModelRunner>(p_);
         if (stage.name == "tts_engine")    return std::make_unique<TtsEngineModelRunner>(p_);
         if (stage.name == "vocoder")       return std::make_unique<VocoderModelRunner>(p_);
-        throw std::invalid_argument("fun-cosyvoice3-tts-streaming has no stage " + stage.name);
+        throw std::invalid_argument("cosyvoice-3-tts-streaming has no stage " + stage.name);
     }
 
 private:
@@ -184,17 +184,17 @@ private:
 };
 
 } // namespace
-} // namespace fun_cosyvoice3_tts_streaming
+} // namespace cosyvoice_3_tts_streaming
 
-std::unique_ptr<Model> load_fun_cosyvoice3_tts_streaming(ModelLoader & ml, ggml_backend_dev_t device) {
-    if (!fun_cosyvoice3_tts_streaming::matches(ml)) {
+std::unique_ptr<Model> load_cosyvoice_3_tts_streaming(ModelLoader & ml, ggml_backend_dev_t device) {
+    if (!cosyvoice_3_tts_streaming::matches(ml)) {
         return nullptr;
     }
     if (device) {
         // TODO: tensor names, once the converter and its format are defined
-        throw std::logic_error("fun-cosyvoice3-tts-streaming: weight loading is not implemented yet (load with weights = false)");
+        throw std::logic_error("cosyvoice-3-tts-streaming: weight loading is not implemented yet (load with weights = false)");
     }
-    return std::make_unique<fun_cosyvoice3_tts_streaming::CosyVoice3>(ml);
+    return std::make_unique<cosyvoice_3_tts_streaming::CosyVoice3>(ml);
 }
 
 } // namespace vwedjat

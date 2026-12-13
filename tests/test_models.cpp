@@ -89,7 +89,7 @@ int main(int argc, char ** argv) {
         "model_type": "cosyvoice3", "sample_rate": 24000, "token_rate": 25,
         "llm": {"n_layer": 24, "n_embd": 896, "speech_vocab_size": 6561}
     })"), header_only);
-    CHECK(std::string(tts->arch()) == "fun-cosyvoice3-tts-streaming");
+    CHECK(std::string(tts->arch()) == "cosyvoice-3-tts-streaming");
     CHECK(tts->task() == Task::TTS);
     CHECK(tts->sample_rate() == 24000);
     const PipelineConfig config = tts->pipeline_config();

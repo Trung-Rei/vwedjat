@@ -24,11 +24,11 @@ add_library(vwedjat STATIC
     models/nemotron_3_5_asr_streaming/encoder.cpp
     models/nemotron_3_5_asr_streaming/decoder.cpp
 
-    models/fun_cosyvoice3_tts_streaming/fun_cosyvoice3_tts_streaming.cpp
-    models/fun_cosyvoice3_tts_streaming/frontend.cpp
-    models/fun_cosyvoice3_tts_streaming/llm.cpp
-    models/fun_cosyvoice3_tts_streaming/flow.cpp
-    models/fun_cosyvoice3_tts_streaming/hift.cpp
+    models/cosyvoice_3_tts_streaming/cosyvoice_3_tts_streaming.cpp
+    models/cosyvoice_3_tts_streaming/frontend.cpp
+    models/cosyvoice_3_tts_streaming/llm.cpp
+    models/cosyvoice_3_tts_streaming/flow.cpp
+    models/cosyvoice_3_tts_streaming/hift.cpp
 )
 add_library(vwedjat::vwedjat ALIAS vwedjat)
 

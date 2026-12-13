@@ -4,7 +4,7 @@
 // the scheduler each one runs, and how they connect.
 //
 //   nemotron-3.5-asr-streaming:  asr [session]
-//   fun-cosyvoice3-tts-streaming:  preprocessing [simple] -> tts_engine [omni] -> vocoder [streaming_vocoder]
+//   cosyvoice-3-tts-streaming:  preprocessing [simple] -> tts_engine [omni] -> vocoder [streaming_vocoder]
 
 #include <vwedjat/scheduler.hpp>
 
