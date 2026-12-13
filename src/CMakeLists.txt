@@ -9,10 +9,10 @@ add_library(vwedjat STATIC
     layers/mel.cpp
 
     scheduling/scheduler.cpp
-    scheduling/simple_scheduler.cpp
-    scheduling/session_scheduler.cpp
-    scheduling/omni_scheduler.cpp
-    scheduling/streaming_vocoder_scheduler.cpp
+    scheduling/simple_policy.cpp
+    scheduling/session_policy.cpp
+    scheduling/omni_policy.cpp
+    scheduling/streaming_vocoder_policy.cpp
 
     pipeline/stage_payload.cpp
     pipeline/stage.cpp

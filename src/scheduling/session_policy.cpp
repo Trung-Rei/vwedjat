@@ -1,10 +1,11 @@
-#include "scheduling/session_scheduler.hpp"
+#include "scheduling/session_policy.hpp"
 
 #include <algorithm>
 
 namespace vwedjat {
 
-void SessionScheduler::select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const {
+Clock::duration SessionPolicy::select(const std::vector<const Request *> & candidates, Clock::time_point,
+                                      ScheduleBatch & out) {
     const int64_t chunk = params_.chunk;
 
     std::vector<const Request *> ready;
@@ -40,6 +41,7 @@ void SessionScheduler::select(const std::vector<const Request *> & candidates, S
         out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, n});
         budget -= n;
     }
+    return {};
 }
 
 } // namespace vwedjat

@@ -4,9 +4,10 @@
 // ModelRunner, and a thread running the event loop:
 //
 //     while (running) {
-//         messages = inbox.get_all(block = idle);   // sleeps only when there is nothing to do
+//         messages = inbox.get_all(block = idle);   // sleeps only when there is nothing to do, or
+//                                                   // as long as the batch policy waits for more input
 //         process_input_requests(messages);         // new requests, input chunks, aborts
-//         if (scheduler.next_batch(batch)) {
+//         if (scheduler.next_batch(batch)) {        // the scheduler asks the stage's BatchPolicy
 //             outputs = model_runner.run_batch(batch, inputs);
 //             route(outputs);                       // next stage's inbox, or the Coordinator
 //             scheduler.commit(batch);
@@ -16,6 +17,7 @@
 // The loop never waits on IO: other threads only put messages into the inbox, and
 // routing is a direct put into the next stage's inbox.
 
+#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/config.hpp>
 #include <vwedjat/model_runner.hpp>
 
@@ -38,8 +40,8 @@ class Coordinator;
 
 class Stage {
 public:
-    Stage(const StageConfig & config, std::unique_ptr<ModelRunner> model_runner, Coordinator & coordinator,
-          const std::string & model_name);
+    Stage(const StageConfig & config, std::unique_ptr<ModelRunner> model_runner, std::unique_ptr<BatchPolicy> policy,
+          Coordinator & coordinator, const std::string & model_name);
     ~Stage(); // stop()
 
     const std::string & name() const { return config_.name; }

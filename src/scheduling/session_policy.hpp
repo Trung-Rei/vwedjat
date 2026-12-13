@@ -1,6 +1,6 @@
 #pragma once
 
-#include <vwedjat/scheduler.hpp>
+#include <vwedjat/batch_policy.hpp>
 
 namespace vwedjat {
 
@@ -14,15 +14,17 @@ namespace vwedjat {
 // - once the input is closed and consumed, the stream gets Decode items (n_units = 1)
 //   until the runner returns finished: the encoder's lookahead still holds audio
 //   that only a flush with padding decodes
-class SessionScheduler : public Scheduler {
+class SessionPolicy : public BatchPolicy {
 public:
-    using Scheduler::Scheduler;
+    explicit SessionPolicy(const SchedulerParams & params) : params_(params) {}
 
-    SchedulerKind kind() const override { return SchedulerKind::Session; }
+    const char * name() const override { return "session"; }
+    bool decodes() const override { return true; }
+    Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point now,
+                           ScheduleBatch & out) override;
 
-protected:
-    void select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const override;
-    bool generates() const override { return true; }
+private:
+    const SchedulerParams params_;
 };
 
 } // namespace vwedjat

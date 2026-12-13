@@ -1,10 +1,11 @@
-#include "scheduling/streaming_vocoder_scheduler.hpp"
+#include "scheduling/streaming_vocoder_policy.hpp"
 
 #include <algorithm>
 
 namespace vwedjat {
 
-void StreamingVocoderScheduler::select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const {
+Clock::duration StreamingVocoderPolicy::select(const std::vector<const Request *> & candidates, Clock::time_point,
+                                               ScheduleBatch & out) {
     auto chunk_of = [this](const Request * r) {
         return r->n_past == 0 && params_.first_chunk > 0 ? params_.first_chunk : params_.chunk;
     };
@@ -34,6 +35,7 @@ void StreamingVocoderScheduler::select(const std::vector<const Request *> & cand
         out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, n});
         budget -= n;
     }
+    return {};
 }
 
 } // namespace vwedjat

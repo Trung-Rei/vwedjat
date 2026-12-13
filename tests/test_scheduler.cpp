@@ -1,7 +1,11 @@
+#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/scheduler.hpp>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 
 using namespace vwedjat;
 
@@ -147,11 +151,105 @@ static void test_slots() {
     CHECK(s->submit() >= 0);
 }
 
+// A policy written outside the framework, as a model would: run once `n` requests have
+// input, or once the oldest of them has waited `max_wait`.
+struct FillOrWait : BatchPolicy {
+    FillOrWait(size_t n, Clock::duration max_wait) : n(n), max_wait(max_wait) {}
+    const char * name() const override { return "fill_or_wait"; }
+    Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point now, ScheduleBatch & out) override {
+        std::vector<const Request *> with_input;
+        for (const Request * r : ready) {
+            if (r->n_pending > 0) with_input.push_back(r);
+        }
+        if (with_input.empty()) return {};
+        Clock::time_point oldest = with_input[0]->ready_since;
+        for (const Request * r : with_input) oldest = std::min(oldest, r->ready_since);
+        if (with_input.size() < n && now < oldest + max_wait) return oldest + max_wait - now;
+        for (const Request * r : with_input) {
+            if (out.items.size() == n) break;
+            out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, r->n_pending});
+        }
+        return {};
+    }
+    size_t          n;
+    Clock::duration max_wait;
+};
+
+static void test_custom_policy() {
+    using std::chrono::milliseconds;
+    const Clock::time_point t0 = Clock::now();
+    Scheduler s(SchedulerParams{}, std::make_unique<FillOrWait>(3, milliseconds(10)));
+    CHECK(std::string(s.policy().name()) == "fill_or_wait");
+
+    const RequestId a = s.submit(t0);
+    const RequestId b = s.submit(t0);
+    s.push_input(a, 4, false, t0);
+    s.push_input(b, 4, false, t0 + milliseconds(2));
+
+    // two of three: wait until the oldest (a, since t0) has waited 10 ms
+    ScheduleBatch batch;
+    Clock::duration wait;
+    CHECK(!s.next_batch(batch, &wait, t0 + milliseconds(1)) && wait == milliseconds(9));
+    CHECK(!s.next_batch(batch, &wait, t0 + milliseconds(4)) && wait == milliseconds(6));
+    CHECK(s.next_batch(batch, &wait, t0 + milliseconds(10)));
+    CHECK(batch.items.size() == 2 && wait == Clock::duration::zero());
+    s.commit(batch, t0 + milliseconds(11));
+    CHECK(s.find(a)->ready_since == t0 + milliseconds(11)); // commit restarts the wait
+
+    // three: no wait
+    const RequestId c = s.submit(t0 + milliseconds(12));
+    for (RequestId id : {a, b, c}) s.push_input(id, 4, false, t0 + milliseconds(12));
+    CHECK(s.next_batch(batch, &wait, t0 + milliseconds(12)) && batch.items.size() == 3);
+    s.commit(batch);
+
+    // the default policies never hold a batch back
+    auto session = make_scheduler(SchedulerKind::Session);
+    CHECK(std::string(session->policy().name()) == "session");
+    wait = milliseconds(1);
+    CHECK(!session->next_batch(batch, &wait) && wait == Clock::duration::zero());
+}
+
+// What a policy picks is checked, so a wrong one cannot corrupt the bookkeeping.
+struct Broken : BatchPolicy {
+    explicit Broken(int mode) : mode(mode) {}
+    const char * name() const override { return "broken"; }
+    Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point, ScheduleBatch & out) override {
+        const Request * r = ready.at(0);
+        if (mode == 0) out.items.push_back({r->id + 100, r->slot, Phase::Prefill, 0, 1});         // not a request
+        if (mode == 1) out.items.push_back({r->id, r->slot, Phase::Prefill, 0, r->n_pending + 1}); // more than pending
+        if (mode == 2) for (int i = 0; i < 2; ++i) out.items.push_back({r->id, r->slot, Phase::Prefill, 0, 1}); // twice
+        if (mode == 3) out.items.push_back({r->id, r->slot, Phase::Decode, 0, 1});                 // wrong phase
+        return {};
+    }
+    int mode;
+};
+
+static void test_broken_policy() {
+    const char * expected[] = {"is not ready", "units", "twice", "slot or phase"};
+    for (int mode = 0; mode < 4; ++mode) {
+        Scheduler s(SchedulerParams{}, std::make_unique<Broken>(mode));
+        s.push_input(s.submit(), 4);
+        ScheduleBatch batch;
+        bool threw = false;
+        try {
+            s.next_batch(batch);
+        } catch (const std::logic_error & e) {
+            threw = std::string(e.what()).find(expected[mode]) != std::string::npos;
+        }
+        CHECK(threw);
+    }
+    bool threw = false;
+    try { Scheduler s(SchedulerParams{}, nullptr); } catch (const std::invalid_argument &) { threw = true; }
+    CHECK(threw);
+}
+
 int main() {
     test_simple();
     test_session();
     test_omni();
     test_streaming_vocoder();
     test_slots();
+    test_custom_policy();
+    test_broken_policy();
     return 0;
 }

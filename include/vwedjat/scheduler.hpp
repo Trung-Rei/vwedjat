@@ -1,23 +1,26 @@
 #pragma once
 
-// Per-stage request scheduler: decides which requests run together in the next batch.
-// Every pipeline stage owns one (see pipeline.hpp); the kind matches the stage's workload.
-// The Stage's thread drives it:
+// Per-stage request scheduler (sglang_omni/scheduling/): the lifecycle of the requests
+// a stage holds. Every pipeline stage owns one; the Coordinator above routes requests
+// between stages and does not batch. The scheduler keeps the bookkeeping that is the
+// same for every model (slots, input received and closed, phases, finish / cancel /
+// commit) and asks its BatchPolicy (batch_policy.hpp), which the model may choose per
+// stage, which requests run together. The Stage's thread drives it:
 //
 //     ScheduleBatch batch;
-//     if (sched->next_batch(batch)) {
+//     if (sched.next_batch(batch)) {
 //         model_runner.run_batch(batch, inputs);
-//         sched->commit(batch);
+//         sched.commit(batch);
 //     }
 //
 // Work is counted in "units": samples, mel frames, text tokens or speech tokens,
-// depending on the stage. The base class keeps the bookkeeping; each kind only
-// decides what to pick.
+// depending on the stage.
 //
 // Not thread-safe: only its Stage's thread touches it.
 //
 // TODO: priorities / deadlines.
 
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -26,7 +29,11 @@
 namespace vwedjat {
 
 using RequestId = int64_t;
+using Clock     = std::chrono::steady_clock;
 
+class BatchPolicy;
+
+// The default batch policy of a stage, named after sglang-omni's schedulers.
 enum class SchedulerKind {
     Simple,           // whole requests in arrival order (preprocessing)
     Session,          // streaming input with state per session: one chunk per step (ASR)
@@ -55,7 +62,8 @@ struct Request {
     bool finished     = false; // stage reached its end (e.g. end-of-speech token)
     bool cancelled    = false;
 
-    int64_t last_step = -1; // step at which it last ran, for round-robin
+    int64_t           last_step   = -1; // step at which it last ran, for round-robin
+    Clock::time_point ready_since;      // last admitted, given input or committed: how long it has waited
 };
 
 struct BatchItem {
@@ -73,6 +81,8 @@ struct ScheduleBatch {
     int64_t n_units() const;
 };
 
+// Limits of a stage. max_slots is the scheduler's; the rest are read by the batch
+// policies (the default ones, and any a model writes).
 struct SchedulerParams {
     int     max_slots       = 64;   // requests alive at once (states in memory)
     int     max_batch_seqs  = 16;   // items per batch
@@ -84,42 +94,40 @@ struct SchedulerParams {
 
 class Scheduler {
 public:
-    explicit Scheduler(const SchedulerParams & params);
-    virtual ~Scheduler() = default;
+    Scheduler(const SchedulerParams & params, std::unique_ptr<BatchPolicy> policy);
+    ~Scheduler();
+    Scheduler(const Scheduler &) = delete;
+    Scheduler & operator=(const Scheduler &) = delete;
 
-    virtual SchedulerKind kind() const = 0;
+    const BatchPolicy & policy() const { return *policy_; }
 
-    RequestId submit();                                          // -1 when every slot is taken
-    bool push_input(RequestId id, int64_t n_units, bool close = false);
-    bool finish(RequestId id);                                   // stage reached its end
+    RequestId submit(Clock::time_point now = Clock::now());   // -1 when every slot is taken
+    bool push_input(RequestId id, int64_t n_units, bool close = false, Clock::time_point now = Clock::now());
+    bool finish(RequestId id);                                // stage reached its end
     bool cancel(RequestId id);
 
-    bool next_batch(ScheduleBatch & out);      // false when nothing can run
-    void commit(const ScheduleBatch & batch);  // apply the results of next_batch
+    // false when nothing runs now. `wait`, when given, is set to how long the policy
+    // asks to wait for more input before it is called again (0: no wait).
+    bool next_batch(ScheduleBatch & out, Clock::duration * wait = nullptr, Clock::time_point now = Clock::now());
+    void commit(const ScheduleBatch & batch, Clock::time_point now = Clock::now()); // apply the results of next_batch
 
     std::vector<Request> pop_done();   // finished / cancelled requests
     const Request * find(RequestId id) const;
     size_t n_active() const { return requests_.size(); }
 
-protected:
-    // pick items from runnable requests (never busy); at most one item per request
-    virtual void select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const = 0;
-
-    // does a request decode after its input is consumed?
-    virtual bool generates() const { return false; }
-
-    const SchedulerParams params_;
-
 private:
     void update(Request & req); // move to the next phase or retire
 
-    std::map<RequestId, Request> requests_;
-    std::vector<Request>         done_;
-    std::vector<int>             free_slots_;
-    RequestId                    next_id_ = 0;
-    int64_t                      step_    = 0;
+    const SchedulerParams          params_;
+    std::unique_ptr<BatchPolicy>   policy_;
+    std::map<RequestId, Request>   requests_;
+    std::vector<Request>           done_;
+    std::vector<int>               free_slots_;
+    RequestId                      next_id_ = 0;
+    int64_t                        step_    = 0;
 };
 
+// a scheduler with the default policy of `kind`
 std::unique_ptr<Scheduler> make_scheduler(SchedulerKind kind, const SchedulerParams & params = {});
 
 } // namespace vwedjat
