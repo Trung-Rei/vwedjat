@@ -31,6 +31,8 @@ struct ServedModel {
     std::unique_ptr<Client>         client;
 };
 
-void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics = false);
+// The routes. `webui`: GET / serves a page to try the models from a browser.
+void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics = false,
+                bool webui = true);
 
 } // namespace vwedjat::serve

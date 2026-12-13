@@ -1,7 +1,8 @@
 // vwedjat: command line (sglang_omni/cli/). Options are long only, named as in vLLM / sglang.
 //
 //   vwedjat serve --model M [--format F] [--quant Q] [--served-model-name N] [--model M ...]
-//                 [--device D] [--host H] [--port P] [--threads N] [--enable-metrics] [--trace FILE]
+//                 [--device D] [--host H] [--port P] [--threads N] [--enable-metrics] [--no-webui]
+//                 [--trace FILE]
 //   vwedjat transcribe --model M [--format F] [--quant Q] [--device D] AUDIO.wav
 //   vwedjat bench --model M [--format F] [--quant Q] [--device D] [--streams N] [--rounds R]
 //                 [--realtime] (AUDIO.wav | --text T)
@@ -49,6 +50,7 @@ static int usage(FILE * out, int code) {
         "        --port PORT                port (default 8080)\n"
         "        --threads N                HTTP threads = concurrent requests (default 16)\n"
         "        --enable-metrics           Prometheus metrics at GET /metrics\n"
+        "        --no-webui                 no web page at GET / to try the models\n"
         "        --trace FILE               Chrome trace of stage batches and model steps (ui.perfetto.dev)\n"
         "  transcribe --model M AUDIO.wav\n"
         "                                   stream a WAV file (at the model's rate) through an ASR model\n"
@@ -146,6 +148,7 @@ static int serve(int argc, char ** argv) {
         else if (a == "--port")          args.port = std::stoi(value());
         else if (a == "--threads")       args.n_threads = std::stoi(value());
         else if (a == "--enable-metrics") args.enable_metrics = true;
+        else if (a == "--no-webui")      args.webui = false;
         else if (a == "--trace")         args.trace_path = value();
         else throw std::invalid_argument("unknown option " + a);
     }

@@ -87,10 +87,35 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
     };
     speech["responses"].update(error_responses());
 
+    // OpenAPI has no WebSocket: the upgrade request, with the protocol in the description
+    const json realtime = {
+        {"summary", "Live transcription (WebSocket)"},
+        {"description",
+         "OpenAI Realtime transcription events over a WebSocket: `ws://HOST/v1/realtime?model=MODEL`. "
+         "Send audio while the speaker talks; the text comes back as it is decoded.\n\n"
+         "**Client to server**\n"
+         "- `{\"type\": \"input_audio_buffer.append\", \"audio\": \"<base64>\"}`, or a binary frame: mono 16-bit "
+         "little-endian PCM at the model's sample rate (16 kHz for Nemotron, given in `session.created`), e.g. every 100 ms\n"
+         "- `{\"type\": \"input_audio_buffer.commit\"}` when the speaker is done\n\n"
+         "**Server to client**\n"
+         "- `transcription_session.created`: `session.model`, `session.input_sample_rate`\n"
+         "- `conversation.item.input_audio_transcription.delta`: `delta`, the new text\n"
+         "- `conversation.item.input_audio_transcription.completed`: `transcript`, the whole text; the server then closes\n"
+         "- `error`: `error.message`\n\n"
+         "One utterance per connection. Swagger UI cannot open a WebSocket: try it from the web UI at `/` (Record)."},
+        {"parameters", {{
+            {"name", "model"}, {"in", "query"}, {"required", false},
+            {"description", "A served ASR model (its served name or architecture); default: the first one"},
+            {"schema", {{"type", "string"}, {"example", asr_models.empty() ? json("whisper-1") : asr_models[0]}}},
+        }}},
+        {"responses", {{"101", {{"description", "Switching to the WebSocket protocol"}}}}},
+    };
+
     json paths = {
         {"/v1/audio/transcriptions", {{"post", transcription}}},
+        {"/v1/realtime", {{"get", realtime}}},
         {"/v1/audio/speech", {{"post", speech}}},
-        {"/v1/models", get("List models", "The served models; the id is the architecture.",
+        {"/v1/models", get("List models", "The served models: id is the served name (--served-model-name), arch the architecture.",
                            {{"description", "Models"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}})},
         {"/model_info", get("Model details", "Task, sample rate and pipeline stages of each served model.",
                             {{"description", "Models"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}})},

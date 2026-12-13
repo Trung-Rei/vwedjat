@@ -97,6 +97,42 @@ std::string encode_pcm16(const std::vector<float> & samples) {
     return out;
 }
 
+std::vector<float> decode_pcm16(const std::string & bytes) {
+    if (bytes.size() % 2 != 0) {
+        throw std::runtime_error("PCM16 audio has an odd number of bytes (" + std::to_string(bytes.size()) + ")");
+    }
+    std::vector<float> out(bytes.size() / 2);
+    const auto * b = reinterpret_cast<const unsigned char *>(bytes.data());
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i] = float(int16_t(uint16_t(b[2 * i] | (b[2 * i + 1] << 8)))) / 32768.0f;
+    }
+    return out;
+}
+
+std::string decode_base64(const std::string & text) {
+    std::string out;
+    out.reserve(text.size() * 3 / 4);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (const char c : text) {
+        int v;
+        if (c >= 'A' && c <= 'Z')      v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+' || c == '-') v = 62; // '-' and '_': the URL-safe alphabet
+        else if (c == '/' || c == '_') v = 63;
+        else if (c == '=') break;
+        else throw std::runtime_error(std::string("not base64: character '") + c + "'");
+        acc = (acc << 6) | uint32_t(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += char((acc >> bits) & 0xff);
+        }
+    }
+    return out;
+}
+
 std::string encode_wav(const std::vector<float> & samples, int sample_rate) {
     constexpr auto max_size = std::numeric_limits<uint32_t>::max();
     if (sample_rate <= 0 || samples.size() > (max_size - 36) / 2) {

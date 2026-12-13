@@ -30,6 +30,16 @@ if (TARGET vwedjat_serve) # server-side code: WAV
     target_include_directories(test_model_source PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME test_model_source COMMAND test_model_source)
 
+    add_executable(test_realtime test_realtime.cpp)
+    target_link_libraries(test_realtime PRIVATE vwedjat_serve httplib::httplib nlohmann_json::nlohmann_json)
+    target_include_directories(test_realtime PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_test(NAME test_realtime COMMAND test_realtime)
+
+    add_executable(test_webui test_webui.cpp)
+    target_link_libraries(test_webui PRIVATE vwedjat_serve httplib::httplib)
+    target_include_directories(test_webui PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_test(NAME test_webui COMMAND test_webui)
+
     add_executable(test_openapi test_openapi.cpp)
     target_link_libraries(test_openapi PRIVATE vwedjat_serve nlohmann_json::nlohmann_json)
     target_include_directories(test_openapi PRIVATE ${PROJECT_SOURCE_DIR}/src)
