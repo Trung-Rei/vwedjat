@@ -190,7 +190,7 @@ public:
     std::vector<int32_t> greedy(int slot, const float * enc, int n_frames);
 
     // tokens -> text, SentencePiece style ("▁" starts a word); language tags dropped,
-    // no leading space at the start of a stream
+    // single spaces, none at the start or (so far) the end of the stream
     std::string detokenize(int slot, const std::vector<int32_t> & tokens);
 
     void reset_slot(int slot);
@@ -203,7 +203,8 @@ private:
         bool    pred_valid  = false;       // `pred` / `next` were computed from `prev` and `state`
         bool    has_content = false;       // a word was shown (punctuation can follow)
         bool    last_punct  = false;       // the last shown token was punctuation
-        bool    has_text    = false;       // text was returned (later text keeps its leading space)
+        bool    has_text    = false;       // text was returned
+        bool    space       = false;       // a space is due before the next character
     };
 
     void predict(Slot & st);

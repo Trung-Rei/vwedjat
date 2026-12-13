@@ -251,6 +251,18 @@ std::vector<int32_t> Decoder::greedy(int slot, const float * enc, int n_frames) 
 std::string Decoder::detokenize(int slot, const std::vector<int32_t> & tokens) {
     Slot & st = slots_.at(size_t(slot));
     std::string out;
+    // A space is written only before the next character: no leading or trailing
+    // space, one space where a dropped language tag leaves two.
+    auto put = [&](char c) {
+        if (c == ' ') {
+            st.space = st.has_text;
+            return;
+        }
+        if (st.space) out.push_back(' ');
+        st.space    = false;
+        st.has_text = true;
+        out.push_back(c);
+    };
     for (int32_t id : tokens) {
         if (id < 0 || size_t(id) >= s_.vocab.size()) continue;
         const std::string & piece = s_.vocab[size_t(id)];
@@ -259,18 +271,13 @@ std::string Decoder::detokenize(int slot, const std::vector<int32_t> & tokens) {
             if (i + 2 < piece.size() && uint8_t(piece[i]) == 0xE2 && uint8_t(piece[i + 1]) == 0x96 &&
                 uint8_t(piece[i + 2]) == 0x81) {
                 // "▁." still attaches to the previous word
-                if (i != 0 || !is_sentence_end(piece)) out.push_back(' ');
+                if (i != 0 || !is_sentence_end(piece)) put(' ');
                 i += 3;
             } else {
-                out.push_back(piece[i++]);
+                put(piece[i++]);
             }
         }
     }
-    if (!st.has_text) {
-        const size_t start = out.find_first_not_of(' ');
-        out = start == std::string::npos ? std::string() : out.substr(start);
-    }
-    if (!out.empty()) st.has_text = true;
     return out;
 }
 
