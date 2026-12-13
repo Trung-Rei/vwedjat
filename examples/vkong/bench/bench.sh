@@ -21,9 +21,9 @@ run() { echo; echo "== vwedjat bench $*"; "$@" 2>&1; }
 for dev in CPU CUDA0; do
     bin=$CPU; [ $dev = CUDA0 ] && bin=$GPU
     run $bin bench -m $M --device $dev $W/audio/jfk.wav
-    run $bin bench -m $M --device $dev $W/audio/jfk5.wav
-    run $bin bench -m $M --device $dev --streams 4 --rounds 2 $W/audio/jfk5.wav
-    run $bin bench -m $M --device $dev --streams 16 --rounds 1 $W/audio/jfk5.wav
-    run $bin bench -m $M --device $dev --realtime --rounds 1 $W/audio/jfk5.wav
-    run $bin bench -m $M --device $dev --realtime --streams 8 --rounds 1 $W/audio/jfk5.wav
+    run $bin bench -m $M --device $dev $W/audio/ami.wav
+    run $bin bench -m $M --device $dev --streams 4 --rounds 2 $W/audio/ami.wav
+    run $bin bench -m $M --device $dev --streams 16 --rounds 1 $W/audio/ami.wav
+    run $bin bench -m $M --device $dev --realtime --rounds 1 $W/audio/ami.wav
+    run $bin bench -m $M --device $dev --realtime --streams 8 --rounds 1 $W/audio/ami.wav
 done
