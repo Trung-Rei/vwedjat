@@ -126,8 +126,8 @@ See [examples/vkong](examples/vkong).
 ## How it works
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/pipeline-dark.svg">
-  <img alt="Each model is a pipeline: its Coordinator sends a request through one thread per stage (inbox, scheduler, model runner) and the outputs stream back. Nemotron ASR has one stage; CosyVoice3 TTS has three." src="docs/images/pipeline-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
+  <img alt="Each model is a pipeline: its Coordinator sends a request through one thread per stage (inbox, scheduler, model runner) and the outputs stream back. Nemotron ASR has one stage; CosyVoice3 TTS has three." src="docs/images/architecture-light.svg">
 </picture>
 
 Each model is a pipeline of stages, as in [sglang-omni](https://github.com/sgl-project/sglang-omni).
