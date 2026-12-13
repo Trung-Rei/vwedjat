@@ -117,7 +117,7 @@ static int inspect(int argc, char ** argv) {
               << "details:     " << model->describe() << '\n'
               << "pipeline:\n";
     for (const auto & stage : model->pipeline_config().stages) {
-        std::cout << "  " << stage.name << " [" << to_string(stage.scheduler) << "]"
+        std::cout << "  " << stage.name << " [" << stage_batch_policy(*model, stage)->name() << "]"
                   << (stage.next.empty() ? "" : " -> " + stage.next) << '\n';
     }
     return 0;

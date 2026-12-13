@@ -57,7 +57,7 @@ json model_card(const std::string & name, const Model & model) {
 json model_info(const std::string & name, const Model & model) {
     json stages = json::array();
     for (const StageConfig & s : model.pipeline_config().stages) {
-        stages.push_back({{"name", s.name}, {"scheduler", to_string(s.scheduler)},
+        stages.push_back({{"name", s.name}, {"batch_policy", stage_batch_policy(model, s)->name()},
                           {"next", s.next.empty() ? json(nullptr) : json(s.next)}});
     }
     return {{"id", name}, {"arch", model.arch()}, {"task", to_string(model.task())}, {"sample_rate", model.sample_rate()},

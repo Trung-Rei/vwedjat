@@ -12,11 +12,11 @@ namespace {
 constexpr size_t kMaxAbortedIds = 4096;
 }
 
-Stage::Stage(const StageConfig & config, std::unique_ptr<ModelRunner> model_runner, Coordinator & coordinator,
-             const std::string & model_name)
+Stage::Stage(const StageConfig & config, std::unique_ptr<ModelRunner> model_runner, std::unique_ptr<BatchPolicy> policy,
+             Coordinator & coordinator, const std::string & model_name)
     : config_(config),
       model_name_(model_name),
-      scheduler_(make_scheduler(config.scheduler, config.params)),
+      scheduler_(std::make_unique<Scheduler>(config.params, std::move(policy))),
       model_runner_(std::move(model_runner)),
       coordinator_(coordinator),
       batch_latency_(metrics::histogram("vwedjat_stage_batch_latency_seconds", "Time of one run_batch of a stage",
@@ -56,9 +56,12 @@ void Stage::event_loop() {
     metrics::set_thread_labels(model_name_, config_.name);
     trace::set_thread_name(model_name_ + "/" + config_.name);
 
-    bool busy = false; // something changed last iteration: don't sleep
+    bool busy = false;            // something changed last iteration: don't sleep
+    Clock::duration wait{};       // the batch policy holds a batch back for more input this long
     while (running_) {
-        std::vector<IncomingMessage> messages = inbox_.get_all(/*block =*/ !busy);
+        std::vector<IncomingMessage> messages = busy                         ? inbox_.get_all(/*block =*/ false)
+                                              : wait > Clock::duration::zero() ? inbox_.get_all_for(wait)
+                                                                             : inbox_.get_all(/*block =*/ true);
         if (!running_) {
             break;
         }
@@ -67,7 +70,7 @@ void Stage::event_loop() {
         busy |= admit_waiting();
 
         ScheduleBatch batch;
-        if (scheduler_->next_batch(batch)) {
+        if (scheduler_->next_batch(batch, &wait)) {
             run_batch(batch);
             busy = true;
         }

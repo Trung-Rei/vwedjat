@@ -1,6 +1,6 @@
 #pragma once
 
-#include <vwedjat/scheduler.hpp>
+#include <vwedjat/batch_policy.hpp>
 
 namespace vwedjat {
 
@@ -10,15 +10,17 @@ namespace vwedjat {
 // - the remaining budget goes to prefill (text prompts), at most prefill_chunk
 //   tokens per request per step, so a long prompt cannot stall decoding
 // - a request decodes until the model calls finish() (end-of-speech token)
-class OmniScheduler : public Scheduler {
+class OmniPolicy : public BatchPolicy {
 public:
-    using Scheduler::Scheduler;
+    explicit OmniPolicy(const SchedulerParams & params) : params_(params) {}
 
-    SchedulerKind kind() const override { return SchedulerKind::Omni; }
+    const char * name() const override { return "omni"; }
+    bool decodes() const override { return true; }
+    Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point now,
+                           ScheduleBatch & out) override;
 
-protected:
-    void select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const override;
-    bool generates() const override { return true; }
+private:
+    const SchedulerParams params_;
 };
 
 } // namespace vwedjat

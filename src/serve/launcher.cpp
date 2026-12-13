@@ -45,7 +45,7 @@ int launch_server(const ServerArgs & args) {
             std::printf("loaded %s (%s) from %s: %s\n", m.name.c_str(), m.model->arch(), path.c_str(),
                         m.model->describe().c_str());
             for (const StageConfig & s : m.runner->config().stages) {
-                std::printf("  stage %s [%s]%s\n", s.name.c_str(), to_string(s.scheduler),
+                std::printf("  stage %s [%s]%s\n", s.name.c_str(), stage_batch_policy(*m.model, s)->name(),
                             s.next.empty() ? "" : (" -> " + s.next).c_str());
             }
             models.push_back(std::move(m));

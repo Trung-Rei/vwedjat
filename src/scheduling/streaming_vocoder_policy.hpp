@@ -1,6 +1,6 @@
 #pragma once
 
-#include <vwedjat/scheduler.hpp>
+#include <vwedjat/batch_policy.hpp>
 
 namespace vwedjat {
 
@@ -11,14 +11,16 @@ namespace vwedjat {
 // - a request is ready once its next chunk is buffered, or its closed tail is
 // - one chunk per request per step: the vocoder keeps causal state between chunks
 // - round-robin across requests, like Session; lengths may differ (TODO: pad or group)
-class StreamingVocoderScheduler : public Scheduler {
+class StreamingVocoderPolicy : public BatchPolicy {
 public:
-    using Scheduler::Scheduler;
+    explicit StreamingVocoderPolicy(const SchedulerParams & params) : params_(params) {}
 
-    SchedulerKind kind() const override { return SchedulerKind::StreamingVocoder; }
+    const char * name() const override { return "streaming_vocoder"; }
+    Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point now,
+                           ScheduleBatch & out) override;
 
-protected:
-    void select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const override;
+private:
+    const SchedulerParams params_;
 };
 
 } // namespace vwedjat

@@ -1,8 +1,13 @@
 // Runs real pipelines (one thread per stage) with fake model runners, through the Client:
 // a CosyVoice3-shaped TTS pipeline and a streaming ASR one.
 
+#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/client.hpp>
 #include <vwedjat/pipeline.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 
 #include <cstdio>
 #include <cstdlib>
@@ -100,8 +105,11 @@ struct FakeTts : Model {
 // ASR: asr [session], one letter per chunk of 4 samples
 //
 
+std::atomic<size_t> g_max_asr_batch{0}; // largest batch the fake ASR runner saw
+
 struct FakeAsrRunner : ModelRunner {
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        g_max_asr_batch = std::max(g_max_asr_batch.load(), batch.items.size());
         std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) {
             if (batch.items[i].phase == Phase::Decode) { // end of stream: nothing left to flush
@@ -130,6 +138,34 @@ struct FakeAsr : Model {
     }
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
         return std::make_unique<FakeAsrRunner>();
+    }
+};
+
+// A model that brings its own batch policy: streams run in pairs, and a stream alone
+// waits up to 200 ms for a partner.
+struct PairPolicy : BatchPolicy {
+    const char * name() const override { return "pairs"; }
+    bool decodes() const override { return true; } // the session flush, as the default policy
+    Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point now, ScheduleBatch & out) override {
+        std::vector<const Request *> go;
+        for (const Request * r : ready) {
+            if (r->phase == Phase::Decode || r->n_pending >= 4 || (r->input_closed && r->n_pending > 0)) go.push_back(r);
+        }
+        if (go.empty()) return {};
+        const Clock::time_point deadline = go[0]->ready_since + std::chrono::milliseconds(200);
+        if (go.size() < 2 && now < deadline) return deadline - now;
+        for (size_t i = 0; i < go.size() && i < 2; ++i) {
+            const Request * r = go[i];
+            if (r->phase == Phase::Decode) out.items.push_back({r->id, r->slot, Phase::Decode, r->n_past, 1});
+            else out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, std::min<int64_t>(4, r->n_pending)});
+        }
+        return {};
+    }
+};
+
+struct PairedAsr : FakeAsr {
+    std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig &) const override {
+        return std::make_unique<PairPolicy>();
     }
 };
 
@@ -256,6 +292,29 @@ int main() {
         while (!item.done) item = client.recv(id);
         CHECK(item.error == "aborted");
         CHECK(!client.abort(id));
+    }
+    // a model's own batch policy: two streams share every batch; one alone still finishes
+    {
+        PairedAsr model;
+        CHECK(std::string(stage_batch_policy(model, model.pipeline_config().stages[0])->name()) == "pairs");
+        PipelineRunner runner(model);
+        runner.start();
+        Client client(runner);
+
+        g_max_asr_batch = 0;
+        const std::string a = client.open_session();
+        const std::string b = client.open_session();
+        client.append_session(a, pcm(8));
+        client.append_session(b, pcm(8));
+        client.close_session(a);
+        client.close_session(b);
+        CHECK(collect(client, a).text == "ab");
+        CHECK(collect(client, b).text == "ab");
+        CHECK(g_max_asr_batch == 2);
+
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(transcription(client, std::vector<float>(4, 0.1f)) == "a"); // waits for a partner, then runs
+        CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(150));
     }
     return 0;
 }

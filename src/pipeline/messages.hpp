@@ -6,6 +6,7 @@
 
 #include <vwedjat/proto.hpp>
 
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <iterator>
@@ -61,9 +62,15 @@ public:
         if (block) {
             cv_.wait(lock, [this] { return !items_.empty() || closed_; });
         }
-        std::vector<T> out(std::make_move_iterator(items_.begin()), std::make_move_iterator(items_.end()));
-        items_.clear();
-        return out;
+        return drain();
+    }
+
+    // everything queued, after waiting up to `timeout` for something or close()
+    template <class Rep, class Period>
+    std::vector<T> get_all_for(std::chrono::duration<Rep, Period> timeout) {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait_for(lock, timeout, [this] { return !items_.empty() || closed_; });
+        return drain();
     }
 
     void close() { // wakes the consumer for good
@@ -75,6 +82,12 @@ public:
     }
 
 private:
+    std::vector<T> drain() { // with mu_ held
+        std::vector<T> out(std::make_move_iterator(items_.begin()), std::make_move_iterator(items_.end()));
+        items_.clear();
+        return out;
+    }
+
     std::mutex              mu_;
     std::condition_variable cv_;
     std::deque<T>           items_;

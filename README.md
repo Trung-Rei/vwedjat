@@ -146,16 +146,22 @@ See [examples/vkong](examples/vkong).
 ## How it works
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
-  <img alt="Each model is a pipeline: its Coordinator sends a request through one thread per stage (inbox, scheduler, model runner) and the outputs stream back. Nemotron ASR has one stage; CosyVoice3 TTS has three." src="docs/images/architecture-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.svg">
+  <img alt="vwedjat architecture: clients (OpenAI SDK, the web UI, a live microphone) call vwedjat serve; for each model a Coordinator sends requests through its stages, one thread each; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs on CPU, CUDA or Metal; results stream back the same way. Nemotron ASR has one stage, CosyVoice3 TTS three." src="docs/images/overview-light.svg">
 </picture>
 
-Each model is a pipeline of stages, as in [sglang-omni](https://github.com/sgl-project/sglang-omni).
-A stage runs on its own thread: its scheduler picks which requests run together, and its
-model runner runs them as ggml graphs. Speech recognition is one stage: the
-`SessionScheduler` takes one chunk of audio per stream per step, so many live streams
-share the encoder, and text comes back chunk by chunk. Text to speech is three stages,
-and audio comes back as soon as the vocoder makes it.
+The roles follow [sglang-omni](https://github.com/sgl-project/sglang-omni):
+
+- **`vwedjat serve`** takes the HTTP, SSE and WebSocket requests and picks the model by name.
+- **Coordinator**, one per model: request ids and state, input to the first stage, output
+  back to the server, aborts. It does not batch.
+- **Stages**, one thread each: the **Scheduler** keeps the requests (slots, input,
+  phases), the **BatchPolicy** picks which run together (a default per stage, or the
+  model's own), and the **ModelRunner** runs them as ggml graphs.
+
+Speech recognition is one stage: the session policy takes one chunk of audio per stream
+per step, so many live streams share the encoder, and text comes back chunk by chunk.
+Text to speech is three stages, and audio comes back as soon as the vocoder makes it.
 
 ## Contributing
 

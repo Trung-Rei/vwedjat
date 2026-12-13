@@ -22,7 +22,8 @@ PipelineRunner::PipelineRunner(const Model & model)
         if (by_name.count(stage.name)) {
             throw std::invalid_argument("duplicate stage " + stage.name);
         }
-        stages_.push_back(std::make_unique<Stage>(stage, model.create_model_runner(stage), *coordinator_, model.arch()));
+        stages_.push_back(std::make_unique<Stage>(stage, model.create_model_runner(stage), stage_batch_policy(model, stage),
+                                                  *coordinator_, model.arch()));
         by_name[stage.name] = stages_.back().get();
         coordinator_->register_stage(stages_.back().get());
     }
