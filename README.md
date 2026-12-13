@@ -4,7 +4,7 @@ Speech models on [ggml](https://github.com/ggml-org/ggml), in C++17, behind an
 OpenAI-compatible server. Streaming speech recognition on CPU, NVIDIA GPUs and Apple GPUs,
 many streams at once, with Prometheus metrics built in.
 
-[![CI](https://github.com/dotieuthien/vwedjat/actions/workflows/ci.yml/badge.svg)](https://github.com/dotieuthien/vwedjat/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ```sh
 vwedjat serve -m nemotron-3.5-asr-streaming-0.6b.q8_0.gguf --port 8080
