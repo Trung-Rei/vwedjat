@@ -104,6 +104,8 @@ ggml is looked up in this order:
 | `--host` | `127.0.0.1` | Use `0.0.0.0` to accept other machines. |
 | `--port` | `8080` | |
 | `--threads` | `16` | HTTP threads. Each open request holds one, so this caps concurrent requests. |
+| `--enable-metrics` | off | Prometheus metrics at `GET /metrics`; see [Metrics, tracing and benchmarks](#metrics-tracing-and-benchmarks). |
+| `--trace FILE` | none | Chrome trace of every stage batch and model step, for [Perfetto](https://ui.perfetto.dev). |
 
 ### Endpoints
 
@@ -114,6 +116,7 @@ ggml is looked up in this order:
 | `GET /model_info` | | Every model's task, sample rate and pipeline stages |
 | `POST /v1/audio/transcriptions` | multipart: `file` (WAV, 16-bit or float, at the model's rate), `model`, `language`, `response_format` (`json` or `text`), `stream` | `{"text": ...}`. With `stream=true`: SSE `transcript.text.delta` events, then `transcript.text.done`. |
 | `POST /v1/audio/speech` | JSON: `input`, `model`, `voice`, `response_format` (`wav` or `pcm`), `stream` | WAV or raw PCM. With `stream: true`: raw 16-bit PCM chunks while they are generated. |
+| `GET /metrics` | (with `--enable-metrics`) | Prometheus text format |
 
 A request goes to the model named in `model`. When no served model has that name, it
 goes to the first model for the task, so `whisper-1` and `tts-1` also work. Errors use
@@ -146,6 +149,59 @@ Not supported yet:
 - mp3 and other codecs;
 - `voice` prompts and `language`;
 - the WebSocket APIs (`/v1/realtime`, `/v1/audio/speech/stream`).
+
+## Metrics, tracing and benchmarks
+
+The runtime always records Prometheus metrics (atomic counters, cheap enough to keep on).
+Names start with `vwedjat_` and carry a `model` label, plus `stage` (and `span`) where
+they apply:
+
+| Metric | Type | |
+|---|---|---|
+| `vwedjat_num_requests_total`, `vwedjat_num_failed_requests_total`, `vwedjat_num_aborted_requests_total` | counter | Requests |
+| `vwedjat_num_active_requests` | gauge | Requests in the pipeline |
+| `vwedjat_time_to_first_output_seconds` | histogram | Submit to the first output: text for ASR, audio for TTS |
+| `vwedjat_final_latency_seconds` | histogram | End of the input to the last output; for streaming ASR, end of speech to final text |
+| `vwedjat_e2e_request_latency_seconds` | histogram | Submit to the last output |
+| `vwedjat_audio_input_seconds_total`, `vwedjat_audio_output_seconds_total`, `vwedjat_text_{input,output}_bytes_total` | counter | Work done; their rate is the throughput in x real time |
+| `vwedjat_stage_batch_latency_seconds`, `vwedjat_stage_batch_size` | histogram | One `run_batch` of a stage |
+| `vwedjat_stage_busy_seconds_total` | counter | Time in `run_batch`; its rate is the stage's busy fraction |
+| `vwedjat_stage_running_reqs`, `vwedjat_stage_queue_reqs`, `vwedjat_stage_max_slots` | gauge | Requests holding / waiting for a slot |
+| `vwedjat_model_span_seconds` | histogram | A step of the model code (`span` label), timed with `metrics::Span` |
+| `vwedjat_engine_load_weights_time` | gauge | Seconds to load the checkpoint |
+
+Model code times its steps with a span; it lands in `vwedjat_model_span_seconds` and in
+the trace:
+
+```cpp
+#include <vwedjat/metrics.hpp>
+
+void Encoder::forward(...) {
+    metrics::Span span("encoder");
+    ...
+}
+```
+
+`vwedjat bench` measures a model from the client's side and reads the same metrics for
+the measured rounds (one warm-up round first):
+
+```sh
+vwedjat bench -m model.gguf --device CUDA0 speech.wav                       # as fast as possible: RTF
+vwedjat bench -m model.gguf --device CUDA0 --streams 8 --realtime speech.wav # 8 live streams: end-of-speech latency
+vwedjat bench -m tts.gguf --text "Xin chào" --streams 4 --trace bench.json  # TTS: time to first audio
+```
+
+It prints the real-time factor, the first-output / final / whole-request latencies
+(p50, p95, max), each stage's batch latency and each model span, and checks that all
+streams of a round gave the same output.
+
+For a server, [examples/monitoring](examples/monitoring) starts Prometheus and Grafana
+with a ready dashboard:
+
+```sh
+vwedjat serve -m model.gguf --enable-metrics --port 8080
+cd examples/monitoring && docker compose up -d   # Grafana at http://localhost:3000
+```
 
 ## Other commands
 
@@ -258,8 +314,9 @@ include/vwedjat/            public API
   pipeline.hpp                PipelineRunner
   client.hpp                  Client
   serve.hpp                   ServerArgs, launch_server()
+  metrics.hpp                 Prometheus counters / gauges / histograms, Span, Chrome trace
 src/
-  core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices
+  core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics
   scheduling/                 one file per scheduler
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV)   (library vwedjat_serve)
@@ -269,8 +326,9 @@ src/
       <name>.cpp              hparams, pipeline_config(), one ModelRunner per stage, load_<name>()
       <name>.hpp              Params + network classes, shared inside the folder
       <network>.cpp           one file per network
-tools/cli/                    the vwedjat command: serve, inspect, devices
-tests/                        scheduler, pipeline (threaded), model loading, WAV
+tools/cli/                    the vwedjat command: serve, bench, inspect, devices
+tests/                        scheduler, pipeline (threaded), model loading, WAV, metrics
+examples/monitoring/          Prometheus + Grafana with the vwedjat dashboard
 cmake/                        ggml, nlohmann_json, cpp-httplib
 ```
 
