@@ -9,7 +9,7 @@ void SessionScheduler::select(const std::vector<const Request *> & candidates, S
 
     std::vector<const Request *> ready;
     for (const Request * r : candidates) {
-        if (r->n_pending >= chunk || (r->input_closed && r->n_pending > 0)) {
+        if (r->phase == Phase::Decode || r->n_pending >= chunk || (r->input_closed && r->n_pending > 0)) {
             ready.push_back(r);
         }
     }
@@ -24,6 +24,10 @@ void SessionScheduler::select(const std::vector<const Request *> & candidates, S
     for (const Request * r : ready) {
         if (int(out.items.size()) >= params_.max_batch_seqs) {
             break;
+        }
+        if (r->phase == Phase::Decode) { // end-of-stream flush: takes no input
+            out.items.push_back({r->id, r->slot, Phase::Decode, r->n_past, 1});
+            continue;
         }
         const int64_t n = std::min(chunk, r->n_pending);
         if (shape >= 0 && n != shape) {

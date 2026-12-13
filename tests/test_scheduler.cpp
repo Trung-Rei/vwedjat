@@ -54,12 +54,29 @@ static void test_session() {
     CHECK(s->next_batch(batch));
     CHECK(batch.items.size() == 1 && batch.items[0].id == c && batch.items[0].n_units == 3);
     s->commit(batch);
-    CHECK(s->pop_done().size() == 1);
 
+    // c's input is consumed: Decode items flush it until the runner finishes it
+    CHECK(s->pop_done().empty());
     CHECK(s->next_batch(batch));
-    CHECK(batch.items.size() == 1 && batch.items[0].id == a && batch.items[0].pos == 4);
+    CHECK(batch.items.size() == 2);
+    CHECK(batch.items[0].id == a && batch.items[0].pos == 4);
+    CHECK(batch.items[1].id == c && batch.items[1].phase == Phase::Decode && batch.items[1].n_units == 1);
+    s->finish(c);
     s->commit(batch);
+    CHECK(s->pop_done().size() == 1);
     CHECK(!s->next_batch(batch));
+
+    // closed exactly at a chunk boundary: still one flush
+    const RequestId d = s->submit();
+    s->push_input(d, 4, /*close=*/true);
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 1 && batch.items[0].phase == Phase::Prefill);
+    s->commit(batch);
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 1 && batch.items[0].id == d && batch.items[0].phase == Phase::Decode);
+    s->finish(d);
+    s->commit(batch);
+    CHECK(s->pop_done().size() == 1);
 }
 
 // TTS LLM: decode one token each first, then chunked prefill

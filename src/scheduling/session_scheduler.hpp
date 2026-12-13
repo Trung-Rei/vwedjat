@@ -11,6 +11,9 @@ namespace vwedjat {
 // - the stream that waited longest goes first (round-robin), so all streams
 //   advance at the same rate
 // - only chunks of the same length share a batch, so the encoder graph keeps one shape
+// - once the input is closed and consumed, the stream gets Decode items (n_units = 1)
+//   until the runner returns finished: the encoder's lookahead still holds audio
+//   that only a flush with padding decodes
 class SessionScheduler : public Scheduler {
 public:
     using Scheduler::Scheduler;
@@ -19,6 +22,7 @@ public:
 
 protected:
     void select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const override;
+    bool generates() const override { return true; }
 };
 
 } // namespace vwedjat

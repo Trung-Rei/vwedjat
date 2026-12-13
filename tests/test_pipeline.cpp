@@ -104,6 +104,11 @@ struct FakeAsrRunner : ModelRunner {
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) {
+            if (batch.items[i].phase == Phase::Decode) { // end of stream: nothing left to flush
+                CHECK(inputs[i].pcm.empty());
+                out.push_back({batch.items[i].id, {}, true});
+                continue;
+            }
             CHECK(!inputs[i].pcm.empty());
             StagePayload text;
             text.text = std::string(1, char('a' + batch.items[i].pos / 4));
