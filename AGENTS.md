@@ -48,7 +48,7 @@ build/cpu-debug/bin/vwedjat inspect <model.gguf>   # detection, hparams, pipelin
 - hparams are `Key{"gguf.key", "config.json.path"}` constants in `<name>.cpp`. For a format
   we define (CosyVoice3), those keys and the tensor names are the contract the converter
   must write.
-- Weights: the model declares every tensor with `WeightLoader::require` / `optional` and
+- Weights: the model declares every tensor with `ModelLoader::require` / `optional` and
   the shape its hparams imply, in ggml order (innermost first: PyTorch `[out, in]` is
   `{in, out}`). `load()` refuses missing, mis-shaped, truncated and unused tensors; do not
   weaken these checks to make a file load. Use `ignore_prefix` only for tensors the model
@@ -100,5 +100,5 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **`asr.rnnt.prompt_dictionary`** holds `"lang:id"` aliases (`en-US:0`, `en:0`,
   `auto:101`), 121 entries for 128 prompt ids; it is not one language per id.
 - **`preprocessor.fb`** is only written when the converter had librosa; NVIDIA's file has it.
-- **Safetensors shapes** are outermost-first; `ModelFile` reverses them to ggml order. The
+- **Safetensors shapes** are outermost-first; `SafetensorsLoader` reverses them to ggml order. The
   bytes need no change.
