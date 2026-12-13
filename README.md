@@ -18,18 +18,19 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav
 
 ## Status
 
-The repo is a skeleton. The infrastructure works; model compute is still TODO.
+Nemotron 3.5 ASR runs end to end (streaming); CosyVoice3 (TTS) is not implemented yet.
+Supported devices: CPU, CUDA and Metal.
 
 | Part | State |
 |---|---|
 | Build, CMake presets, CI (Linux / macOS / Windows, CPU) | done |
-| Checkpoint reading: GGUF and safetensors headers, hparams | done |
+| Checkpoint reading: GGUF and safetensors headers, hparams; weights onto a device | done (Nemotron: GGUF) |
 | Schedulers: `simple`, `session`, `omni`, `streaming_vocoder` | done, tested |
 | Pipeline runtime: Coordinator, one thread per Stage, payloads, abort, errors | done, tested (also with ThreadSanitizer) |
-| `Client` and OpenAI-compatible server (`vwedjat serve`) | done; model requests return 501 until the models run |
-| Nemotron ASR, CosyVoice3: detection, pipeline config, model runners | done |
-| Weight loading onto a ggml backend (name, shape and size checked) | done for Nemotron ASR (GGUF); CosyVoice3 waits for its format |
-| Network compute (every `forward`, tokenizers) | **TODO** |
+| `Client`, OpenAI-compatible server (`vwedjat serve`), `transcribe`, `bench` | done |
+| Metrics (Prometheus), traces (Perfetto), Grafana dashboard | done |
+| Nemotron ASR: log-mel, cache-aware encoder, RNNT greedy | done. Same transcripts as NeMo-Speech.cpp on the same ggml; checked on CPU and CUDA, **Metal not checked yet**. TODO: `language`, batched encoder, right context other than 3 |
+| CosyVoice3: detection, pipeline config | done; network compute **TODO** (requests return 501) |
 
 ## Build
 
@@ -37,7 +38,10 @@ Requirements:
 - CMake 3.21+
 - a C++17 compiler
 - Ninja (optional)
-- the device's SDK when building for a GPU (CUDA, Vulkan, ROCm)
+- for an NVIDIA GPU, the CUDA toolkit; Metal needs nothing more on macOS
+
+Supported devices: **CPU, CUDA (NVIDIA) and Metal (Apple)**. ggml has other backends
+(Vulkan, HIP, SYCL, ...), but vwedjat neither tests nor supports them.
 
 ```sh
 cmake --preset cpu-release          # configure; ggml, nlohmann_json and cpp-httplib are fetched on the first run
@@ -63,8 +67,6 @@ The output goes to `build/<preset>/`. Binaries are in `build/<preset>/bin/`.
 | `cpu-release` | CPU | uses Accelerate (BLAS) on macOS |
 | `metal-release` | Apple GPU | macOS only |
 | `cuda-release` | NVIDIA | add `-DCMAKE_CUDA_ARCHITECTURES=86` (your GPU) |
-| `vulkan-release` | Vulkan GPU | needs the Vulkan SDK |
-| `hip-release` | AMD | needs ROCm |
 
 You can add options on top of a preset, for example
 `cmake --preset cuda-release -DCMAKE_CUDA_ARCHITECTURES=89`. Put personal presets in

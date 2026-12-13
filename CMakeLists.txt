@@ -19,7 +19,7 @@ set(VWEDJAT_GGML_SOURCE_DIR "" CACHE PATH "vwedjat: local ggml checkout")
 set(VWEDJAT_GGML_GIT_TAG "v1.2.0" CACHE STRING "vwedjat: ggml tag to fetch")
 
 # Devices are ggml options, as in llama.cpp:
-#   -DGGML_CUDA=ON / -DGGML_METAL=ON / -DGGML_VULKAN=ON / -DGGML_HIP=ON
+#   -DGGML_CUDA=ON / -DGGML_METAL=ON   (supported devices: CPU, CUDA, Metal)
 # CMakePresets.json has a preset for each.
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
