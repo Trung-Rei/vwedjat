@@ -1,5 +1,6 @@
 add_library(vwedjat STATIC
     core/backend.cpp
+    core/graph.cpp
     core/metrics.cpp
     core/model_loader.cpp
     core/gguf_loader.cpp
@@ -19,6 +20,7 @@ add_library(vwedjat STATIC
 
     models/registry.cpp
     models/nemotron_asr/nemotron_asr.cpp
+    models/nemotron_asr/features.cpp
     models/nemotron_asr/encoder.cpp
     models/nemotron_asr/decoder.cpp
 
