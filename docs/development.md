@@ -5,7 +5,7 @@ scheduler, and the conventions. Coding agents: see also [AGENTS.md](../AGENTS.md
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/pipeline-dark.svg">
-  <img alt="A request flows from the client to the Coordinator, through one thread per stage (inbox, scheduler, model runner), and its outputs stream back" src="images/pipeline-light.svg">
+  <img alt="Each model is a pipeline: its Coordinator sends a request through one thread per stage (inbox, scheduler, model runner) and the outputs stream back. Nemotron ASR has one stage; CosyVoice3 TTS has three." src="images/pipeline-light.svg">
 </picture>
 
 ## How it works
