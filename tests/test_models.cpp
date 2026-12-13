@@ -55,7 +55,7 @@ static std::string write_nemotron_gguf(const fs::path & dir) {
 }
 
 static void check_nemotron(const Model & m) {
-    CHECK(std::string(m.arch()) == "nemotron-asr");
+    CHECK(std::string(m.arch()) == "nemotron-3.5-asr-streaming");
     CHECK(m.task() == Task::ASR);
     CHECK(m.sample_rate() == 16000);
     const PipelineConfig config = m.pipeline_config();
@@ -89,7 +89,7 @@ int main(int argc, char ** argv) {
         "model_type": "cosyvoice3", "sample_rate": 24000, "token_rate": 25,
         "llm": {"n_layer": 24, "n_embd": 896, "speech_vocab_size": 6561}
     })"), header_only);
-    CHECK(std::string(tts->arch()) == "cosyvoice3");
+    CHECK(std::string(tts->arch()) == "cosyvoice-3-tts-streaming");
     CHECK(tts->task() == Task::TTS);
     CHECK(tts->sample_rate() == 24000);
     const PipelineConfig config = tts->pipeline_config();

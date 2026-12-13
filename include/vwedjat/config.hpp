@@ -3,8 +3,8 @@
 // Pipeline configuration (sglang_omni/config/schema.py): the stages of a model,
 // the scheduler each one runs, and how they connect.
 //
-//   nemotron-asr:  asr [session]
-//   cosyvoice3:    preprocessing [simple] -> tts_engine [omni] -> vocoder [streaming_vocoder]
+//   nemotron-3.5-asr-streaming:  asr [session]
+//   cosyvoice-3-tts-streaming:  preprocessing [simple] -> tts_engine [omni] -> vocoder [streaming_vocoder]
 
 #include <vwedjat/scheduler.hpp>
 

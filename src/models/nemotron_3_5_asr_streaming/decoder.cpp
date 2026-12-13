@@ -8,7 +8,7 @@
 // emit tokens until blank or max_symbols_per_step. The encoder already applied
 // joint.enc. The predictor state only advances on a non-blank token.
 
-#include "models/nemotron_asr/nemotron_asr.hpp"
+#include "models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.hpp"
 
 #include <vwedjat/metrics.hpp>
 
@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace vwedjat::nemotron_asr {
+namespace vwedjat::nemotron_3_5_asr_streaming {
 
 DecoderWeights DecoderWeights::declare(ModelLoader & ml, const Params & p) {
     const int64_t h = p.pred_hidden, j = p.joint_dim, v = p.vocab_size;
@@ -284,4 +284,4 @@ std::string Decoder::detokenize(int slot, const std::vector<int32_t> & tokens) {
     return out;
 }
 
-} // namespace vwedjat::nemotron_asr
+} // namespace vwedjat::nemotron_3_5_asr_streaming

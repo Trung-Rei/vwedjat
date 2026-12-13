@@ -58,7 +58,7 @@ build/cpu-debug/bin/vwedjat inspect <model.gguf>   # detection, hparams, pipelin
   weaken these checks to make a file load. Use `ignore_prefix` only for tensors the model
   really never needs.
 - Refuse checkpoint variants the code does not implement (see `check_supported` in
-  `nemotron_asr.cpp`) instead of loading them and computing garbage.
+  `nemotron_3_5_asr_streaming.cpp`) instead of loading them and computing garbage.
 
 ## Porting
 

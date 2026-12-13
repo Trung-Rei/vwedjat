@@ -90,7 +90,7 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true
 from openai import OpenAI
 
 client = OpenAI(base_url="http://localhost:8080/v1", api_key="none")
-print(client.audio.transcriptions.create(model="nemotron-asr", file=open("speech.wav", "rb")).text)
+print(client.audio.transcriptions.create(model="nemotron-3.5-asr-streaming", file=open("speech.wav", "rb")).text)
 ```
 
 ### Benchmark

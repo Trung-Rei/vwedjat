@@ -6,7 +6,7 @@
 #include <vwedjat/vwedjat.hpp>
 
 #include "core/graph.hpp"
-#include "models/nemotron_asr/nemotron_asr.hpp"
+#include "models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.hpp"
 
 #ifdef VWEDJAT_TEST_HAS_WAV
 #include "serve/audio.hpp"
@@ -23,7 +23,7 @@
 #include <vector>
 
 using namespace vwedjat;
-using namespace vwedjat::nemotron_asr;
+using namespace vwedjat::nemotron_3_5_asr_streaming;
 
 constexpr double kPi = 3.14159265358979323846;
 

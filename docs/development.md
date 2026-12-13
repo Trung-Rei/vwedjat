@@ -75,8 +75,8 @@ Terms:
 
 | Model | Pipeline | Network files |
 |---|---|---|
-| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-asr`) | `asr` [session] | `encoder.cpp`, `decoder.cpp` |
-| CosyVoice3 (`cosyvoice3`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
+| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `asr` [session] | `encoder.cpp`, `decoder.cpp` |
+| Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
 The stage names are the same as in sglang-omni's `nemotron3_5_asr` and `fun_cosyvoice3`.
 
@@ -85,7 +85,7 @@ Checkpoints:
   [nvidia/nemotron-3.5-asr-streaming-0.6b](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b).
   Other GGUFs of this model on Hugging Face use other schemas and do not load.
 - **Nemotron, safetensors:** hparams only. The official `model.safetensors` uses transformers names and config (TODO).
-- **CosyVoice3:** has no upstream export. The keys in `cosyvoice3.cpp` define what our converter must write.
+- **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
 
 ## Layout
 
@@ -160,6 +160,13 @@ void Encoder::forward(...) {
 Benchmarks and the Grafana dashboard: see the README.
 
 ## Add a model
+
+Name a model after its Hugging Face repo, without the size, and say how it runs:
+`<family>_<version>_<task>_<streaming|offline>`. Folder and C++ namespace use `_`; the id
+`arch()` returns (the model id of the API) uses `-` and keeps the version's dot. Example:
+[nvidia/nemotron-3.5-asr-streaming-0.6b](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
+is `src/models/nemotron_3_5_asr_streaming/`, `vwedjat::nemotron_3_5_asr_streaming`, `nemotron-3.5-asr-streaming`.
+The `streaming` / `offline` part tells which kind of scheduling the model needs.
 
 1. Create `src/models/<name>/` and copy the layout of an existing model:
    - `<name>.hpp`: `Params` and one class per network, in `namespace vwedjat::<name>`.
