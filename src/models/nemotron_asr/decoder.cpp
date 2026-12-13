@@ -12,6 +12,8 @@
 
 #include "models/nemotron_asr/nemotron_asr.hpp"
 
+#include <vwedjat/metrics.hpp>
+
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
 
@@ -114,6 +116,7 @@ void Decoder::reset_slot(int slot) {
 
 // LSTM step on st.prev from st.state; the result goes to st.next / st.pred
 void Decoder::predict(Slot & st) {
+    metrics::Span span("predictor");
     const Params & p = s_.p;
     const DecoderWeights & w = s_.dec;
     const int64_t H = p.pred_hidden;
@@ -166,6 +169,7 @@ void Decoder::predict(Slot & st) {
 
 // argmax token of each of n_frames encoder frames against one predictor output
 void Decoder::joint_argmax(const float * enc, int n_frames, const float * pred, int32_t * ids) {
+    metrics::Span span("joint");
     const Params & p = s_.p;
     const DecoderWeights & w = s_.dec;
 
@@ -208,6 +212,7 @@ bool Decoder::show(Slot & st, int32_t token) const {
 }
 
 std::vector<int32_t> Decoder::greedy(int slot, const float * enc, int n_frames) {
+    metrics::Span span("decoder"); // predictor + joint calls of one chunk
     const Params & p = s_.p;
     Slot & st = slots_.at(size_t(slot));
     const int32_t blank = int32_t(p.blank_id);

@@ -11,6 +11,7 @@
 
 #include "models/nemotron_asr/nemotron_asr.hpp"
 
+#include <vwedjat/metrics.hpp>
 #include <vwedjat/model.hpp>
 
 #include "core/graph.hpp"
@@ -271,6 +272,7 @@ private:
         const int64_t end   = st.audio_base + int64_t(st.audio.size());
         const int64_t i_max = end >= half ? (end - half) / hop + 1 : 0;
         if (i_max > st.n_mel) {
+            metrics::Span span("features");
             std::vector<float> frames;
             int64_t first_frame = 0;
             if (st.n_mel * hop < half) {

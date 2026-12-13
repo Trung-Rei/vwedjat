@@ -17,6 +17,8 @@
 
 #include "models/nemotron_asr/nemotron_asr.hpp"
 
+#include <vwedjat/metrics.hpp>
+
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
 
@@ -187,6 +189,7 @@ void Encoder::reset_slot(int slot) {
 
 void Encoder::forward(int slot, const float * mel, int n_frames, int cache_filled, int prompt,
                       std::vector<float> & out) {
+    metrics::Span span("encoder");
     const Params & p = s_.p;
     const EncoderWeights & w = s_.enc;
     const int64_t d = p.n_embd, H = p.n_head, dk = d / H, L = p.left_context, T = p.chunk_enc();
