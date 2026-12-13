@@ -8,7 +8,7 @@
 //   - safetensors folder: config.json = the NeMo model config as JSON. hparams only:
 //     TODO: weights (the official model.safetensors uses transformers names and config)
 
-#include "models/nemotron_asr/nemotron_asr.hpp"
+#include "models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.hpp"
 
 #include <vwedjat/metrics.hpp>
 #include <vwedjat/model.hpp>
@@ -21,7 +21,7 @@
 #include <stdexcept>
 
 namespace vwedjat {
-namespace nemotron_asr {
+namespace nemotron_3_5_asr_streaming {
 namespace {
 
 //
@@ -118,10 +118,10 @@ Params load_params(const ModelLoader & ml) {
         : ml.get_str(kAttStyle, "") == "chunked_limited";
 
     if (!streaming) {
-        throw std::runtime_error("nemotron-asr: expected a cache-aware (streaming) checkpoint");
+        throw std::runtime_error("nemotron-3.5-asr-streaming: expected a cache-aware (streaming) checkpoint");
     }
     if (p.sample_rate == 0 || p.n_mels == 0 || p.subsampling == 0 || p.hop_length == 0) {
-        throw std::runtime_error("nemotron-asr: invalid audio hparams");
+        throw std::runtime_error("nemotron-3.5-asr-streaming: invalid audio hparams");
     }
     return p;
 }
@@ -130,7 +130,7 @@ Params load_params(const ModelLoader & ml) {
 // without error and compute garbage, so refuse them here.
 void check_supported(const ModelLoader & ml, const Params & p) {
     auto refuse = [&](const std::string & why) {
-        throw std::runtime_error("nemotron-asr: " + ml.path() + ": " + why);
+        throw std::runtime_error("nemotron-3.5-asr-streaming: " + ml.path() + ": " + why);
     };
     if (ml.format() != Format::GGUF) {
         refuse("weights load from GGUF only for now (use NVIDIA's .gguf)");
@@ -167,7 +167,7 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s,
 
     s.vocab = ml.get_str_array(kTokVocab);
     if (s.vocab.size() + 1 != s.p.vocab_size || s.p.blank_id != s.vocab.size()) {
-        throw std::runtime_error("nemotron-asr: tokenizer has " + std::to_string(s.vocab.size()) +
+        throw std::runtime_error("nemotron-3.5-asr-streaming: tokenizer has " + std::to_string(s.vocab.size()) +
                                  " pieces, expected vocab_size - 1 = " + std::to_string(s.p.vocab_size - 1) +
                                  " with blank last");
     }
@@ -181,7 +181,7 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s,
             } catch (const std::exception &) {
             }
             if (id < 0 || uint32_t(id) >= s.p.n_prompts) {
-                throw std::runtime_error("nemotron-asr: " + ml.path() + ": asr.rnnt.prompt_dictionary entry '" +
+                throw std::runtime_error("nemotron-3.5-asr-streaming: " + ml.path() + ": asr.rnnt.prompt_dictionary entry '" +
                                          entry + "' is not lang:id with id < " + std::to_string(s.p.n_prompts));
             }
             s.prompt_ids[entry.substr(0, colon)] = id;
@@ -218,7 +218,7 @@ public:
     }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
-        if (!encoder_) throw std::runtime_error("nemotron-asr: the model was loaded without weights");
+        if (!encoder_) throw std::runtime_error("nemotron-3.5-asr-streaming: the model was loaded without weights");
 
         // TODO: one encoder graph for the items whose chunks have the same shape
         std::vector<ModelRunnerOutput> out;
@@ -353,7 +353,7 @@ public:
         }
     }
 
-    const char * arch() const override { return "nemotron-asr"; }
+    const char * arch() const override { return "nemotron-3.5-asr-streaming"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return s_.p.sample_rate; }
 
@@ -384,7 +384,7 @@ public:
 
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
         if (stage.name == "asr") return std::make_unique<AsrModelRunner>(s_, stage.params.max_slots);
-        throw std::invalid_argument("nemotron-asr has no stage " + stage.name);
+        throw std::invalid_argument("nemotron-3.5-asr-streaming has no stage " + stage.name);
     }
 
 private:
@@ -394,10 +394,10 @@ private:
 };
 
 } // namespace
-} // namespace nemotron_asr
+} // namespace nemotron_3_5_asr_streaming
 
-std::unique_ptr<Model> load_nemotron_asr(ModelLoader & ml, ggml_backend_dev_t device) {
-    return nemotron_asr::matches(ml) ? std::make_unique<nemotron_asr::NemotronAsr>(ml, device) : nullptr;
+std::unique_ptr<Model> load_nemotron_3_5_asr_streaming(ModelLoader & ml, ggml_backend_dev_t device) {
+    return nemotron_3_5_asr_streaming::matches(ml) ? std::make_unique<nemotron_3_5_asr_streaming::NemotronAsr>(ml, device) : nullptr;
 }
 
 } // namespace vwedjat

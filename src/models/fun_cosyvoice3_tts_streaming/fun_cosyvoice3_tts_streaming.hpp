@@ -1,7 +1,7 @@
 #pragma once
 
 // CosyVoice3 internals, shared by the files of this folder:
-//   cosyvoice3.cpp  hparams, pipeline, stage runners (glue)
+//   fun_cosyvoice3_tts_streaming.cpp  hparams, pipeline, stage runners (glue)
 //   frontend.cpp    text normalization, tokenizer
 //   llm.cpp         speech-token LLM, KV cache per slot
 //   flow.cpp        flow matching: speech tokens -> mel
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace vwedjat::cosyvoice3 {
+namespace vwedjat::fun_cosyvoice3_tts_streaming {
 
 struct Params {
     uint32_t sample_rate       = 0; // vocoder output
@@ -77,4 +77,4 @@ private:
     // TODO: weights, state per slot
 };
 
-} // namespace vwedjat::cosyvoice3
+} // namespace vwedjat::fun_cosyvoice3_tts_streaming

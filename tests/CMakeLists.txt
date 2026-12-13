@@ -10,7 +10,7 @@ vwedjat_test(test_models "${CMAKE_CURRENT_BINARY_DIR}")
 vwedjat_test(test_weights "${CMAKE_CURRENT_BINARY_DIR}")
 vwedjat_test(test_metrics "${CMAKE_CURRENT_BINARY_DIR}")
 vwedjat_test(test_nemotron)
-target_include_directories(test_nemotron PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/nemotron_asr
+target_include_directories(test_nemotron PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/nemotron_3_5_asr_streaming
 if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcription
     target_link_libraries(test_nemotron PRIVATE vwedjat_serve)
     target_compile_definitions(test_nemotron PRIVATE VWEDJAT_TEST_HAS_WAV)

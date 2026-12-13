@@ -7,7 +7,7 @@
 // times its own steps with a Span. `vwedjat serve --enable-metrics` serves
 // render() at GET /metrics; `vwedjat bench` reads them directly.
 //
-//     auto & c = metrics::counter("vwedjat_num_requests_total", "Requests received", {{"model", "nemotron-asr"}});
+//     auto & c = metrics::counter("vwedjat_num_requests_total", "Requests received", {{"model", "nemotron-3.5-asr-streaming"}});
 //     c.inc();
 //
 // Tracing: with trace::start(path), every Span (and every stage batch) also becomes

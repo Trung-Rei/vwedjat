@@ -5,3 +5,6 @@
 .vscode/
 .idea/
 /models/
+
+# secrets (HF_TOKEN, ...)
+.env

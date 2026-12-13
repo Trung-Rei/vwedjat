@@ -1,7 +1,7 @@
 #pragma once
 
 // Nemotron 3.5 ASR internals, shared by the files of this folder:
-//   nemotron_asr.cpp  hparams, weights, pipeline, stage runner (glue, streaming geometry)
+//   nemotron_3_5_asr_streaming.cpp  hparams, weights, pipeline, stage runner (glue, streaming geometry)
 //   features.cpp      log-mel front end (CPU)
 //   encoder.cpp       cache-aware FastConformer
 //   decoder.cpp       RNNT predictor + joint, greedy decode, detokenize
@@ -22,7 +22,7 @@ namespace vwedjat {
 class GraphRunner;
 class ModelLoader;
 
-namespace nemotron_asr {
+namespace nemotron_3_5_asr_streaming {
 
 struct Params {
     // audio front end
@@ -216,5 +216,5 @@ private:
     std::vector<Slot> slots_;
 };
 
-} // namespace nemotron_asr
+} // namespace nemotron_3_5_asr_streaming
 } // namespace vwedjat

@@ -43,7 +43,7 @@ Then, with that URL:
 
 ```sh
 curl $URL/health
-curl $URL/v1/audio/transcriptions -F file=@speech.wav -F model=nemotron-asr   # 16 kHz mono WAV
+curl $URL/v1/audio/transcriptions -F file=@speech.wav -F model=nemotron-3.5-asr-streaming   # 16 kHz mono WAV
 curl $URL/metrics                                                             # Prometheus
 ```
 

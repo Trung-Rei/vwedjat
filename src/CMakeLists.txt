@@ -19,16 +19,16 @@ add_library(vwedjat STATIC
     pipeline/client.cpp
 
     models/registry.cpp
-    models/nemotron_asr/nemotron_asr.cpp
-    models/nemotron_asr/features.cpp
-    models/nemotron_asr/encoder.cpp
-    models/nemotron_asr/decoder.cpp
+    models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.cpp
+    models/nemotron_3_5_asr_streaming/features.cpp
+    models/nemotron_3_5_asr_streaming/encoder.cpp
+    models/nemotron_3_5_asr_streaming/decoder.cpp
 
-    models/cosyvoice3/cosyvoice3.cpp
-    models/cosyvoice3/frontend.cpp
-    models/cosyvoice3/llm.cpp
-    models/cosyvoice3/flow.cpp
-    models/cosyvoice3/hift.cpp
+    models/fun_cosyvoice3_tts_streaming/fun_cosyvoice3_tts_streaming.cpp
+    models/fun_cosyvoice3_tts_streaming/frontend.cpp
+    models/fun_cosyvoice3_tts_streaming/llm.cpp
+    models/fun_cosyvoice3_tts_streaming/flow.cpp
+    models/fun_cosyvoice3_tts_streaming/hift.cpp
 )
 add_library(vwedjat::vwedjat ALIAS vwedjat)
 

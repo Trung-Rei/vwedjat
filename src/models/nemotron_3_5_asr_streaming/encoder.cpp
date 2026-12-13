@@ -14,7 +14,7 @@
 // The caches of every slot live on the device; each graph reads the slot's rows
 // and writes them back.
 
-#include "models/nemotron_asr/nemotron_asr.hpp"
+#include "models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.hpp"
 
 #include <vwedjat/metrics.hpp>
 
@@ -26,7 +26,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace vwedjat::nemotron_asr {
+namespace vwedjat::nemotron_3_5_asr_streaming {
 
 int64_t Params::sub_bins() const {
     // each stride-2 conv with causal padding (2 left, 1 right) maps f bins to f / 2 + 1:
@@ -123,10 +123,10 @@ Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots) : s_(s), gr_
     const int64_t d = p.n_embd, H = p.n_head, dk = d / H, L = p.left_context, T = p.chunk_enc();
     const int64_t kv = L + T, rows = kv + T - 1;
     if (L == 0) {
-        throw std::runtime_error("nemotron-asr: asr.encoder.train_left_ctx is 0; the cache-aware encoder needs one");
+        throw std::runtime_error("nemotron-3.5-asr-streaming: asr.encoder.train_left_ctx is 0; the cache-aware encoder needs one");
     }
     if (2 * kv - 1 > 2 * int64_t(p.pos_emb_max) - 1) {
-        throw std::runtime_error("nemotron-asr: attention window " + std::to_string(kv) +
+        throw std::runtime_error("nemotron-3.5-asr-streaming: attention window " + std::to_string(kv) +
                                  " is longer than pos_emb_max_len " + std::to_string(p.pos_emb_max));
     }
 
@@ -143,7 +143,7 @@ Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots) : s_(s), gr_
     buf_ = ggml_backend_alloc_ctx_tensors_from_buft(ctx_, ggml_backend_dev_buffer_type(gr.device()));
     if (!buf_) {
         ggml_free(ctx_);
-        throw std::runtime_error(std::string("nemotron-asr: cannot allocate the encoder caches on ") +
+        throw std::runtime_error(std::string("nemotron-3.5-asr-streaming: cannot allocate the encoder caches on ") +
                                  ggml_backend_dev_name(gr.device()));
     }
     ggml_backend_buffer_clear(buf_, 0);
@@ -195,12 +195,12 @@ void Encoder::forward(int slot, const float * mel, int n_frames, int cache_fille
     const int64_t kv = L + T, K = p.conv_kernel;
 
     if (slot < 0 || slot >= max_slots_) {
-        throw std::runtime_error("nemotron-asr: slot " + std::to_string(slot) + " outside the encoder's " +
+        throw std::runtime_error("nemotron-3.5-asr-streaming: slot " + std::to_string(slot) + " outside the encoder's " +
                                  std::to_string(max_slots_) + " slots");
     }
     const bool first = n_frames == p.first_chunk_mel();
     if (!first && n_frames != p.chunk_mel()) {
-        throw std::runtime_error("nemotron-asr: encoder chunk of " + std::to_string(n_frames) +
+        throw std::runtime_error("nemotron-3.5-asr-streaming: encoder chunk of " + std::to_string(n_frames) +
                                  " mel frames, expected " + std::to_string(p.first_chunk_mel()) + " or " +
                                  std::to_string(p.chunk_mel()));
     }
@@ -229,7 +229,7 @@ void Encoder::forward(int slot, const float * mel, int n_frames, int cache_fille
     // a subsequent chunk re-read pre_encode_cache mel frames: drop what they produced
     const int64_t drop = first ? 0 : p.drop_extra;
     if (x->ne[1] - drop != T) {
-        throw std::runtime_error("nemotron-asr: subsampling gave " + std::to_string(x->ne[1]) +
+        throw std::runtime_error("nemotron-3.5-asr-streaming: subsampling gave " + std::to_string(x->ne[1]) +
                                  " frames, expected " + std::to_string(T + drop));
     }
     if (drop > 0) x = ggml_cont(ctx, ggml_view_2d(ctx, x, d, T, x->nb[1], size_t(drop) * x->nb[1]));
@@ -346,4 +346,4 @@ void Encoder::forward(int slot, const float * mel, int n_frames, int cache_fille
     ggml_backend_tensor_get(proj, out.data(), 0, ggml_nbytes(proj));
 }
 
-} // namespace vwedjat::nemotron_asr
+} // namespace vwedjat::nemotron_3_5_asr_streaming
