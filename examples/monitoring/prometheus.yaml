@@ -6,4 +6,4 @@ scrape_configs:
   - job_name: vwedjat
     static_configs:
       - targets:
-          - '127.0.0.1:8080'   # vwedjat serve --enable-metrics --port 8080
+          - 'host.docker.internal:8080'   # vwedjat serve --enable-metrics --port 8080, on this host
