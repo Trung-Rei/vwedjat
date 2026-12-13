@@ -3,6 +3,7 @@
 
 #include <vwedjat/serve.hpp>
 
+#include "serve/model_source.hpp"
 #include "serve/openai_api.hpp"
 
 #include <vwedjat/metrics.hpp>
@@ -22,23 +23,27 @@ httplib::Server * g_app = nullptr;
 int launch_server(const ServerArgs & args) {
     std::vector<serve::ServedModel> models;
     try {
-        if (args.model_paths.empty()) {
-            throw std::invalid_argument("no model given (-m)");
+        if (args.models.empty()) {
+            throw std::invalid_argument("no model given (--model)");
         }
         init_backends();
         if (!args.trace_path.empty()) {
             trace::start(args.trace_path);
             std::printf("tracing to %s\n", args.trace_path.c_str());
         }
-        for (const std::string & path : args.model_paths) {
+        for (const ServerModel & sm : args.models) {
+            const std::string path =
+                serve::resolve_model_path({sm.model, sm.format, sm.quant}, args.revision, args.download_dir);
             serve::ServedModel m;
+            m.name = sm.served_model_name.empty() ? sm.model : sm.served_model_name;
             LoadOptions opts;
             opts.device = args.device;
             m.model  = load_model(path, opts);
             m.runner = std::make_unique<PipelineRunner>(*m.model);
             m.runner->start();
             m.client = std::make_unique<Client>(*m.runner);
-            std::printf("loaded %s from %s: %s\n", m.model->arch(), path.c_str(), m.model->describe().c_str());
+            std::printf("loaded %s (%s) from %s: %s\n", m.name.c_str(), m.model->arch(), path.c_str(),
+                        m.model->describe().c_str());
             for (const StageConfig & s : m.runner->config().stages) {
                 std::printf("  stage %s [%s]%s\n", s.name.c_str(), to_string(s.scheduler),
                             s.next.empty() ? "" : (" -> " + s.next).c_str());

@@ -4,6 +4,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <map>
+
 namespace vwedjat {
 
 // HF-style checkpoint: config.json for hparams, one or more *.safetensors for tensors.
@@ -23,15 +25,18 @@ protected:
     std::optional<float>       find_f32 (const std::string & key) const override;
     std::optional<bool>        find_bool(const std::string & key) const override;
     std::optional<std::vector<std::string>> find_str_array(const std::string & key) const override;
+    std::optional<std::vector<std::pair<std::string, int64_t>>> find_str_int_map(const std::string & key) const override;
 
 private:
     void read_header(const std::string & file);
 
-    // config.json value at a dotted path, nullptr when missing
+    // value at "[file.json:]dotted.path" (config.json when no file), nullptr when missing
     const nlohmann::json * lookup(const std::string & key) const;
 
     std::string             path_;
+    std::string             dir_;
     nlohmann::json          config_;
+    mutable std::map<std::string, nlohmann::json> other_; // other JSON files, read on first use
     std::vector<TensorInfo> tensors_;
 };
 

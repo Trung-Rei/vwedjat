@@ -1,8 +1,8 @@
 // vwedjat bench: latency and throughput of a model, from the client's side and from the
 // framework metrics (stage batches, model spans) over the measured rounds only.
 //
-//   ASR:  vwedjat bench -m MODEL [--device D] [--streams N] [--rounds R] [--realtime] AUDIO.wav
-//   TTS:  vwedjat bench -m MODEL [--device D] [--streams N] [--rounds R] --text "..."
+//   ASR:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [--realtime] AUDIO.wav
+//   TTS:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] --text "..."
 //
 // Every stream of a round gets the same input; their outputs must be identical,
 // which also checks that streams sharing a stage keep separate state.
@@ -10,6 +10,7 @@
 #include <vwedjat/vwedjat.hpp>
 
 #include "serve/audio.hpp"
+#include "serve/model_source.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -33,7 +34,8 @@ double seconds(Clock::duration d) {
 }
 
 struct Options {
-    std::string model_path, device, audio_path, text, trace_path;
+    serve::ModelSource source;
+    std::string device, audio_path, text, trace_path, revision = "main", download_dir;
     int  n_streams = 1;
     int  rounds    = 3;
     bool realtime  = false;
@@ -136,7 +138,11 @@ int bench(int argc, char ** argv) {
             if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
             return argv[++i];
         };
-        if (a == "-m" || a == "--model") o.model_path = value();
+        if (a == "--model")              o.source.model = value();
+        else if (a == "--format")        o.source.format = value();
+        else if (a == "--quant")         o.source.quant = value();
+        else if (a == "--revision")      o.revision = value();
+        else if (a == "--download-dir")  o.download_dir = value();
         else if (a == "--device")        o.device = value();
         else if (a == "--streams")       o.n_streams = std::stoi(value());
         else if (a == "--rounds")        o.rounds = std::stoi(value());
@@ -148,13 +154,13 @@ int bench(int argc, char ** argv) {
         else if (o.audio_path.empty())   o.audio_path = a;
         else throw std::invalid_argument("more than one input file");
     }
-    if (o.model_path.empty()) throw std::invalid_argument("bench needs -m MODEL");
+    if (o.source.model.empty()) throw std::invalid_argument("bench needs --model");
     if (o.n_streams < 1 || o.rounds < 1) throw std::invalid_argument("--streams and --rounds must be at least 1");
 
     const auto t_load = Clock::now();
     LoadOptions lo;
     lo.device = o.device;
-    const auto model = load_model(o.model_path, lo);
+    const auto model = load_model(serve::resolve_model_path(o.source, o.revision, o.download_dir), lo);
     PipelineRunner runner(*model);
     runner.start();
     Client client(runner);

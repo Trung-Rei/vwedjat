@@ -27,6 +27,7 @@ ggml_type to_ggml_type(const std::string & dtype) {
 
 SafetensorsLoader::SafetensorsLoader(const std::string & path) : path_(path) {
     const fs::path dir = fs::is_directory(path) ? fs::path(path) : fs::path(path).parent_path();
+    dir_ = dir.string();
 
     std::ifstream config(dir / "config.json");
     if (!config) {
@@ -96,8 +97,28 @@ void SafetensorsLoader::read_header(const std::string & file) {
     }
 }
 
-const json * SafetensorsLoader::lookup(const std::string & key) const {
+const json * SafetensorsLoader::lookup(const std::string & full_key) const {
+    // "file.json:dotted.path" reads another JSON file of the model folder
+    const size_t colon = full_key.find(':');
     const json * node = &config_;
+    if (colon != std::string::npos) {
+        const std::string file = full_key.substr(0, colon);
+        auto it = other_.find(file);
+        if (it == other_.end()) {
+            std::ifstream in(fs::path(dir_) / file);
+            json doc; // null: the file is missing, and so is every key in it
+            if (in) {
+                try {
+                    doc = json::parse(in);
+                } catch (const json::exception & e) {
+                    throw std::runtime_error(dir_ + "/" + file + ": " + e.what());
+                }
+            }
+            it = other_.emplace(file, std::move(doc)).first;
+        }
+        node = &it->second;
+    }
+    const std::string key = colon == std::string::npos ? full_key : full_key.substr(colon + 1);
     size_t start = 0;
     while (start <= key.size()) {
         const size_t dot = std::min(key.find('.', start), key.size());
@@ -118,7 +139,7 @@ const json * SafetensorsLoader::lookup(const std::string & key) const {
 namespace {
 
 [[noreturn]] void wrong_type(const std::string & key, const char * expected) {
-    throw std::runtime_error("config.json key " + key + " is not " + expected);
+    throw std::runtime_error("model config key " + key + " is not " + expected);
 }
 
 } // namespace
@@ -154,11 +175,37 @@ std::optional<bool> SafetensorsLoader::find_bool(const std::string & key) const 
 std::optional<std::vector<std::string>> SafetensorsLoader::find_str_array(const std::string & key) const {
     const json * v = lookup(key);
     if (!v) return std::nullopt;
+    // {"<unk>": 0, "a": 1, ...}, as tokenizer.json's vocab: the keys in id order
+    if (v->is_object()) {
+        std::vector<std::string> out(v->size());
+        std::vector<bool>        seen(v->size(), false);
+        for (const auto & [name, id] : v->items()) {
+            if (!id.is_number_integer() || id.get<int64_t>() < 0 || uint64_t(id.get<int64_t>()) >= out.size() ||
+                seen[size_t(id.get<int64_t>())]) {
+                wrong_type(key, "an array of strings, or an object mapping them to the ids 0 .. n-1");
+            }
+            seen[size_t(id.get<int64_t>())] = true;
+            out[size_t(id.get<int64_t>())]  = name;
+        }
+        return out;
+    }
     if (!v->is_array()) wrong_type(key, "an array of strings");
     std::vector<std::string> out;
     for (const json & item : *v) {
         if (!item.is_string()) wrong_type(key, "an array of strings");
         out.push_back(item.get<std::string>());
+    }
+    return out;
+}
+
+std::optional<std::vector<std::pair<std::string, int64_t>>> SafetensorsLoader::find_str_int_map(const std::string & key) const {
+    const json * v = lookup(key);
+    if (!v) return std::nullopt;
+    if (!v->is_object()) wrong_type(key, "an object of integers");
+    std::vector<std::pair<std::string, int64_t>> out;
+    for (const auto & [name, value] : v->items()) {
+        if (!value.is_number_integer()) wrong_type(key, "an object of integers");
+        out.emplace_back(name, value.get<int64_t>());
     }
     return out;
 }

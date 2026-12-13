@@ -1,8 +1,9 @@
 # cpp-httplib (header-only HTTP server, the one llama-server uses), for tools/server.
 # Uses an installed copy when there is one, otherwise fetches the release archive.
-# Built without TLS / compression: put a reverse proxy in front for HTTPS.
+# The server has no TLS or compression: put a reverse proxy in front for HTTPS. Model
+# downloads from Hugging Face use HTTPS through OpenSSL when it is found (src/CMakeLists.txt).
 
-find_package(httplib 0.26 QUIET)
+find_package(httplib 0.70 QUIET)
 
 if (TARGET httplib::httplib)
     return()
@@ -10,9 +11,9 @@ endif()
 
 include(FetchContent)
 FetchContent_Declare(httplib
-    URL https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.26.0.tar.gz
-    URL_HASH SHA256=a66f908f50ccb119769adce44fe1eac75f81b6ffab7c4ac0211bb663ffeb2688
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    URL https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.70.0.tar.gz
+    URL_HASH SHA256=8692d235059c79e96967688f172e9db0ae3a3aebceeeadbe8606f28418775a48
+    DOWNLOAD_EXTRACT_TIMESTAMP FALSE # extraction time: a new version rebuilds what includes it
     SOURCE_SUBDIR do-not-add) # only the header; skip its CMakeLists
 FetchContent_MakeAvailable(httplib)
 

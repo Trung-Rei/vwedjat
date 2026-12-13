@@ -89,4 +89,25 @@ std::optional<std::vector<std::string>> GgufLoader::find_str_array(const std::st
     return out;
 }
 
+// GGUF has no map type: an array of "key:value" strings, split at the last ':'
+std::optional<std::vector<std::pair<std::string, int64_t>>> GgufLoader::find_str_int_map(const std::string & key) const {
+    const auto entries = find_str_array(key);
+    if (!entries) return std::nullopt;
+    std::vector<std::pair<std::string, int64_t>> out;
+    for (const std::string & entry : *entries) {
+        const size_t colon = entry.rfind(':');
+        size_t used = 0;
+        int64_t value = 0;
+        try {
+            if (colon != std::string::npos) value = std::stoll(entry.substr(colon + 1), &used);
+        } catch (const std::exception &) {
+        }
+        if (colon == std::string::npos || colon + 1 + used != entry.size() || used == 0) {
+            throw std::runtime_error(path_ + ": GGUF key " + key + " entry '" + entry + "' is not key:integer");
+        }
+        out.emplace_back(entry.substr(0, colon), value);
+    }
+    return out;
+}
+
 } // namespace vwedjat

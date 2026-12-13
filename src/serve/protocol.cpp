@@ -49,18 +49,18 @@ void SpeechToTextForm::validate() const {
     }
 }
 
-json model_card(const Model & model) {
-    return {{"id", model.arch()}, {"object", "model"}, {"created", 0}, {"owned_by", "vwedjat"},
-            {"task", to_string(model.task())}};
+json model_card(const std::string & name, const Model & model) {
+    return {{"id", name}, {"object", "model"}, {"created", 0}, {"owned_by", "vwedjat"},
+            {"arch", model.arch()}, {"task", to_string(model.task())}};
 }
 
-json model_info(const Model & model) {
+json model_info(const std::string & name, const Model & model) {
     json stages = json::array();
     for (const StageConfig & s : model.pipeline_config().stages) {
         stages.push_back({{"name", s.name}, {"scheduler", to_string(s.scheduler)},
                           {"next", s.next.empty() ? json(nullptr) : json(s.next)}});
     }
-    return {{"id", model.arch()}, {"task", to_string(model.task())}, {"sample_rate", model.sample_rate()},
+    return {{"id", name}, {"arch", model.arch()}, {"task", to_string(model.task())}, {"sample_rate", model.sample_rate()},
             {"details", model.describe()}, {"stages", stages}};
 }
 

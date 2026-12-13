@@ -75,14 +75,17 @@ int main(int argc, char ** argv) {
     // Nemotron, GGUF
     check_nemotron(*load_model(write_nemotron_gguf(dir), header_only));
 
-    // Nemotron, safetensors + NeMo config
-    check_nemotron(*load_model(write_safetensors_dir(dir / "nemotron_st", R"({
-        "target": "nemo.collections.asr.models.EncDecRNNTBPEModel",
-        "preprocessor": {"sample_rate": 16000, "features": 128},
-        "encoder": {"n_layers": 24, "d_model": 1024, "subsampling_factor": 8,
-                    "att_context_style": "chunked_limited", "att_context_size": [70, 1]},
-        "decoder": {"vocab_size": 1024}
-    })"), header_only));
+    // Nemotron, safetensors with transformers' config.json and processor_config.json
+    const std::string nemotron_st = write_safetensors_dir(dir / "nemotron_st", R"({
+        "model_type": "nemotron3_5_asr", "vocab_size": 1024,
+        "encoder_config": {"model_type": "nemotron_asr_streaming_encoder", "num_hidden_layers": 24,
+                           "hidden_size": 1024, "subsampling_factor": 8, "sliding_window": 71,
+                           "default_num_lookahead_tokens": 1}
+    })");
+    std::ofstream(fs::path(nemotron_st) / "processor_config.json") << R"({
+        "feature_extractor": {"sampling_rate": 16000, "feature_size": 128, "hop_length": 160, "win_length": 400}
+    })";
+    check_nemotron(*load_model(nemotron_st, header_only));
 
     // CosyVoice3, safetensors
     auto tts = load_model(write_safetensors_dir(dir / "cosyvoice3_st", R"({

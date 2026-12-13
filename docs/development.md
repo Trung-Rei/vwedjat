@@ -84,7 +84,12 @@ Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
   [nvidia/nemotron-3.5-asr-streaming-0.6b](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b).
   Other GGUFs of this model on Hugging Face use other schemas and do not load.
-- **Nemotron, safetensors:** hparams only. The official `model.safetensors` uses transformers names and config (TODO).
+- **Nemotron, safetensors:** the same repo's `model.safetensors` (F32) with transformers'
+  `config.json`, `processor_config.json` and `tokenizer.json`. Its tensors are renamed to the
+  GGUF names (`hf_tensor_names()`); every weight matches the GGUF's within Q8_0 rounding, and
+  the transcripts match (`tests/test_nemotron.cpp`).
+- Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
+  the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
 
 ## Layout
@@ -102,9 +107,11 @@ include/vwedjat/            public API
   metrics.hpp                 Prometheus counters / gauges / histograms, Span, Chrome trace
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics
+  layers/                     blocks shared by models: mel filterbank
   scheduling/                 one file per scheduler
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
-  serve/                      launcher, openai_api, protocol, audio (WAV)   (library vwedjat_serve)
+  serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
+                              downloads)   (library vwedjat_serve)
   models/
     registry.cpp              list of supported models
     <name>/
@@ -112,7 +119,7 @@ src/
       <name>.hpp              Params + network classes, shared inside the folder
       <network>.cpp           one file per network
 tools/cli/                    the vwedjat command: serve, bench, inspect, devices
-tests/                        scheduler, pipeline (threaded), model loading, WAV, metrics
+tests/                        scheduler, pipeline (threaded), model loading, layers, WAV, metrics, downloads
 examples/monitoring/          Prometheus + Grafana with the vwedjat dashboard
 examples/vkong/               build, benchmark and serve on a rented GPU
 cmake/                        ggml, nlohmann_json, cpp-httplib
@@ -172,12 +179,20 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
    - `<name>.hpp`: `Params` and one class per network, in `namespace vwedjat::<name>`.
    - One `.cpp` per network (`encoder.cpp`, `llm.cpp`, ...).
    - `<name>.cpp`:
-     - hparams declared as `Key{"gguf.key", "config.json.path"}`, so both formats load through one path;
+     - hparams declared as `Key{"gguf.key", "config.json.path"}`, so both formats load through one
+       path. A value in another JSON file of the folder is `"processor_config.json:feature_extractor.n_fft"`;
+       a map (vocab, language ids) is `get_str_int_map()`;
      - `matches()`;
      - one `ModelRunner` per stage;
      - the `Model` class, whose `pipeline_config()` lists the stages and their schedulers and
        whose `create_model_runner()` builds the runners;
      - `load_<name>()` at the end.
+   - One set of tensor names, the GGUF's when there is a GGUF. A safetensors checkpoint
+     that names them otherwise is mapped with `ml.rename(Format::Safetensors, rules)`
+     (regex rules, before the first `require`). Shapes may differ by dimensions of size 1.
+   - What the reference computes rather than stores (positional encodings, mel filterbanks)
+     is computed here too, with `ml.computed(name, shape, data)` for device tensors. If a
+     checkpoint also stores it, `ignore_prefix` it and test that the two agree.
 2. In `src/models/registry.cpp`, declare `load_<name>` and add it to `kModels`.
 3. List the new `.cpp` files in `src/CMakeLists.txt`.
 4. In `tests/test_models.cpp`, add a fake checkpoint and check that it is detected.

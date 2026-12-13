@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <regex>
 #include <stdexcept>
 
 namespace vwedjat {
@@ -75,6 +76,11 @@ std::vector<std::string> ModelLoader::get_str_array(Key key) const {
     return need(k ? find_str_array(k) : std::nullopt, k);
 }
 
+std::vector<std::pair<std::string, int64_t>> ModelLoader::get_str_int_map(Key key) const {
+    const char * k = name_of(key);
+    return need(k ? find_str_int_map(k) : std::nullopt, k);
+}
+
 std::string ModelLoader::get_str(Key key, const std::string & fallback) const {
     const char * k = name_of(key);
     return (k ? find_str(k) : std::nullopt).value_or(fallback);
@@ -118,19 +124,28 @@ std::string shape_str(const std::vector<int64_t> & shape) {
     return s + "]";
 }
 
-// ggml_n_dims drops trailing 1s, so {1024, 1} and {1024} are the same shape
-std::vector<int64_t> trimmed(std::vector<int64_t> shape) {
-    while (shape.size() > 1 && shape.back() == 1) shape.pop_back();
-    return shape;
+// Dimensions of size 1 do not change the bytes, so they are left out of the
+// comparison: {1024, 1}, {1, 1024} and {1024} are the same tensor.
+std::vector<int64_t> squeezed(const std::vector<int64_t> & shape) {
+    std::vector<int64_t> out;
+    for (int64_t d : shape) {
+        if (d != 1) out.push_back(d);
+    }
+    return out;
 }
 
-bool shape_matches(const std::vector<int64_t> & want, const std::vector<int64_t> & have) {
-    const auto w = trimmed(want), h = trimmed(have);
-    if (w.size() != h.size()) return false;
-    for (size_t i = 0; i < w.size(); ++i) {
-        if (w[i] >= 0 && w[i] != h[i]) return false;
+// The declared shape with each -1 taken from the file, or empty when they differ.
+std::vector<int64_t> match_shape(const std::vector<int64_t> & want, const std::vector<int64_t> & have) {
+    const auto w = squeezed(want), h = squeezed(have);
+    if (w.size() != h.size()) return {};
+    std::vector<int64_t> out = want;
+    size_t k = 0; // position in w / h
+    for (int64_t & d : out) {
+        if (d == 1) continue;
+        if (w[k] >= 0 && w[k] != h[k]) return {};
+        d = h[k++];
     }
-    return true;
+    return out;
 }
 
 } // namespace
@@ -144,16 +159,40 @@ size_t Weights::bytes() const {
     return buffer_ ? ggml_backend_buffer_get_size(buffer_) : 0;
 }
 
+void ModelLoader::rename(Format format, const std::vector<NameRule> & rules) {
+    if (ctx_ || loaded_) {
+        throw std::logic_error("ModelLoader: rename() after tensors were declared");
+    }
+    if (format != this->format()) return;
+    for (const NameRule & r : rules) rules_.emplace_back(r.pattern, r.replacement);
+}
+
+namespace {
+
+// tensors the model computes (computed()), besides one descriptor per file tensor
+constexpr size_t kMaxComputed = 64;
+
+} // namespace
+
 void ModelLoader::prepare() {
     if (ctx_ || loaded_) return;
     const auto & all = tensors();
+    std::vector<std::pair<std::regex, std::string>> rules;
+    for (const auto & [pattern, replacement] : rules_) rules.emplace_back(std::regex(pattern), replacement);
+    names_.resize(all.size());
     for (size_t i = 0; i < all.size(); ++i) {
-        index_.emplace(all[i].name, i);
+        std::string name = all[i].name;
+        for (const auto & [re, replacement] : rules) name = std::regex_replace(name, re, replacement);
+        if (!index_.emplace(name, i).second) {
+            throw std::runtime_error(path() + ": tensors '" + all[index_.at(name)].name + "' and '" + all[i].name +
+                                     "' are both renamed to '" + name + "'");
+        }
+        names_[i] = std::move(name);
     }
     used_.assign(all.size(), false);
-    // room for one descriptor per file tensor; the data lives in the backend buffer
+    // room for one descriptor per tensor; the data lives in the backend buffer
     const ggml_init_params params = {
-        /*mem_size   =*/ ggml_tensor_overhead() * (all.size() + 1),
+        /*mem_size   =*/ ggml_tensor_overhead() * (all.size() + kMaxComputed + 1),
         /*mem_buffer =*/ nullptr,
         /*no_alloc   =*/ true,
     };
@@ -164,7 +203,17 @@ void ModelLoader::prepare() {
 }
 
 std::string ModelLoader::where(const std::string & name) const {
-    return path() + ": tensor '" + name + "'";
+    const auto it = index_.find(name);
+    const std::string & original = it == index_.end() ? name : tensors()[it->second].name;
+    return path() + ": tensor '" + name + "'" + (original == name ? "" : " ('" + original + "' in the file)");
+}
+
+ggml_tensor * ModelLoader::new_tensor(const std::string & name, ggml_type type, const std::vector<int64_t> & shape) {
+    int64_t ne[GGML_MAX_DIMS] = {1, 1, 1, 1};
+    std::copy(shape.begin(), shape.end(), ne);
+    ggml_tensor * t = ggml_new_tensor(ctx_, type, GGML_MAX_DIMS, ne);
+    ggml_set_name(t, name.c_str());
+    return t;
 }
 
 const TensorInfo & ModelLoader::check(const std::string & name, const std::vector<int64_t> & shape) {
@@ -183,15 +232,13 @@ const TensorInfo & ModelLoader::check(const std::string & name, const std::vecto
         throw std::logic_error("ModelLoader: " + where(name) + " declared with " +
                                std::to_string(shape.size()) + " dimensions");
     }
-    if (!shape_matches(shape, info.shape)) {
+    const std::vector<int64_t> resolved = match_shape(shape, info.shape);
+    if (resolved.empty()) {
         throw std::runtime_error(where(name) + ": expected shape " + shape_str(shape) + ", file has " +
                                  shape_str(info.shape));
     }
-    if (info.shape.size() > GGML_MAX_DIMS) {
-        throw std::runtime_error(where(name) + " has " + std::to_string(info.shape.size()) + " dimensions");
-    }
     int64_t ne[GGML_MAX_DIMS] = {1, 1, 1, 1};
-    std::copy(info.shape.begin(), info.shape.end(), ne);
+    std::copy(resolved.begin(), resolved.end(), ne);
     if (ne[0] % ggml_blck_size(info.type) != 0) {
         throw std::runtime_error(where(name) + ": row of " + std::to_string(ne[0]) + " values is not a whole number of " +
                                  info.dtype + " blocks");
@@ -211,12 +258,29 @@ ggml_tensor * ModelLoader::require(const std::string & name, const std::vector<i
         throw std::runtime_error(path() + ": missing tensor '" + name + "'");
     }
     const TensorInfo & info = check(name, shape);
-    int64_t ne[GGML_MAX_DIMS] = {1, 1, 1, 1};
-    std::copy(info.shape.begin(), info.shape.end(), ne);
-    ggml_tensor * t = ggml_new_tensor(ctx_, info.type, GGML_MAX_DIMS, ne);
-    ggml_set_name(t, name.c_str());
+    ggml_tensor * t = new_tensor(name, info.type, match_shape(shape, info.shape));
     declared_.emplace_back(t, index_.at(name));
     return t;
+}
+
+ggml_tensor * ModelLoader::computed(const std::string & name, const std::vector<int64_t> & shape, std::vector<float> data) {
+    prepare();
+    if (loaded_) throw std::logic_error("ModelLoader: " + name + " declared after load()");
+    if (shape.empty() || shape.size() > GGML_MAX_DIMS) {
+        throw std::logic_error("ModelLoader: computed tensor '" + name + "' with " + std::to_string(shape.size()) +
+                               " dimensions");
+    }
+    if (computed_.size() == kMaxComputed) {
+        throw std::logic_error("ModelLoader: more than " + std::to_string(kMaxComputed) + " computed tensors");
+    }
+    int64_t n = 1;
+    for (int64_t d : shape) n *= d;
+    if (n != int64_t(data.size())) {
+        throw std::logic_error("ModelLoader: computed tensor '" + name + "' " + shape_str(shape) + " needs " +
+                               std::to_string(n) + " values, got " + std::to_string(data.size()));
+    }
+    computed_.emplace_back(new_tensor(name, GGML_TYPE_F32, shape), std::move(data));
+    return computed_.back().first;
 }
 
 ggml_tensor * ModelLoader::optional(const std::string & name, const std::vector<int64_t> & shape) {
@@ -270,7 +334,7 @@ std::unique_ptr<Weights> ModelLoader::load(ggml_backend_dev_t device) {
     std::vector<std::string> unused;
     const auto & all = tensors();
     for (size_t i = 0; i < all.size(); ++i) {
-        const std::string & name = all[i].name;
+        const std::string & name = names_[i];
         const bool ignored = std::any_of(ignored_.begin(), ignored_.end(),
                                          [&](const std::string & p) { return name.compare(0, p.size(), p) == 0; });
         if (!used_[i] && !ignored) unused.push_back(name);
@@ -289,13 +353,13 @@ std::unique_ptr<Weights> ModelLoader::load(ggml_backend_dev_t device) {
         const TensorInfo & info = all[i];
         if (!file_sizes.count(info.file)) file_sizes[info.file] = fs::file_size(info.file);
         if (info.offset + info.size > file_sizes[info.file]) {
-            throw std::runtime_error(where(info.name) + ": file is truncated");
+            throw std::runtime_error(where(names_[i]) + ": file is truncated");
         }
     }
 
     auto weights = std::unique_ptr<Weights>(new Weights());
     weights->device_ = device;
-    if (declared_.empty()) {
+    if (declared_.empty() && computed_.empty()) {
         return weights;
     }
 
@@ -310,7 +374,7 @@ std::unique_ptr<Weights> ModelLoader::load(ggml_backend_dev_t device) {
     ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     weights->ctx_    = ctx_;
     weights->buffer_ = buffer;
-    weights->count_  = declared_.size();
+    weights->count_  = declared_.size() + computed_.size();
     ctx_ = nullptr; // owned by `weights` from here, also if reading throws
 
     // 4. read, one file at a time in offset order
@@ -337,12 +401,16 @@ std::unique_ptr<Weights> ModelLoader::load(ggml_backend_dev_t device) {
         }
         in.seekg(std::streamoff(info.offset));
         if (!in.read(dst, std::streamsize(info.size))) {
-            throw std::runtime_error(where(info.name) + ": read failed");
+            throw std::runtime_error(where(names_[i]) + ": read failed");
         }
         if (!host) {
             ggml_backend_tensor_set(t, dst, 0, info.size);
         }
     }
+    for (const auto & [t, data] : computed_) {
+        ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+    }
+    computed_.clear();
     return weights;
 }
 

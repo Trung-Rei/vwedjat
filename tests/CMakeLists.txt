@@ -16,12 +16,19 @@ if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcription
     target_compile_definitions(test_nemotron PRIVATE VWEDJAT_TEST_HAS_WAV)
 endif()
 target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
+vwedjat_test(test_layers)
+target_include_directories(test_layers PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/
 
 if (TARGET vwedjat_serve) # server-side code: WAV
     add_executable(test_audio test_audio.cpp)
     target_link_libraries(test_audio PRIVATE vwedjat_serve) # carries vwedjat
     target_include_directories(test_audio PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME test_audio COMMAND test_audio)
+
+    add_executable(test_model_source test_model_source.cpp)
+    target_link_libraries(test_model_source PRIVATE vwedjat_serve)
+    target_include_directories(test_model_source PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_test(NAME test_model_source COMMAND test_model_source)
 
     add_executable(test_openapi test_openapi.cpp)
     target_link_libraries(test_openapi PRIVATE vwedjat_serve nlohmann_json::nlohmann_json)

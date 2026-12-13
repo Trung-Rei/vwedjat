@@ -11,20 +11,24 @@ summary. `README.md` is for users: keep it to what they need to build and run.
 cmake --preset cpu-debug                 # configure once; fetches ggml, json, httplib
 cmake --build --preset cpu-debug
 ctest --preset cpu-debug                 # CI runs the same with cpu-release on Linux, macOS, Windows
-build/cpu-debug/bin/vwedjat inspect <model.gguf>   # detection, hparams, pipeline; reads no weights
+build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams, pipeline; reads no weights
 ```
 
 - Configure hangs at `GGML_MACHINE_SUPPORTS_...`: add `-DGGML_NATIVE=OFF`.
 - Offline: `-DVWEDJAT_GGML_SOURCE_DIR=<ggml checkout>`.
-- Checkpoints go in `models/` (git-ignored). The real-checkpoint test loads every weight:
+- Checkpoints go in `models/` (git-ignored), or are downloaded by `--model user/name` to
+  `~/.cache/vwedjat`. The real-checkpoint tests load every weight of both formats and
+  compare them:
 
   ```sh
-  VWEDJAT_TEST_NEMOTRON=$PWD/models/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf ctest --preset cpu-debug
+  vwedjat inspect --model nvidia/nemotron-3.5-asr-streaming-0.6b --format gguf          # downloads
+  vwedjat inspect --model nvidia/nemotron-3.5-asr-streaming-0.6b --format safetensors
+  D=~/.cache/vwedjat/nvidia/nemotron-3.5-asr-streaming-0.6b/main
+  VWEDJAT_TEST_NEMOTRON=$D/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf \
+  VWEDJAT_TEST_NEMOTRON_SAFETENSORS=$D VWEDJAT_TEST_NEMOTRON_WAV=speech.wav ctest --preset cpu-debug
   ```
 
-  Source: `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
-  https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b. Other Nemotron GGUFs on
-  Hugging Face use other schemas and do not load.
+  Other Nemotron GGUFs on Hugging Face use other schemas and do not load.
 
 ## Conventions
 
@@ -107,3 +111,9 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **`preprocessor.fb`** is only written when the converter had librosa; NVIDIA's file has it.
 - **Safetensors shapes** are outermost-first; `SafetensorsLoader` reverses them to ggml order. The
   bytes need no change.
+- **Signed download URLs.** Hugging Face redirects files to a CDN URL whose query is signed.
+  cpp-httplib before 0.70 re-sorts the query (HTTP 403 "invalid resource"), and its own
+  redirect handling re-encodes the URL: `model_source.cpp` follows redirects itself.
+- **Fetched headers keep their archive time** with `DOWNLOAD_EXTRACT_TIMESTAMP TRUE`: after a
+  version bump, objects built against the old header are not rebuilt and mix two ABIs
+  (a crash in httplib). Keep it `FALSE`.

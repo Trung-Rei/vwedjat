@@ -36,7 +36,24 @@ int64_t Params::sub_bins() const {
     return f;
 }
 
-// Tensor names are the NeMo module paths, as the GGUF converter writes them.
+std::vector<float> rel_pos_encoding(int64_t d, int64_t max_len) {
+    // float32 throughout, as transformers' NemotronAsrStreamingEncoderRelPositionalEncoding
+    std::vector<float> inv_freq(size_t(d / 2));
+    for (int64_t i = 0; i < d / 2; ++i) inv_freq[size_t(i)] = 1.0f / std::pow(10000.0f, float(2 * i) / float(d));
+    std::vector<float> pe(size_t(d * (2 * max_len - 1)));
+    for (int64_t r = 0; r < 2 * max_len - 1; ++r) {
+        const float pos = float(max_len - 1 - r);
+        for (int64_t i = 0; i < d / 2; ++i) {
+            const float x = pos * inv_freq[size_t(i)];
+            pe[size_t(r * d + 2 * i)]     = std::sin(x);
+            pe[size_t(r * d + 2 * i + 1)] = std::cos(x);
+        }
+    }
+    return pe;
+}
+
+// Tensor names are the NeMo module paths, as the GGUF converter writes them; other
+// checkpoints are renamed to them (kHfNames).
 EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
     const int64_t d = p.n_embd, ff = p.n_ff, c = p.sub_channels;
     EncoderWeights w;
@@ -51,7 +68,9 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
     }
     w.sub_out_w = ml.require("encoder.pre_encode.out.weight", {c * p.sub_bins(), d});
     w.sub_out_b = ml.require("encoder.pre_encode.out.bias", {d});
-    w.pos_emb   = ml.require("encoder.pos_enc.pe", {d, 2 * int64_t(p.pos_emb_max) - 1});
+    // computed; NVIDIA's GGUF also stores it
+    w.pos_emb   = ml.computed("encoder.pos_enc.pe", {d, 2 * int64_t(p.pos_emb_max) - 1}, rel_pos_encoding(d, p.pos_emb_max));
+    ml.ignore_prefix("encoder.pos_enc.pe");
 
     const int64_t head_dim = d / p.n_head;
     for (uint32_t i = 0; i < p.n_layer; ++i) {

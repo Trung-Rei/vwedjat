@@ -2,11 +2,13 @@
 //
 // Pipeline:  asr [session]  PCM chunk -> Encoder (cache per slot) -> Decoder (RNNT greedy) -> text
 //
-// Checkpoints:
-//   - GGUF: NVIDIA publishes nemotron-3.5-asr-streaming-0.6b.q8_0.gguf in
-//     https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b
-//   - safetensors folder: config.json = the NeMo model config as JSON. hparams only:
-//     TODO: weights (the official model.safetensors uses transformers names and config)
+// Checkpoints, both in https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b:
+//   - GGUF: nemotron-3.5-asr-streaming-0.6b.q8_0.gguf, tensors named after the NeMo modules
+//   - safetensors: model.safetensors + config.json, processor_config.json and tokenizer.json
+//     as transformers' Nemotron3_5AsrForRNNT writes them; tensors renamed to the NeMo
+//     names below (kHfNames)
+// Neither format needs to store the positional encoding or the mel filterbank: both are
+// computed here, as transformers does.
 
 #include "models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.hpp"
 
@@ -15,6 +17,7 @@
 
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
+#include "layers/mel.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -28,53 +31,82 @@ namespace {
 // hparams
 //
 
-//                      GGUF                                        config.json
-const Key kArch        {"general.architecture",                     "target"};
+//                      GGUF                                        safetensors (transformers)
+const Key kArch        {"general.architecture",                     "model_type"};
 const Key kHead        {"asr.head_type",                            nullptr};
-const Key kSampleRate  {"asr.preprocessor.sample_rate",             "preprocessor.sample_rate"};
-const Key kMels        {"asr.preprocessor.features",                "preprocessor.features"};
-const Key kFft         {"asr.preprocessor.n_fft",                   "preprocessor.n_fft"};
-const Key kWinSize     {"asr.preprocessor.window_size",             "preprocessor.window_size"};   // seconds
-const Key kWinStride   {"asr.preprocessor.window_stride",           "preprocessor.window_stride"}; // seconds
-const Key kPreemph     {"asr.preprocessor.preemph",                 "preprocessor.preemph"};
-const Key kDither      {"asr.preprocessor.dither",                  "preprocessor.dither"};
-const Key kLogGuard    {"asr.preprocessor.log_zero_guard_value",    "preprocessor.log_zero_guard_value"};
-const Key kHannPeriod  {"asr.preprocessor.hann_periodic",           nullptr};
-const Key kLayers      {"asr.encoder.n_layers",                     "encoder.n_layers"};
-const Key kEmbd        {"asr.encoder.d_model",                      "encoder.d_model"};
-const Key kHeads       {"asr.encoder.n_heads",                      "encoder.n_heads"};
-const Key kFf          {"asr.encoder.d_ff",                         nullptr};
-const Key kConvKernel  {"asr.encoder.conv_kernel_size",             "encoder.conv_kernel_size"};
-const Key kSubsampling {"asr.encoder.subsampling_factor",           "encoder.subsampling_factor"};
-const Key kSubChannels {"asr.encoder.subsampling_conv_channels",    "encoder.subsampling_conv_channels"};
-const Key kPosEmbMax   {"asr.encoder.pos_emb_max_len",              "encoder.pos_emb_max_len"};
-const Key kUseBias     {"asr.encoder.use_bias",                     "encoder.use_bias"};
-const Key kXScaling    {"asr.encoder.xscaling",                     "encoder.xscaling"};
-const Key kConvNorm    {"asr.encoder.conv_norm",                    "encoder.conv_norm_type"};
+const Key kEncType     {nullptr,                                    "encoder_config.model_type"};
+const Key kSampleRate  {"asr.preprocessor.sample_rate",             "processor_config.json:feature_extractor.sampling_rate"};
+const Key kMels        {"asr.preprocessor.features",                "processor_config.json:feature_extractor.feature_size"};
+const Key kFft         {"asr.preprocessor.n_fft",                   "processor_config.json:feature_extractor.n_fft"};
+const Key kWinSize     {"asr.preprocessor.window_size",             nullptr}; // seconds
+const Key kWinStride   {"asr.preprocessor.window_stride",           nullptr}; // seconds
+const Key kWinLength   {nullptr,                                    "processor_config.json:feature_extractor.win_length"}; // samples
+const Key kHopLength   {nullptr,                                    "processor_config.json:feature_extractor.hop_length"}; // samples
+const Key kPreemph     {"asr.preprocessor.preemph",                 "processor_config.json:feature_extractor.preemphasis"};
+const Key kDither      {"asr.preprocessor.dither",                  nullptr};
+const Key kLogGuard    {"asr.preprocessor.log_zero_guard_value",    nullptr}; // transformers: 2^-24, the default
+const Key kHannPeriod  {"asr.preprocessor.hann_periodic",           nullptr}; // transformers: false, the default
+const Key kLayers      {"asr.encoder.n_layers",                     "encoder_config.num_hidden_layers"};
+const Key kEmbd        {"asr.encoder.d_model",                      "encoder_config.hidden_size"};
+const Key kHeads       {"asr.encoder.n_heads",                      "encoder_config.num_attention_heads"};
+const Key kKvHeads     {nullptr,                                    "encoder_config.num_key_value_heads"};
+const Key kFf          {"asr.encoder.d_ff",                         "encoder_config.intermediate_size"};
+const Key kAct         {nullptr,                                    "encoder_config.hidden_act"};
+const Key kConvKernel  {"asr.encoder.conv_kernel_size",             "encoder_config.conv_kernel_size"};
+const Key kSubsampling {"asr.encoder.subsampling_factor",           "encoder_config.subsampling_factor"};
+const Key kSubChannels {"asr.encoder.subsampling_conv_channels",    "encoder_config.subsampling_conv_channels"};
+const Key kSubKernel   {nullptr,                                    "encoder_config.subsampling_conv_kernel_size"};
+const Key kSubStride   {nullptr,                                    "encoder_config.subsampling_conv_stride"};
+const Key kPosEmbMax   {"asr.encoder.pos_emb_max_len",              "encoder_config.max_position_embeddings"};
+const Key kUseBias     {"asr.encoder.use_bias",                     "encoder_config.attention_bias"};
+const Key kConvBias    {nullptr,                                    "encoder_config.convolution_bias"};
+const Key kXScaling    {"asr.encoder.xscaling",                     "encoder_config.scale_input"};
+const Key kConvNorm    {"asr.encoder.conv_norm",                    nullptr}; // transformers: LayerNorm
 const Key kConvCtx     {"asr.encoder.conv_context",                 nullptr};
 const Key kQ8Layout    {"asr.encoder.q8_layout",                    nullptr};
 const Key kQkvQ8Layout {"asr.encoder.qkv_q8_layout",                nullptr};
 const Key kCache       {"asr.encoder.cache_supported",              nullptr};
-const Key kAttStyle    {nullptr,                                    "encoder.att_context_style"};
-const Key kLeftCtx     {"asr.encoder.train_left_ctx",               "encoder.att_context_size.0"};
-const Key kRightCtx    {"asr.encoder.train_right_ctx",              "encoder.att_context_size.1"};
-const Key kVocab       {"asr.rnnt.vocab_size",                      "decoder.vocab_size"};
-const Key kBlank       {"asr.rnnt.blank_id",                        nullptr};
-const Key kPredEmbd    {"asr.rnnt.pred_embed_dim",                  nullptr};
-const Key kPredHidden  {"asr.rnnt.pred_hidden",                     nullptr};
-const Key kPredLayers  {"asr.rnnt.pred_num_layers",                 nullptr};
-const Key kJointDim    {"asr.rnnt.joint_dim",                       nullptr};
-const Key kMaxSymbols  {"asr.rnnt.max_symbols_per_step",            nullptr};
+const Key kLeftCtx     {"asr.encoder.train_left_ctx",               nullptr};
+const Key kWindow      {nullptr,                                    "encoder_config.sliding_window"}; // left context + 1
+const Key kRightCtx    {"asr.encoder.train_right_ctx",              "encoder_config.default_num_lookahead_tokens"};
+const Key kVocab       {"asr.rnnt.vocab_size",                      "vocab_size"};
+const Key kBlank       {"asr.rnnt.blank_id",                        "blank_token_id"};
+const Key kPredEmbd    {"asr.rnnt.pred_embed_dim",                  "decoder_hidden_size"};
+const Key kPredHidden  {"asr.rnnt.pred_hidden",                     "decoder_hidden_size"};
+const Key kPredLayers  {"asr.rnnt.pred_num_layers",                 "num_decoder_layers"};
+const Key kJointDim    {"asr.rnnt.joint_dim",                       "decoder_hidden_size"};
+const Key kJointAct    {nullptr,                                    "hidden_act"};
+const Key kMaxSymbols  {"asr.rnnt.max_symbols_per_step",            "max_symbols_per_step"};
 const Key kPrompts     {"asr.rnnt.num_prompts",                     "num_prompts"};
-const Key kPromptDict  {"asr.rnnt.prompt_dictionary",               nullptr};
-const Key kTokVocab    {"asr.tokenizer.vocab",                      nullptr};
+const Key kPromptDict  {"asr.rnnt.prompt_dictionary",               "processor_config.json:prompt_dictionary"};
+const Key kTokVocab    {"asr.tokenizer.vocab",                      "tokenizer.json:model.vocab"};
+
+const std::vector<ModelLoader::NameRule> kHfNames = {
+    {R"(^encoder\.subsampling\.conv_in\.)",                  "encoder.pre_encode.conv.0."},
+    {R"(^encoder\.subsampling\.layers\.0\.depthwise_conv\.)", "encoder.pre_encode.conv.2."},
+    {R"(^encoder\.subsampling\.layers\.0\.pointwise_conv\.)", "encoder.pre_encode.conv.3."},
+    {R"(^encoder\.subsampling\.layers\.1\.depthwise_conv\.)", "encoder.pre_encode.conv.5."},
+    {R"(^encoder\.subsampling\.layers\.1\.pointwise_conv\.)", "encoder.pre_encode.conv.6."},
+    {R"(^encoder\.subsampling\.linear\.)",                   "encoder.pre_encode.out."},
+    {R"(\.self_attn\.([qkv])_proj\.)",                        ".self_attn.linear_$1."},
+    {R"(\.self_attn\.o_proj\.)",                              ".self_attn.linear_out."},
+    {R"(\.self_attn\.relative_k_proj\.)",                     ".self_attn.linear_pos."},
+    {R"(\.self_attn\.bias_([uv])$)",                           ".self_attn.pos_bias_$1"},
+    {R"(\.conv\.norm\.)",                                     ".conv.batch_norm."},
+    {R"(^decoder\.embedding\.)",                              "decoder.prediction.embed."},
+    {R"(^decoder\.lstm\.(weight|bias)_(ih|hh)_l(\d+)$)",       "decoder.prediction.dec_rnn.lstm.$2_l$3.$1"},
+    {R"(^decoder\.decoder_projector\.)",                      "joint.pred."},
+    {R"(^encoder_projector\.)",                                "joint.enc."},
+    {R"(^joint\.head\.)",                                      "joint.joint_net.2."},
+    {R"(^prompt_projector\.linear_1\.)",                       "prompt_kernel.0."},
+    {R"(^prompt_projector\.linear_2\.)",                       "prompt_kernel.2."},
+};
 
 bool matches(const ModelLoader & ml) {
     if (ml.format() == Format::GGUF) {
         return ml.get_str(kArch, "") == "asr" && ml.get_str(kHead, "") == "rnnt";
     }
-    // NeMo config: target = "nemo.collections.asr.models.EncDecRNNTBPEModel" (or a subclass)
-    return ml.get_str(kArch, "").find("RNNT") != std::string::npos;
+    return ml.get_str(kArch, "") == "nemotron3_5_asr";
 }
 
 // What the pipeline needs. The hparams that only shape the weights are optional
@@ -84,8 +116,17 @@ Params load_params(const ModelLoader & ml) {
     p.sample_rate   = ml.get_u32(kSampleRate);
     p.n_mels        = ml.get_u32(kMels);
     p.n_fft         = ml.get_u32(kFft, 0);
-    p.hop_length    = uint32_t(std::lround(ml.get_f32(kWinStride, 0.01f) * float(p.sample_rate)));
-    p.win_length    = uint32_t(std::lround(ml.get_f32(kWinSize, 0.025f) * float(p.sample_rate)));
+    // the hparams the two formats spell differently: GGUF gives the windows in seconds and
+    // the left context; transformers gives samples and the attention window (left + 1)
+    if (ml.format() == Format::GGUF) {
+        p.hop_length   = uint32_t(std::lround(ml.get_f32(kWinStride, 0.01f) * float(p.sample_rate)));
+        p.win_length   = uint32_t(std::lround(ml.get_f32(kWinSize, 0.025f) * float(p.sample_rate)));
+        p.left_context = ml.get_u32(kLeftCtx, 0);
+    } else {
+        p.hop_length   = ml.get_u32(kHopLength);
+        p.win_length   = ml.get_u32(kWinLength);
+        p.left_context = ml.get_u32(kWindow, 1) - 1;
+    }
     p.preemph       = ml.get_f32(kPreemph, 0.0f);
     p.dither        = ml.get_f32(kDither, 0.0f);
     p.log_zero_guard = ml.get_f32(kLogGuard, 1.0f / 16777216.0f); // NeMo's default, 2^-24
@@ -99,7 +140,6 @@ Params load_params(const ModelLoader & ml) {
     p.subsampling   = ml.get_u32(kSubsampling);
     p.sub_channels  = ml.get_u32(kSubChannels, 0);
     p.pos_emb_max   = ml.get_u32(kPosEmbMax, 0);
-    p.left_context  = ml.get_u32(kLeftCtx, 0);
     p.right_context = ml.get_u32(kRightCtx, 0);
     p.xscaling      = ml.get_bool(kXScaling, true);
 
@@ -112,10 +152,9 @@ Params load_params(const ModelLoader & ml) {
     p.max_symbols   = ml.get_u32(kMaxSymbols, 10);
     p.n_prompts     = ml.get_u32(kPrompts, 0);
 
-    // the one hparam spelled differently in the two formats
     const bool streaming = ml.format() == Format::GGUF
         ? ml.get_bool(kCache, false)
-        : ml.get_str(kAttStyle, "") == "chunked_limited";
+        : ml.get_str(kEncType, "") == "nemotron_asr_streaming_encoder";
 
     if (!streaming) {
         throw std::runtime_error("nemotron-3.5-asr-streaming: expected a cache-aware (streaming) checkpoint");
@@ -132,16 +171,17 @@ void check_supported(const ModelLoader & ml, const Params & p) {
     auto refuse = [&](const std::string & why) {
         throw std::runtime_error("nemotron-3.5-asr-streaming: " + ml.path() + ": " + why);
     };
-    if (ml.format() != Format::GGUF) {
-        refuse("weights load from GGUF only for now (use NVIDIA's .gguf)");
-    }
     // A converter can store encoder Q8_0 tensors in a "planar" layout for custom CUDA
     // kernels: same type tag, different bytes. Only ggml's own block layout works here.
     for (const Key & key : {kQ8Layout, kQkvQ8Layout}) {
         const std::string layout = ml.get_str(key, "block_q8_0");
         if (layout != "block_q8_0") refuse(std::string(key.gguf) + " = " + layout + "; convert with --q8-layout block");
     }
-    if (ml.get_bool(kUseBias, false)) refuse("encoder linear biases (use_bias) are not supported");
+    if (ml.get_bool(kUseBias, false) || ml.get_bool(kConvBias, false)) refuse("encoder linear and conv biases are not supported");
+    if (ml.get_str(kAct, "silu") != "silu") refuse("only the silu feed-forward activation is supported");
+    if (ml.get_str(kJointAct, "relu") != "relu") refuse("only the relu joint activation is supported");
+    if (ml.get_u32(kKvHeads, p.n_head) != p.n_head) refuse("grouped K/V heads are not supported");
+    if (ml.get_u32(kSubKernel, 3) != 3 || ml.get_u32(kSubStride, 2) != 2) refuse("subsampling convs must be 3x3, stride 2");
     if (ml.get_str(kConvNorm, "layer_norm") != "layer_norm") refuse("only conv_norm = layer_norm is supported");
     if (ml.get_str(kConvCtx, "causal") != "causal") refuse("only conv_context = causal is supported");
     if (p.subsampling == 0 || (p.subsampling & (p.subsampling - 1)) != 0) refuse("subsampling must be a power of 2");
@@ -165,30 +205,29 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s,
                   std::unique_ptr<Weights> & weights) {
     check_supported(ml, s.p);
 
+    ml.rename(Format::Safetensors, kHfNames);
+
     s.vocab = ml.get_str_array(kTokVocab);
     if (s.vocab.size() + 1 != s.p.vocab_size || s.p.blank_id != s.vocab.size()) {
         throw std::runtime_error("nemotron-3.5-asr-streaming: tokenizer has " + std::to_string(s.vocab.size()) +
                                  " pieces, expected vocab_size - 1 = " + std::to_string(s.p.vocab_size - 1) +
                                  " with blank last");
     }
-    // "lang:id" aliases ("en-US:0", "en:0", "auto:101"), not one language per id
+    // language -> prompt id, with aliases ("en-US" and "en" are both 0, "auto" is 101)
     if (s.p.n_prompts > 0) {
-        for (const std::string & entry : ml.get_str_array(kPromptDict)) {
-            const size_t colon = entry.rfind(':');
-            int id = -1;
-            try {
-                id = colon == std::string::npos ? -1 : std::stoi(entry.substr(colon + 1));
-            } catch (const std::exception &) {
+        for (const auto & [lang, id] : ml.get_str_int_map(kPromptDict)) {
+            if (id < 0 || uint64_t(id) >= s.p.n_prompts) {
+                throw std::runtime_error("nemotron-3.5-asr-streaming: " + ml.path() + ": prompt '" + lang + "' has id " +
+                                         std::to_string(id) + ", expected < " + std::to_string(s.p.n_prompts));
             }
-            if (id < 0 || uint32_t(id) >= s.p.n_prompts) {
-                throw std::runtime_error("nemotron-3.5-asr-streaming: " + ml.path() + ": asr.rnnt.prompt_dictionary entry '" +
-                                         entry + "' is not lang:id with id < " + std::to_string(s.p.n_prompts));
-            }
-            s.prompt_ids[entry.substr(0, colon)] = id;
+            s.prompt_ids[lang] = int32_t(id);
         }
     }
 
-    s.mel_fb = ml.read_host("preprocessor.fb", {s.p.n_fft / 2 + 1, s.p.n_mels});
+    // computed, as transformers' feature extractor does; NVIDIA's GGUF also stores it
+    s.mel_fb = layers::mel_filter_bank(s.p.n_fft / 2 + 1, s.p.n_mels, 0.0, s.p.sample_rate / 2.0, s.p.sample_rate,
+                                       layers::MelNorm::Slaney, layers::MelScale::Slaney);
+    ml.ignore_prefix("preprocessor.fb");
     s.enc    = EncoderWeights::declare(ml, s.p);
     s.dec    = DecoderWeights::declare(ml, s.p);
     weights  = ml.load(device);
@@ -394,6 +433,11 @@ private:
 };
 
 } // namespace
+
+const std::vector<ModelLoader::NameRule> & hf_tensor_names() {
+    return kHfNames;
+}
+
 } // namespace nemotron_3_5_asr_streaming
 
 std::unique_ptr<Model> load_nemotron_3_5_asr_streaming(ModelLoader & ml, ggml_backend_dev_t device) {

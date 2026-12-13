@@ -11,6 +11,7 @@
 #include <ggml.h>
 #include <gguf.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -89,6 +90,10 @@ static std::string write_gguf(const fs::path & dir) {
 
     gguf_context * g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", "test");
+    const char * map[] = {"en-US:0", "en:0", "auto:101"}; // GGUF's stand-in for a string -> int map
+    gguf_set_arr_str(g, "test.map", map, 3);
+    const char * bad[] = {"en"};
+    gguf_set_arr_str(g, "test.bad_map", bad, 1);
     for (ggml_tensor * t : {a, b, c, x}) gguf_add_tensor(g, t);
     const std::string path = (dir / "weights.gguf").string();
     CHECK(gguf_write_to_file(g, path.c_str(), false));
@@ -113,6 +118,30 @@ static std::string write_safetensors(const fs::path & dir) {
     const std::string header = R"({"w":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]},)"
                                R"("h":{"dtype":"BF16","shape":[2],"data_offsets":[24,28]},)"
                                R"("step":{"dtype":"I64","shape":[1],"data_offsets":[28,36]}})";
+    std::ofstream out(dir / "model.safetensors", std::ios::binary);
+    const uint64_t n = header.size();
+    for (int i = 0; i < 8; ++i) out.put(char((n >> (8 * i)) & 0xff));
+    out << header << data;
+    return dir.string();
+}
+
+// A checkpoint whose names, shapes and configs differ from what the model declares:
+// q_proj.weight F32 [2, 3] = 0..5, conv.pw F32 [2, 3, 1] = 0..5 (a trailing 1, as a
+// PyTorch conv1d kernel), lstm.weight_ih_l0 F32 [2] = {7, 8}; config.json with a vocab
+// object and a language map, processor_config.json with a nested value.
+static std::string write_hf_style(const fs::path & dir) {
+    fs::create_directories(dir);
+    std::ofstream(dir / "config.json") << R"({"vocab": {"b": 1, "a": 0, "c": 2}, "langs": {"en": 0, "en-US": 0, "auto": 5},
+                                             "bad_vocab": {"a": 0, "b": 0}})";
+    std::ofstream(dir / "processor_config.json") << R"({"feature_extractor": {"n_fft": 512}})";
+    std::string data;
+    for (int k = 0; k < 2; ++k) {
+        for (int i = 0; i < 6; ++i) { float f = float(i); data.append(reinterpret_cast<char *>(&f), 4); }
+    }
+    for (float f : {7.0f, 8.0f}) data.append(reinterpret_cast<char *>(&f), 4);
+    const std::string header = R"({"enc.q_proj.weight":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]},)"
+                               R"("conv.pw":{"dtype":"F32","shape":[2,3,1],"data_offsets":[24,48]},)"
+                               R"("lstm.weight_ih_l0":{"dtype":"F32","shape":[2],"data_offsets":[48,56]}})";
     std::ofstream out(dir / "model.safetensors", std::ios::binary);
     const uint64_t n = header.size();
     for (int i = 0; i < 8; ++i) out.put(char((n >> (8 * i)) & 0xff));
@@ -203,6 +232,68 @@ static void test_safetensors(const std::string & dir, ggml_backend_dev_t cpu) {
     });
 }
 
+// One set of names for both formats: rename(), size-1 dimensions, computed tensors,
+// maps and keys in other JSON files.
+static void test_one_schema(const std::string & hf_dir, const std::string & gguf, ggml_backend_dev_t cpu) {
+    const std::vector<ModelLoader::NameRule> rules = {
+        {R"(\.q_proj\.)", ".linear_q."},
+        {R"(^lstm\.weight_(ih|hh)_l(\d+)$)", "lstm.$1_l$2.weight"},
+    };
+    {
+        const auto ml = ModelLoader::open(hf_dir);
+        ml->rename(Format::GGUF, {{".*", "x"}}); // for the other format: nothing happens
+        ml->rename(Format::Safetensors, rules);
+        ggml_tensor * q  = ml->require("enc.linear_q.weight", {3, 2});
+        ggml_tensor * pw = ml->require("conv.pw", {3, 2});    // the file's {1, 3, 2}: same bytes
+        ggml_tensor * l  = ml->require("lstm.ih_l0.weight", {2});
+        ggml_tensor * pe = ml->computed("pos", {2, 2}, {1, 2, 3, 4});
+        const auto loaded = ml->load(cpu);
+        CHECK(loaded->count() == 4);
+        CHECK(pw->ne[0] == 3 && pw->ne[1] == 2 && pw->ne[2] == 1); // the declared shape
+        const auto qv = to_floats(q), pv = to_floats(pw), lv = to_floats(l), ev = to_floats(pe);
+        for (int i = 0; i < 6; ++i) CHECK(qv[size_t(i)] == float(i) && pv[size_t(i)] == float(i));
+        CHECK(lv[0] == 7.0f && lv[1] == 8.0f);
+        CHECK((ev == std::vector<float>{1, 2, 3, 4}));
+
+        // hparams: an object of ids is an array in id order; a map; another file
+        CHECK((ml->get_str_array({nullptr, "vocab"}) == std::vector<std::string>{"a", "b", "c"}));
+        auto langs = ml->get_str_int_map({nullptr, "langs"});
+        std::sort(langs.begin(), langs.end());
+        CHECK((langs == std::vector<std::pair<std::string, int64_t>>{{"auto", 5}, {"en", 0}, {"en-US", 0}}));
+        CHECK(ml->get_u32({nullptr, "processor_config.json:feature_extractor.n_fft"}) == 512);
+        CHECK(ml->get_u32({nullptr, "processor_config.json:feature_extractor.hop"}, 7) == 7);
+        CHECK(ml->get_u32({nullptr, "missing.json:x"}, 9) == 9);
+        CHECK_THROWS("ids 0 .. n-1", ml->get_str_array({nullptr, "bad_vocab"}));
+    }
+    auto fresh = [&] {
+        auto ml = ModelLoader::open(hf_dir);
+        ml->rename(Format::Safetensors, rules);
+        return ml;
+    };
+    // errors name the tensor as the model declares it and as the file has it
+    CHECK_THROWS("tensor 'enc.linear_q.weight' ('enc.q_proj.weight' in the file): expected shape [2, 3]",
+                 fresh()->require("enc.linear_q.weight", {2, 3}));
+    CHECK_THROWS("missing tensor 'enc.q_proj.weight'", fresh()->require("enc.q_proj.weight", {3, 2}));
+    CHECK_THROWS("not used by the model: enc.linear_q.weight", {
+        auto ml = fresh();
+        ml->require("conv.pw", {3, 2}); ml->require("lstm.ih_l0.weight", {2});
+        ml->load(cpu);
+    });
+    CHECK_THROWS("both renamed to 'w'", {
+        auto ml = ModelLoader::open(hf_dir);
+        ml->rename(Format::Safetensors, {{"^.*$", "w"}});
+        ml->require("w", {3, 2});
+    });
+    CHECK_THROWS("rename() after", { auto ml = fresh(); ml->require("conv.pw", {3, 2}); ml->rename(Format::Safetensors, rules); });
+    CHECK_THROWS("needs 4 values, got 3", fresh()->computed("pos", {2, 2}, {1, 2, 3}));
+
+    // GGUF has no map type: "key:value" strings
+    const auto g = ModelLoader::open(gguf);
+    CHECK((g->get_str_int_map({"test.map", nullptr}) ==
+           std::vector<std::pair<std::string, int64_t>>{{"en-US", 0}, {"en", 0}, {"auto", 101}}));
+    CHECK_THROWS("entry 'en' is not key:integer", g->get_str_int_map({"test.bad_map", nullptr}));
+}
+
 static void test_devices() {
     CHECK(find_device("cpu") == find_device("CPU"));
     CHECK(find_device("") != nullptr);
@@ -217,8 +308,8 @@ static void test_nemotron(const std::string & path) {
     const std::string d = model->describe();
     std::printf("nemotron: %s\n", d.c_str());
     CHECK(d.find("657 tensors") != std::string::npos);                // in the file
-    CHECK(d.find("weights: 656 tensors, ") != std::string::npos);     // on the device: all but the
-    CHECK(d.find("MiB on CPU") != std::string::npos);                 // host-side preprocessor.fb
+    CHECK(d.find("weights: 656 tensors, ") != std::string::npos);     // on the device: 655 weights and the
+    CHECK(d.find("MiB on CPU") != std::string::npos);                 // computed positional encoding
 }
 
 int main(int argc, char ** argv) {
@@ -230,6 +321,7 @@ int main(int argc, char ** argv) {
     test_gguf(gguf, cpu);
     test_gguf_errors(gguf, cpu);
     test_safetensors(write_safetensors(dir / "weights_st"), cpu);
+    test_one_schema(write_hf_style(dir / "weights_hf"), gguf, cpu);
     test_devices();
 
     if (const char * path = std::getenv("VWEDJAT_TEST_NEMOTRON")) {
