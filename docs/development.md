@@ -130,6 +130,8 @@ src/
       <name>.hpp              Params + network classes, shared inside the folder
       <network>.cpp           one file per network
 tools/cli/                    the vwedjat command: serve, bench, inspect, devices
+benchmarks/                   accuracy and capacity of a running server over HTTP (Python):
+                              datasets, WER, load modes, report; test_benchmarks.py
 tests/                        scheduler, pipeline (threaded), model loading, layers, WAV, metrics, downloads
 examples/monitoring/          Prometheus + Grafana with the vwedjat dashboard
 examples/vkong/               build, benchmark and serve on a rented GPU

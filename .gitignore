@@ -8,3 +8,7 @@
 
 # secrets (HF_TOKEN, ...)
 .env
+
+# python -m benchmarks
+/bench-results/
+__pycache__/

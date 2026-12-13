@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Modified for vwedjat.
+"""ASR accuracy and capacity of a running server, through /v1/audio/transcriptions or
+the realtime WebSocket.
+
+    vwedjat serve --model models/zipformer-en --threads 64 --enable-metrics
+    python -m benchmarks --dataset librispeech-clean --concurrency 1,8,32
+    python -m benchmarks --dataset librispeech-clean --min-seconds 9.75 --max-seconds 10.25 \\
+        --mode sustain --concurrency 32,64,128,256
+    python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 1,8,32   # streaming models
+
+Per level of --concurrency: latency (p50/p90/p95/p99), RTF, RTFx (seconds of audio done per
+second), corpus WER, the share of texts equal to the same sample transcribed alone, latency
+by utterance length, the first text and the gaps between partials when streaming, and,
+from a vwedjat server with --enable-metrics, each stage's mean batch size and busy share. A level passes with no failed request, at most --max-reject
+rejected, no realtime protocol violation, and P90 latency (sustain: delay; realtime:
+end of speech to final text) at most --sla seconds; the sweep stops after a
+level with failures or P90 above --stop x --sla. See benchmarks/load.py for the modes.
+
+Writes <out>/results.json and <out>/requests.jsonl; exits 1 when a request failed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import platform
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from benchmarks import datasets, report, server
+from benchmarks.load import Client
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
+
+
+def cpu_s() -> float:
+    if resource is None:
+        return 0.0
+    u = resource.getrusage(resource.RUSAGE_SELF)
+    return u.ru_utime + u.ru_stime
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="python -m benchmarks", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base-url", default="http://127.0.0.1:8080")
+    ap.add_argument("--model", help="served model name (default: the first of /v1/models)")
+    ap.add_argument("--wait", type=float, default=120.0, help="seconds to wait for the server to answer")
+    data = ap.add_argument_group("data")
+    data.add_argument("--dataset", default="librispeech-clean", choices=sorted(datasets.DATASETS))
+    data.add_argument("--max-samples", type=int)
+    data.add_argument("--min-seconds", type=float, default=0.0)
+    data.add_argument("--max-seconds", type=float, default=math.inf)
+    data.add_argument("--shuffle", type=int, metavar="SEED", help="shuffle the set before --max-samples")
+    data.add_argument("--language", help="sent with each request (default: the set's)")
+    load = ap.add_argument_group("load")
+    load.add_argument("--mode", choices=["closed", "burst", "sustain", "realtime"], default="closed")
+    load.add_argument("--concurrency", default="1,8,32", help="requests in flight (closed) or users, swept in order")
+    load.add_argument("--repeats", type=int, help="closed: passes over the set (default 3); burst: rounds (default 5)")
+    load.add_argument("--warmup-requests", type=int, help="closed: untimed requests before each level (default N)")
+    load.add_argument("--duration", type=float, default=60.0, help="sustain: seconds per level")
+    load.add_argument("--warmup", type=float, default=10.0, help="sustain: seconds not counted at the start")
+    load.add_argument("--seed", type=int, default=0, help="sustain: users' start offsets")
+    load.add_argument("--timeout", type=float, default=900.0, help="per request, seconds")
+    load.add_argument("--stream", action="store_true", help="closed, burst, sustain: ask for server-sent events")
+    load.add_argument("--chunk-ms", type=float, default=100.0, help="realtime: audio per packet")
+    load.add_argument("--pace", type=float, default=1.0, help="realtime: speed of the audio, x real time (0: no pause)")
+    gate = ap.add_argument_group("pass")
+    gate.add_argument("--sla", type=float, default=1.0, help="P90 latency / delay, seconds")
+    gate.add_argument("--max-reject", type=float, default=0.01)
+    gate.add_argument("--stop", type=float, default=5.0, help="stop once P90 > stop x sla")
+    ap.add_argument("--no-reference", action="store_true",
+                    help="skip the first pass that transcribes every sample alone (no `match`)")
+    ap.add_argument("--out", help="output folder (default bench-results/<model>/<dataset>-<mode>-<time>)")
+    a = ap.parse_args()
+
+    info, deadline = server.models(a.base_url), time.monotonic() + a.wait
+    while info is None and time.monotonic() < deadline:  # a server that is still loading
+        time.sleep(0.5)
+        info = server.models(a.base_url)
+    if a.model is None:
+        if not info or not info.get("data"):
+            ap.error(f"no model listed at {a.base_url}/v1/models; pass --model")
+        a.model = info["data"][0]["id"]
+    levels = [int(x) for x in a.concurrency.split(",")]
+    repeats = a.repeats or (5 if a.mode == "burst" else 3)
+    language = a.language or datasets.DATASETS[a.dataset].language
+    out = Path(a.out or f"bench-results/{a.model.replace('/', '_')}/{a.dataset}-{a.mode}-{time.strftime('%Y%m%d-%H%M%S')}")
+    out.mkdir(parents=True, exist_ok=True)
+
+    samples = datasets.load(a.dataset, max_samples=a.max_samples, min_seconds=a.min_seconds,
+                            max_seconds=a.max_seconds, seed=a.shuffle)
+    refs = {s.id: s.text for s in samples}
+    secs = [s.seconds for s in samples]
+    print(f"{a.dataset}: {len(samples)} samples, {min(secs):.1f}-{max(secs):.1f} s (mean {sum(secs) / len(secs):.1f} s); "
+          f"{a.model} at {a.base_url}; mode {a.mode}", flush=True)
+    client = Client(a.base_url, a.model, language, a.timeout, a.stream)
+
+    results = dict(
+        options=vars(a), dataset=dict(name=a.dataset, **vars(datasets.DATASETS[a.dataset]), samples=len(samples),
+                                      seconds_min=min(secs), seconds_max=max(secs), seconds_mean=sum(secs) / len(secs)),
+        server=info, client=dict(host=platform.node(), python=platform.python_version(), commit=_commit()),
+        levels=[])
+
+    alone = None
+    if not a.no_reference:  # every sample alone, one at a time, in one request: the texts `match` compares with
+        rows = asyncio.run(Client(a.base_url, a.model, language, a.timeout).closed(samples, 1, 1, warmup=1))
+        report.score_rows(rows, refs, None)
+        alone = {r["id"]: r["text"] for r in rows if r["ok"]}
+        ref_level = report.summarize("closed", 1, rows, sla_s=a.sla, max_reject=a.max_reject)
+        results["alone"] = {k: ref_level[k] for k in ("ok", "failed", "wer", "wer_below_50", "p50_s", "p90_s", "rtfx")}
+        print(f"alone: {ref_level['ok']}/{len(samples)} ok, WER {ref_level['wer']:.2%}, "
+              f"latency P50 {report._f(ref_level['p50_s'], '.3f')} s, RTFx {ref_level['rtfx']:.1f}", flush=True)
+
+    failed = False
+    with server.GpuMonitor() as gpu, (out / "requests.jsonl").open("w") as f:
+        for n in levels:
+            before, c0, t0 = server.scrape(a.base_url), cpu_s(), time.perf_counter()
+            if a.mode == "closed":
+                rows = asyncio.run(client.closed(samples, n, repeats, a.warmup_requests if a.warmup_requests is not None else n))
+            elif a.mode == "burst":
+                rows = asyncio.run(client.burst(samples, n, repeats))
+            elif a.mode == "realtime":
+                rows = asyncio.run(client.realtime(samples, n, repeats, a.warmup_requests if a.warmup_requests is not None else n,
+                                                   a.chunk_ms, a.pace))
+            else:
+                rows = asyncio.run(client.sustain(samples, n, a.duration, a.warmup, a.seed))
+            t1, c1, after = time.perf_counter(), cpu_s(), server.scrape(a.base_url)
+
+            report.score_rows(rows, refs, alone)
+            level = report.summarize(a.mode, n, rows, sla_s=a.sla, max_reject=a.max_reject)
+            # server counters and the client's CPU cover the whole level, warm-up included
+            level.update(server=server.delta(before, after, t1 - t0), gpu=gpu.between(t0, t1),
+                         client_cpu_cores=(c1 - c0) / (t1 - t0))
+            results["levels"].append(level)
+            for r in rows:
+                f.write(json.dumps(dict(r, concurrency=n, ref_text=refs[r["id"]]), ensure_ascii=False) + "\n")
+            (out / "results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False, default=str))
+
+            print(f"{a.mode} c={n}: {level['ok']}/{level['requests']} ok, {level['failed']} failed, "
+                  f"{level['rejected']} rejected | {level['metric']} P50 {report._f(level['p50_s'], '.3f')} "
+                  f"P90 {report._f(level['p90_s'], '.3f')} P99 {report._f(level['p99_s'], '.3f')} | "
+                  f"RTFx {level['rtfx']:.1f} | WER {level['wer']:.2%} match {report._f(level['match'], '.1%')} | "
+                  f"client CPU {level['client_cpu_cores']:.2f} cores | {'PASS' if level['passed'] else 'FAIL'}", flush=True)
+            if level["errors"]:
+                print(f"  errors: {level['errors']}", flush=True)
+            if level.get("violations"):
+                print(f"  {level['violations']} protocol violations, see requests.jsonl", flush=True)
+            failed |= level["failed"] > 0
+            if level["failed"] or level["reject_rate"] > 0.5 or (level["p90_s"] or math.inf) > a.stop * a.sla:
+                print(f"stop: c={n} failed, was mostly rejected, or P90 > {a.stop:g} x {a.sla:g} s", flush=True)
+                break
+
+    passed = [lv["concurrency"] for lv in results["levels"] if lv["passed"]]
+    results["max_concurrency_passed"] = max(passed, default=None)
+    (out / "results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False, default=str))
+    print()
+    print(report.table(results["levels"]))
+    print(f"\nmax {'users' if a.mode != 'closed' else 'concurrency'} with P90 <= {a.sla:g} s: "
+          f"{results['max_concurrency_passed']}\nresults: {out}")
+    return 1 if failed else 0
+
+
+def _commit() -> str | None:
+    try:
+        return subprocess.run(["git", "describe", "--always", "--dirty"], capture_output=True, text=True,
+                              cwd=Path(__file__).parent, check=True).stdout.strip()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+if __name__ == "__main__":
+    sys.exit(main())

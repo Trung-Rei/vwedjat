@@ -1,0 +1,189 @@
+"""python -m unittest benchmarks.test_benchmarks: the metrics, and every load mode against a
+fake server (no model, no network)."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import threading
+import time
+import unittest
+
+import numpy as np
+import soundfile as sf
+from aiohttp import web
+
+from benchmarks import report, server, wer
+from benchmarks.datasets import Sample
+from benchmarks.load import Client
+
+
+def sample(i: int, seconds: float = 0.3) -> Sample:
+    buf = io.BytesIO()
+    sf.write(buf, np.zeros(int(16000 * seconds), dtype=np.float32), 16000, format="WAV", subtype="PCM_16")
+    return Sample(f"s{i}", f"Sample number {i}.", buf.getvalue(), seconds)
+
+
+class Fake:
+    """/v1/audio/transcriptions and /v1/realtime answering "sample number <i>" for s<i>."""
+
+    def __init__(self, fail_every: int = 0):
+        self.fail_every, self.n = fail_every, 0
+        app = web.Application()
+        app.router.add_post("/v1/audio/transcriptions", self.transcribe)
+        app.router.add_get("/v1/realtime", self.realtime)
+        self.loop = asyncio.new_event_loop()
+        self.runner = web.AppRunner(app)
+        self.loop.run_until_complete(self.runner.setup())
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        self.loop.run_until_complete(site.start())
+        self.url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        asyncio.run_coroutine_threadsafe(self.runner.cleanup(), self.loop).result()
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join()
+        self.loop.close()
+
+    async def transcribe(self, request):
+        form = await request.post()
+        self.n += 1
+        if self.fail_every and self.n % self.fail_every == 0:
+            return web.Response(status=503, text="busy")
+        text = "SAMPLE NUMBER " + form["file"].filename[1:].split(".")[0]
+        await asyncio.sleep(0.01)
+        if form.get("stream") != "true":
+            return web.json_response({"text": text})
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        for part in (text[:7], text[7:]):
+            await resp.write(f"data: {json.dumps({'type': 'transcript.text.delta', 'delta': part})}\n\n".encode())
+        await resp.write(f"data: {json.dumps({'type': 'transcript.text.done', 'text': text})}\n\n".encode())
+        return resp
+
+    async def realtime(self, request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "transcription_session.created", "session": {"input_sample_rate": 16000}})
+        n_bytes = 0
+        async for msg in ws:
+            event = json.loads(msg.data)
+            if event["type"] == "input_audio_buffer.append":
+                n_bytes += len(event["audio"])
+                if n_bytes > 1000:
+                    await ws.send_json({"type": "conversation.item.input_audio_transcription.delta", "delta": "SAMPLE "})
+                    n_bytes = -10**9
+            elif event["type"] == "input_audio_buffer.commit":
+                await ws.send_json({"type": "conversation.item.input_audio_transcription.delta", "delta": "NUMBER"})
+                await ws.send_json({"type": "conversation.item.input_audio_transcription.completed",
+                                    "transcript": "SAMPLE NUMBER"})
+                break
+        await ws.close()
+        return ws
+
+
+class Metrics(unittest.TestCase):
+    def test_wer_normalizes_case_and_punctuation(self):
+        self.assertEqual(wer.score("Hello, World!", "hello world").errors, 0)
+        e = wer.score("the cat sat", "the hat sat down")
+        self.assertEqual((e.substitutions, e.insertions, e.deletions, e.hits), (1, 1, 0, 2))
+        self.assertIsNone(wer.score("", "anything"))
+
+    def test_corpus_wer_counts_words_not_samples(self):
+        c = wer.corpus([wer.Edits(hits=9, substitutions=1), wer.Edits(deletions=1)])  # 2 errors over 11 words
+        self.assertAlmostEqual(c["wer"], 2 / 11)
+        self.assertAlmostEqual(c["wer_below_50"], 1 / 10)  # the second sample is 100% wrong
+        self.assertEqual(c["n_above_50"], 1)
+
+    def test_throughput_per_mode(self):
+        closed = [dict(ok=True, seconds=2.0, repeat=1, wall_s=1.0), dict(ok=True, seconds=2.0, repeat=1, wall_s=1.0)]
+        self.assertEqual(report.throughput("closed", closed), (4.0, 2.0))
+        burst = [dict(ok=True, seconds=1.0, round=1, t_send=0.0, t_done=0.5),
+                 dict(ok=True, seconds=1.0, round=2, t_send=10.0, t_done=10.5)]  # the gap is not counted
+        self.assertEqual(report.throughput("burst", burst), (2.0, 2.0))
+        sustain = [dict(ok=True, seconds=10.0, t_done=5.0, window=(0.0, 10.0)),
+                   dict(ok=True, seconds=10.0, t_done=11.0, window=(0.0, 10.0))]  # after the window
+        self.assertEqual(report.throughput("sustain", sustain), (1.0, 0.1))
+
+    def test_pass_needs_p90_no_failure_and_no_violation(self):
+        rows = [dict(ok=True, rejected=False, seconds=1.0, latency_s=x, rtf=x, repeat=1, wall_s=1.0)
+                for x in (0.1,) * 9 + (2.0,)]
+        self.assertTrue(report.summarize("closed", 1, rows, sla_s=1.0, max_reject=0.0)["passed"])
+        rows[-2]["latency_s"] = 2.0
+        self.assertFalse(report.summarize("closed", 1, rows, sla_s=1.0, max_reject=0.0)["passed"])
+        rows[-2]["latency_s"] = 0.1
+        rows[0]["violations"] = ["x"]
+        self.assertFalse(report.summarize("realtime", 1, rows, sla_s=1.0, max_reject=0.0)["passed"])
+
+    def test_server_delta(self):
+        before = server.parse('vwedjat_stage_batch_size_count{model="m",stage="asr"} 2\n'
+                              'vwedjat_stage_batch_size_sum{model="m",stage="asr"} 2\n'
+                              'vwedjat_stage_busy_seconds_total{model="m",stage="asr"} 1\n')
+        after = server.parse('# TYPE x counter\n'
+                             'vwedjat_stage_batch_size_count{model="m",stage="asr"} 6\n'
+                             'vwedjat_stage_batch_size_sum{model="m",stage="asr"} 14\n'
+                             'vwedjat_stage_busy_seconds_total{model="m",stage="asr"} 3\n')
+        st = server.delta(before, after, 4.0)["stages"]["asr"]
+        self.assertEqual(st["batches"], 4)
+        self.assertEqual(st["batch_size_mean"], 3.0)
+        self.assertEqual(st["busy"], 0.5)
+
+
+class Modes(unittest.TestCase):
+    def setUp(self):
+        self.fake = Fake()
+        self.samples = [sample(i) for i in range(5)]
+        self.refs = {s.id: s.text for s in self.samples}
+
+    def tearDown(self):
+        self.fake.close()
+
+    def run_level(self, mode, rows, n):
+        report.score_rows(rows, self.refs, {s.id: "SAMPLE NUMBER " + s.id[1:] for s in self.samples})
+        return report.summarize(mode, n, rows, sla_s=1.0, max_reject=0.0)
+
+    def test_closed_sends_every_sample_once_per_repeat(self):
+        rows = asyncio.run(Client(self.fake.url, "m", "en", 10).closed(self.samples, 2, 2, warmup=1))
+        self.assertEqual(sorted(r["id"] for r in rows), sorted([s.id for s in self.samples] * 2))
+        level = self.run_level("closed", rows, 2)
+        self.assertEqual((level["ok"], level["wer"], level["match"]), (10, 0.0, 1.0))
+        self.assertTrue(level["passed"])
+
+    def test_stream_reads_events(self):
+        rows = asyncio.run(Client(self.fake.url, "m", "en", 10, stream=True).closed(self.samples, 2, 1, warmup=0))
+        self.assertTrue(all(r["ok"] and r["deltas_match"] and r["text_ttft_s"] is not None for r in rows))
+        self.assertIn("first_text_p90_s", self.run_level("closed", rows, 2))
+
+    def test_burst_users_send_different_samples(self):
+        rows = asyncio.run(Client(self.fake.url, "m", "en", 10).burst(self.samples, 3, 2))
+        self.assertEqual(len(rows), 6)
+        for rnd in (1, 2):
+            self.assertEqual(len({r["id"] for r in rows if r["round"] == rnd}), 3)
+
+    def test_sustain_paces_by_utterance_length(self):
+        t = time.perf_counter()
+        rows = asyncio.run(Client(self.fake.url, "m", "en", 10).sustain(self.samples, 2, 1.5, 0.3, 0))
+        self.assertGreater(time.perf_counter() - t, 1.5)
+        self.assertGreaterEqual(len(rows), 2 * int(1.5 / 0.3) - 2)  # one utterance per 0.3 s per user
+        level = self.run_level("sustain", rows, 2)
+        self.assertEqual(level["metric"], "delay_s")
+        self.assertLess(level["p90_s"], 0.5)
+
+    def test_realtime_session(self):
+        rows = asyncio.run(Client(self.fake.url, "m", "en", 10).realtime(self.samples[:2], 2, 1, 0, 100, 0))
+        self.assertTrue(all(r["ok"] and not r["violations"] and r["text"] == "SAMPLE NUMBER" for r in rows), rows)
+        self.assertIsNotNone(rows[0]["first_text_s"])
+
+    def test_rejections_are_not_failures(self):
+        self.fake.fail_every = 2
+        rows = asyncio.run(Client(self.fake.url, "m", "en", 10).closed(self.samples, 1, 1, warmup=0))
+        level = self.run_level("closed", rows, 1)
+        self.assertEqual((level["failed"], level["rejected"]), (0, 2))
+        self.assertFalse(level["passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()
