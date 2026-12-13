@@ -25,6 +25,7 @@ Or open http://localhost:8080 to upload audio, or record and see the text as you
 | Model | Task | Checkpoint |
 |---|---|---|
 | [Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | speech recognition, streaming, multilingual | `--format gguf` (Q8_0, 742 MB) or `--format safetensors` (F32, 2.5 GB) |
+| [Streaming Zipformer (icefall, LibriSpeech)](https://huggingface.co/dotieuthien/zipformer-streaming-en) | speech recognition, streaming, English | `--model dotieuthien/zipformer-streaming-en` (safetensors F32, 262 MB) |
 | CosyVoice3 | text to speech | in progress |
 
 Devices: **CPU**, **CUDA** (NVIDIA) and **Metal** (Apple).

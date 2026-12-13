@@ -26,6 +26,11 @@ add_library(vwedjat STATIC
     models/nemotron_3_5_asr_streaming/encoder.cpp
     models/nemotron_3_5_asr_streaming/decoder.cpp
 
+    models/zipformer_asr_streaming/zipformer_asr_streaming.cpp
+    models/zipformer_asr_streaming/fbank.cpp
+    models/zipformer_asr_streaming/encoder.cpp
+    models/zipformer_asr_streaming/decoder.cpp
+
     models/cosyvoice_3_tts_streaming/cosyvoice_3_tts_streaming.cpp
     models/cosyvoice_3_tts_streaming/frontend.cpp
     models/cosyvoice_3_tts_streaming/llm.cpp
