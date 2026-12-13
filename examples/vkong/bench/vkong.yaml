@@ -1,0 +1,22 @@
+# Build vwedjat on a rented GPU, run its tests and benchmark Nemotron ASR.
+# Run from this folder:  vkong run   (see ../README.md)
+
+# App
+type: task
+app: vwedjat-bench
+
+# Compute
+gpu: RTX-4090
+num_gpus: 1
+disk_gb: 60
+min_ram_gb: 16          # the CUDA build of ggml runs many compiler jobs at once
+min_download_mbps: 500  # git clones and a 742 MB checkpoint
+region: US
+
+# Budget
+max_price: 0.60         # USD per hour
+
+# Runtime
+image: nvidia/cuda:12.8.1-devel-ubuntu24.04
+init_cmd: bash setup.sh
+start: bash bench.sh

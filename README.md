@@ -18,18 +18,19 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav
 
 ## Status
 
-The repo is a skeleton. The infrastructure works; model compute is still TODO.
+Nemotron 3.5 ASR runs end to end (streaming); CosyVoice3 (TTS) is not implemented yet.
+Supported devices: CPU, CUDA and Metal.
 
 | Part | State |
 |---|---|
 | Build, CMake presets, CI (Linux / macOS / Windows, CPU) | done |
-| Checkpoint reading: GGUF and safetensors headers, hparams | done |
+| Checkpoint reading: GGUF and safetensors headers, hparams; weights onto a device | done (Nemotron: GGUF) |
 | Schedulers: `simple`, `session`, `omni`, `streaming_vocoder` | done, tested |
 | Pipeline runtime: Coordinator, one thread per Stage, payloads, abort, errors | done, tested (also with ThreadSanitizer) |
-| `Client` and OpenAI-compatible server (`vwedjat serve`) | done; model requests return 501 until the models run |
-| Nemotron ASR, CosyVoice3: detection, pipeline config, model runners | done |
-| Weight loading onto a ggml backend (name, shape and size checked) | done for Nemotron ASR (GGUF); CosyVoice3 waits for its format |
-| Network compute (every `forward`, tokenizers) | **TODO** |
+| `Client`, OpenAI-compatible server (`vwedjat serve`), `transcribe`, `bench` | done |
+| Metrics (Prometheus), traces (Perfetto), Grafana dashboard | done |
+| Nemotron ASR: log-mel, cache-aware encoder, RNNT greedy | done. Same transcripts as NeMo-Speech.cpp on the same ggml; checked on CPU and CUDA, **Metal not checked yet**. TODO: `language`, batched encoder, right context other than 3 |
+| CosyVoice3: detection, pipeline config | done; network compute **TODO** (requests return 501) |
 
 ## Build
 
@@ -37,7 +38,10 @@ Requirements:
 - CMake 3.21+
 - a C++17 compiler
 - Ninja (optional)
-- the device's SDK when building for a GPU (CUDA, Vulkan, ROCm)
+- for an NVIDIA GPU, the CUDA toolkit; Metal needs nothing more on macOS
+
+Supported devices: **CPU, CUDA (NVIDIA) and Metal (Apple)**. ggml has other backends
+(Vulkan, HIP, SYCL, ...), but vwedjat neither tests nor supports them.
 
 ```sh
 cmake --preset cpu-release          # configure; ggml, nlohmann_json and cpp-httplib are fetched on the first run
@@ -63,8 +67,6 @@ The output goes to `build/<preset>/`. Binaries are in `build/<preset>/bin/`.
 | `cpu-release` | CPU | uses Accelerate (BLAS) on macOS |
 | `metal-release` | Apple GPU | macOS only |
 | `cuda-release` | NVIDIA | add `-DCMAKE_CUDA_ARCHITECTURES=86` (your GPU) |
-| `vulkan-release` | Vulkan GPU | needs the Vulkan SDK |
-| `hip-release` | AMD | needs ROCm |
 
 You can add options on top of a preset, for example
 `cmake --preset cuda-release -DCMAKE_CUDA_ARCHITECTURES=89`. Put personal presets in
@@ -83,6 +85,20 @@ ggml is looked up in this order:
 2. `VWEDJAT_GGML_SOURCE_DIR`;
 3. `./ggml`;
 4. fetched at `VWEDJAT_GGML_GIT_TAG` (default `v1.2.0`).
+
+### Build and deploy on a rented GPU (vkong)
+
+[VKong](https://vkong.tli-tech.com/docs) rents a GPU machine, sends a folder, runs its
+setup once and starts a task or a service. [examples/vkong](examples/vkong) has two
+recipes for an RTX 4090 (about $0.30-0.60 / hour):
+
+```sh
+cd examples/vkong/bench && vkong run    # build CPU + CUDA, ctest with the checkpoint, vwedjat bench
+cd examples/vkong/serve && vkong deploy # vwedjat serve --enable-metrics at a public URL
+```
+
+vkong shows the machine and its price and asks before renting; `vkong app stop <app>`
+releases it. See [examples/vkong/README.md](examples/vkong/README.md).
 
 ### Troubleshooting
 
@@ -329,6 +345,7 @@ src/
 tools/cli/                    the vwedjat command: serve, bench, inspect, devices
 tests/                        scheduler, pipeline (threaded), model loading, WAV, metrics
 examples/monitoring/          Prometheus + Grafana with the vwedjat dashboard
+examples/vkong/               build, benchmark and serve on a rented GPU
 cmake/                        ggml, nlohmann_json, cpp-httplib
 ```
 
@@ -391,27 +408,3 @@ To check correctness, compare the tokens from our build with theirs on the same 
   for code that is not implemented yet.
 - Every change keeps `ctest` green. Add tests next to the feature.
 - Unfinished code is a `// TODO:` that says what is missing.
-
-## Roadmap
-
-In dependency order:
-
-1. **Weight loading.** Done: `ModelLoader` (`src/core/model_loader.hpp`) puts the tensors a model
-   declares on one device and checks names, shapes and sizes. Next: a per-slot state pool in each network.
-2. **Nemotron ASR.**
-   - Add `first_chunk` support to `SessionScheduler`.
-   - Port the log-mel features, encoder and RNNT decoder (see the table above).
-   - Detokenize with `asr.tokenizer.vocab`.
-   - After this, `/v1/audio/transcriptions` works.
-3. **CosyVoice3.**
-   - Write a converter script (GGUF + safetensors).
-   - Implement frontend, LLM (KV cache), flow and HiFT.
-   - After this, `/v1/audio/speech` works.
-4. **Server.**
-   - Resampling, then mp3/opus output.
-   - Voices.
-   - WebSocket `/v1/realtime` for live microphone ASR, which maps onto `open_session` /
-     `append_session`.
-5. **Runtime.**
-   - Overlap scheduling: build the next batch while the current one runs.
-   - Optionally, stages in separate processes, as in sglang-omni.
