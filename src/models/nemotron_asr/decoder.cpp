@@ -1,11 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// RNNT decoder, ported from NeMo-Speech.cpp src/asr/decoders/ (rnnt_modules.cpp,
-// rnnt_greedy_decoder.cpp) and the SentencePiece helpers of decoder.h /
-// greedy_ctc_decoder.cpp.
+// Modified for vwedjat.
 //
-// Predictor: LSTM over the emitted tokens (blank at the start). Joint:
+// RNNT decoder. Predictor: LSTM over the emitted tokens (blank at the start). Joint:
 // relu(joint.enc(frame) + joint.pred(predictor)) -> logits. Greedy: per encoder frame,
 // emit tokens until blank or max_symbols_per_step. The encoder already applied
 // joint.enc. The predictor state only advances on a non-blank token.

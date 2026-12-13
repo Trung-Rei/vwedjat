@@ -11,7 +11,7 @@ description: >
 
 Review the branch as a maintainer would, against the rules in `AGENTS.md`. Read
 `AGENTS.md` now rather than relying on a remembered copy; for the areas the diff
-touches, also read the matching README sections ("How it works", "Development").
+touches, also read the matching sections of `docs/development.md`.
 
 ## 1. Get the diff
 
@@ -50,7 +50,7 @@ For each item, cite `file:line` and the rule it breaks.
   (reference commit, checkpoint, input, commands).
 - **Portability:** builds on GCC, Clang and MSVC (no VLAs, no GNU extensions, no
   POSIX-only calls outside guarded code, no symlinks).
-- **Docs:** README status, roadmap and commands still true after the change; new
+- **Docs:** README commands and `docs/development.md` still true after the change; new
   pitfalls added to AGENTS.md.
 - **Hygiene:** no scratch files, dumps or conversation references in comments.
 

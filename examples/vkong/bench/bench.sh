@@ -12,7 +12,7 @@ nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
 echo "CPU: $(lscpu | sed -n 's/^Model name: *//p'), $(nproc) threads"
 
 echo "== ctest (real checkpoint)"
-# the transcript NeMo-Speech.cpp (abb0523, --stream, right context 3) gives for jfk.wav
+# the expected transcript of jfk.wav (right context 3)
 export VWEDJAT_TEST_NEMOTRON=$M VWEDJAT_TEST_NEMOTRON_WAV=$W/audio/jfk.wav
 export VWEDJAT_TEST_NEMOTRON_TEXT="And so my fellow Americans ask not what your country can do for you. Ask what you can do for your country"
 (cd $W/vwedjat && ctest --preset cpu-release --output-on-failure 2>&1 | tail -4)
