@@ -48,7 +48,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
                 {"file", {{"type", "string"}, {"format", "binary"}, {"description", "WAV, 16-bit PCM or 32-bit float"}}},
                 {"model", {{"type", "string"}, {"description", "A served ASR model; other names go to the first one"},
                            {"example", asr_models.empty() ? json("whisper-1") : asr_models[0]}}},
-                {"language", {{"type", "string"}, {"description", "Not used yet: the model detects the language"}}},
+                {"language", {{"type", "string"}, {"example", "auto"}, {"description", "Not used yet: the model detects the language"}}},
                 {"response_format", {{"type", "string"}, {"enum", {"json", "text"}}, {"default", "json"}}},
                 {"stream", {{"type", "boolean"}, {"default", false}}},
             }},
@@ -131,7 +131,7 @@ const char * swagger_page() {
   <div id="swagger-ui"></div>
   <script src="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui-bundle.js"
           integrity="sha384-wmyclcVGX/WhUkdkATwhaK1X1JtiNrr2EoYJ+diV3vj4v6OC5yCeSu+yW13SYJep" crossorigin="anonymous"></script>
-  <script>SwaggerUIBundle({ url: "/openapi.json", dom_id: "#swagger-ui", tryItOutEnabled: true });</script>
+  <script>SwaggerUIBundle({ url: "/openapi.json", dom_id: "#swagger-ui", deepLinking: true, tryItOutEnabled: true });</script>
 </body>
 </html>
 )";
