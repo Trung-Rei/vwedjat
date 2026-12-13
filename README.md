@@ -84,6 +84,20 @@ ggml is looked up in this order:
 3. `./ggml`;
 4. fetched at `VWEDJAT_GGML_GIT_TAG` (default `v1.2.0`).
 
+### Build and deploy on a rented GPU (vkong)
+
+[VKong](https://vkong.tli-tech.com/docs) rents a GPU machine, sends a folder, runs its
+setup once and starts a task or a service. [examples/vkong](examples/vkong) has two
+recipes for an RTX 4090 (about $0.30-0.60 / hour):
+
+```sh
+cd examples/vkong/bench && vkong run    # build CPU + CUDA, ctest with the checkpoint, vwedjat bench
+cd examples/vkong/serve && vkong deploy # vwedjat serve --enable-metrics at a public URL
+```
+
+vkong shows the machine and its price and asks before renting; `vkong app stop <app>`
+releases it. See [examples/vkong/README.md](examples/vkong/README.md).
+
 ### Troubleshooting
 
 - **Configure hangs at `Performing Test GGML_MACHINE_SUPPORTS_...`.** This is ggml
@@ -329,6 +343,7 @@ src/
 tools/cli/                    the vwedjat command: serve, bench, inspect, devices
 tests/                        scheduler, pipeline (threaded), model loading, WAV, metrics
 examples/monitoring/          Prometheus + Grafana with the vwedjat dashboard
+examples/vkong/               build, benchmark and serve on a rented GPU
 cmake/                        ggml, nlohmann_json, cpp-httplib
 ```
 
