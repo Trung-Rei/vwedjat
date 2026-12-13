@@ -11,6 +11,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 option(VWEDJAT_BUILD_TOOLS  "vwedjat: build tools/" ON)
 option(VWEDJAT_BUILD_SERVER "vwedjat: build the OpenAI-compatible server (vwedjat serve)" ON)
+option(VWEDJAT_HF_DOWNLOAD "vwedjat: --model downloads Hugging Face repos (needs OpenSSL 3)" ON)
 option(VWEDJAT_BUILD_TESTS  "vwedjat: build tests/" ON)
 
 # where ggml comes from, see cmake/ggml.cmake

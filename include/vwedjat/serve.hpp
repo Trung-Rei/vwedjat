@@ -7,8 +7,18 @@
 
 namespace vwedjat {
 
+// One model to serve, as the command line gives it.
+struct ServerModel {
+    std::string model;             // a local path or a Hugging Face repo "user/name"
+    std::string format;            // repo files: "gguf" or "safetensors"; empty when the repo has one kind
+    std::string quant;             // repo GGUF file, e.g. "q8_0"; empty when the repo has one GGUF
+    std::string served_model_name; // the id in the API; empty = model
+};
+
 struct ServerArgs {
-    std::vector<std::string> model_paths;       // one pipeline per model
+    std::vector<ServerModel> models;            // one pipeline per model
+    std::string              revision = "main"; // of the Hugging Face repos
+    std::string              download_dir;      // where repos are downloaded; empty = ~/.cache/vwedjat
     std::string              host      = "127.0.0.1";
     int                      port      = 8080;
     int                      n_threads = 16;    // HTTP threads; each open request holds one

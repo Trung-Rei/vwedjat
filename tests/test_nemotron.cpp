@@ -1,11 +1,20 @@
-// Nemotron ASR pieces that need no checkpoint (log-mel, detokenize), and with
-//   VWEDJAT_TEST_NEMOTRON=<official .gguf> VWEDJAT_TEST_NEMOTRON_WAV=<16 kHz mono WAV>
-// a transcription through the pipeline: two streams at once must agree, and with
-// VWEDJAT_TEST_NEMOTRON_TEXT=<expected transcript> match it exactly.
+// Nemotron ASR pieces that need no checkpoint (log-mel, detokenize), and with the
+// official checkpoints of https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b:
+//   VWEDJAT_TEST_NEMOTRON=<the .gguf>
+//   VWEDJAT_TEST_NEMOTRON_SAFETENSORS=<folder with model.safetensors, config.json,
+//                                      processor_config.json, tokenizer.json>
+//   VWEDJAT_TEST_NEMOTRON_WAV=<16 kHz mono WAV>
+// a transcription through the pipeline for each checkpoint given: two streams at once
+// must agree, and with VWEDJAT_TEST_NEMOTRON_TEXT=<expected transcript> match it
+// exactly. With both checkpoints: the computed positional encoding and mel filterbank
+// match the ones the GGUF stores, every weight matches across the formats, and so do
+// the transcripts.
 
 #include <vwedjat/vwedjat.hpp>
 
 #include "core/graph.hpp"
+#include "core/model_loader.hpp"
+#include "layers/mel.hpp"
 #include "models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.hpp"
 
 #ifdef VWEDJAT_TEST_HAS_WAV
@@ -134,13 +143,78 @@ static void test_detokenize() {
     CHECK(dec.detokenize(0, {1}) == "hello");
 }
 
-static void test_transcribe() {
-    const char * gguf = std::getenv("VWEDJAT_TEST_NEMOTRON");
-    const char * wav  = std::getenv("VWEDJAT_TEST_NEMOTRON_WAV");
-    if (!gguf || !wav) {
-        std::printf("skipped the transcription (set VWEDJAT_TEST_NEMOTRON and VWEDJAT_TEST_NEMOTRON_WAV)\n");
-        return;
+// max |a - b|
+static double max_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    CHECK(a.size() == b.size());
+    double worst = 0;
+    for (size_t i = 0; i < a.size(); ++i) worst = std::max(worst, double(std::fabs(a[i] - b[i])));
+    return worst;
+}
+
+// What both formats must agree on, without running the model.
+static void test_formats_agree(const char * gguf_path, const char * st_path) {
+    auto gguf = ModelLoader::open(gguf_path);
+    auto st   = ModelLoader::open(st_path);
+    st->rename(Format::Safetensors, hf_tensor_names());
+
+    // the positional encoding and mel filterbank NVIDIA's GGUF stores, against ours
+    const TensorInfo * pe_info = gguf->find_tensor("encoder.pos_enc.pe");
+    CHECK(pe_info);
+    const int64_t d = pe_info->shape[0], max_len = (pe_info->shape[1] + 1) / 2;
+    const std::vector<float> pe_file = gguf->read_host("encoder.pos_enc.pe", pe_info->shape);
+    const std::vector<float> pe      = rel_pos_encoding(d, max_len);
+    // float32 sin of position * frequency: near position 0, which a streaming window
+    // reaches, the two agree closely; the far rows differ by the rounding of large arguments
+    std::vector<float> near_file, near;
+    for (int64_t r = max_len - 1 - 256; r <= max_len - 1 + 256; ++r) {
+        near_file.insert(near_file.end(), pe_file.begin() + r * d, pe_file.begin() + (r + 1) * d);
+        near.insert(near.end(), pe.begin() + r * d, pe.begin() + (r + 1) * d);
     }
+    std::printf("nemotron: pe max diff %.2e (positions within 256: %.2e)\n", max_diff(pe, pe_file), max_diff(near, near_file));
+    CHECK(max_diff(near, near_file) < 1e-4); // the float32 ulp of a 256 argument is 1.5e-5
+    CHECK(max_diff(pe, pe_file) < 2e-3);
+
+    const TensorInfo * fb_info = gguf->find_tensor("preprocessor.fb");
+    CHECK(fb_info);
+    const std::vector<float> fb = layers::mel_filter_bank(fb_info->shape[0], fb_info->shape[1], 0.0, 8000.0, 16000.0,
+                                                          layers::MelNorm::Slaney, layers::MelScale::Slaney);
+    const double fb_diff = max_diff(fb, gguf->read_host("preprocessor.fb", fb_info->shape));
+    std::printf("nemotron: mel filterbank max diff %.2e\n", fb_diff);
+    CHECK(fb_diff < 1e-7);
+
+    // vocab and language prompts
+    CHECK(gguf->get_str_array({"asr.tokenizer.vocab", nullptr}) == st->get_str_array({nullptr, "tokenizer.json:model.vocab"}));
+    auto prompts_gguf = gguf->get_str_int_map({"asr.rnnt.prompt_dictionary", nullptr});
+    auto prompts_st   = st->get_str_int_map({nullptr, "processor_config.json:prompt_dictionary"});
+    std::sort(prompts_gguf.begin(), prompts_gguf.end());
+    std::sort(prompts_st.begin(), prompts_st.end());
+    std::printf("nemotron: %zu / %zu language prompts\n", prompts_gguf.size(), prompts_st.size());
+    for (const auto & entry : prompts_gguf) {
+        CHECK(std::find(prompts_st.begin(), prompts_st.end(), entry) != prompts_st.end());
+    }
+
+    // every weight: the GGUF's (Q8_0 / F16, dequantized) against the safetensors' (F32),
+    // under the GGUF name and shape, so the renaming and the shapes are checked too
+    size_t n = 0;
+    for (const TensorInfo & t : gguf->tensors()) {
+        if (t.name == "encoder.pos_enc.pe" || t.name == "preprocessor.fb") continue;
+        const std::vector<float> want = gguf->read_host(t.name, t.shape);
+        const std::vector<float> got  = st->read_host(t.name, t.shape);
+        double scale = 0;
+        for (float v : got) scale = std::max(scale, double(std::fabs(v)));
+        // Q8_0 rounds to 1/127 of each block's largest value
+        const double tol = t.type == GGML_TYPE_Q8_0 ? scale / 127.0 : t.type == GGML_TYPE_F16 ? scale * 1e-3 : 0.0;
+        const double diff = max_diff(want, got);
+        if (diff > tol + 1e-7) std::fprintf(stderr, "%s (%s): max diff %.3e > %.3e\n", t.name.c_str(), t.dtype.c_str(), diff, tol);
+        CHECK(diff <= tol + 1e-7);
+        ++n;
+    }
+    std::printf("nemotron: %zu weights match across GGUF and safetensors\n", n);
+    CHECK(n == st->tensors().size()); // and the safetensors has nothing else
+}
+
+// The transcript of `wav` through the pipeline, "" when skipped.
+static std::string transcribe(const char * model_path, const char * wav) {
 #ifdef VWEDJAT_TEST_HAS_WAV
     std::ifstream file(wav, std::ios::binary);
     CHECK(file);
@@ -150,7 +224,7 @@ static void test_transcribe() {
 
     LoadOptions opts;
     opts.device = "CPU";
-    const auto model = load_model(gguf, opts);
+    const auto model = load_model(model_path, opts);
     CHECK(audio.sample_rate == int(model->sample_rate()));
     PipelineRunner runner(*model);
     runner.start();
@@ -175,22 +249,44 @@ static void test_transcribe() {
             if (item.done) break;
         }
     }
-    std::printf("nemotron: %s\n", text[0].c_str());
+    std::printf("nemotron (%s): %s\n", model_path, text[0].c_str());
     CHECK(!text[0].empty());
     CHECK(text[0] == text[1]);
     if (const char * expected = std::getenv("VWEDJAT_TEST_NEMOTRON_TEXT")) {
         if (text[0] != expected) std::fprintf(stderr, "expected: %s\n", expected);
         CHECK(text[0] == expected);
     }
+    return text[0];
 #else
+    (void) model_path;
+    (void) wav;
     std::printf("skipped the transcription (built without the server's WAV reader)\n");
+    return "";
 #endif
+}
+
+static void test_checkpoints() {
+    const char * gguf = std::getenv("VWEDJAT_TEST_NEMOTRON");
+    const char * st   = std::getenv("VWEDJAT_TEST_NEMOTRON_SAFETENSORS");
+    const char * wav  = std::getenv("VWEDJAT_TEST_NEMOTRON_WAV");
+    if (gguf && st) {
+        test_formats_agree(gguf, st);
+    } else {
+        std::printf("skipped the format comparison (set VWEDJAT_TEST_NEMOTRON and VWEDJAT_TEST_NEMOTRON_SAFETENSORS)\n");
+    }
+    if (!wav || (!gguf && !st)) {
+        std::printf("skipped the transcription (set VWEDJAT_TEST_NEMOTRON_WAV and a checkpoint)\n");
+        return;
+    }
+    const std::string a = gguf ? transcribe(gguf, wav) : "";
+    const std::string b = st ? transcribe(st, wav) : "";
+    if (gguf && st) CHECK(a == b);
 }
 
 int main() {
     test_features();
     test_detokenize();
-    test_transcribe();
+    test_checkpoints();
     std::printf("test_nemotron: ok\n");
     return 0;
 }

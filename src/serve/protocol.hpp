@@ -39,8 +39,8 @@ struct SpeechToTextForm {
 };
 
 // GET /v1/models, GET /model_info
-nlohmann::json model_card(const Model & model);
-nlohmann::json model_info(const Model & model);
+nlohmann::json model_card(const std::string & name, const Model & model);
+nlohmann::json model_info(const std::string & name, const Model & model);
 
 // {"error": {"message", "type", "code"}}
 nlohmann::json error_response(const std::string & message, int status);

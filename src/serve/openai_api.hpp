@@ -25,6 +25,7 @@ namespace vwedjat::serve {
 
 // One served model: its pipeline and the client the routes call.
 struct ServedModel {
+    std::string                     name;  // --served-model-name: the id in the API
     std::unique_ptr<Model>          model;
     std::unique_ptr<PipelineRunner> runner;
     std::unique_ptr<Client>         client;

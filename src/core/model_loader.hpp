@@ -5,8 +5,11 @@
 //   - model_dir/ with config.json      hparams in config.json, tensors in *.safetensors
 //   - model.safetensors                config.json is read from the same folder
 //
-// Models read hparams through Key, which names the same value in both formats,
-// so each model has one loading path.
+// Models read hparams through Key, which names the same value in both formats, and
+// declare tensors by one set of names (the model's), so each model has one loading
+// path. A checkpoint that names its tensors differently is mapped with rename():
+//
+//     ml->rename(Format::Safetensors, {{R"(self_attn\.q_proj\.)", "self_attn.linear_q."}});
 //
 // Weights: the model declares every tensor it uses, with the shape its hparams imply,
 // then loads them all onto one device:
@@ -18,8 +21,10 @@
 //     weights_ = ml->load(device);
 //
 // Shapes are in ggml order (innermost first, see TensorInfo). -1 accepts any size,
-// for a dimension no hparam gives. The tensor's type is the file's: nothing is
-// converted. Everything is checked before any data is read: each required tensor
+// for a dimension no hparam gives. Dimensions of size 1 are not compared ({1, 1024,
+// 2048} in the file is {1024, 2048} declared: the same bytes), and the tensor takes
+// the declared shape. The tensor's type is the file's: nothing is converted.
+// Everything is checked before any data is read: each required tensor
 // exists, its shape and byte size match, and every tensor of the file is used,
 // read_host'ed or under an ignore_prefix. A tensor left over means the converter and
 // the model disagree, so it is an error.
@@ -43,7 +48,8 @@ enum class Format { GGUF, Safetensors };
 const char * to_string(Format format);
 
 // The same hparam as named in each format; nullptr = not available in that format.
-// Safetensors keys are dotted paths into config.json ("encoder.n_layers", "dims.0").
+// Safetensors keys are dotted paths into config.json ("encoder.n_layers", "dims.0"), or
+// into another JSON file of the model folder ("processor_config.json:feature_extractor.n_fft").
 struct Key {
     const char * gguf;
     const char * hf;
@@ -104,6 +110,9 @@ public:
     float       get_f32 (Key key) const;
     bool        get_bool(Key key) const;
     std::vector<std::string> get_str_array(Key key) const;
+    // A string -> integer map: a JSON object of integers; in GGUF, which has no map
+    // type, an array of "key:value" strings. GGUF keeps the file order, JSON sorts by key.
+    std::vector<std::pair<std::string, int64_t>> get_str_int_map(Key key) const;
 
     // fallback when missing; still throw on the wrong type
     std::string get_str (Key key, const std::string & fallback) const;
@@ -111,8 +120,17 @@ public:
     float       get_f32 (Key key, float fallback) const;
     bool        get_bool(Key key, bool fallback) const;
 
-    // nullptr when the checkpoint has no tensor of that name
+    // nullptr when the checkpoint has no tensor of that name (the file's name, not renamed)
     const TensorInfo * find_tensor(const std::string & name) const;
+
+    // Regex replacements (ECMAScript, applied in order to each tensor name) from the
+    // names a checkpoint of `format` uses to the names the model declares. Call before
+    // declaring any tensor; a call for the other format does nothing.
+    struct NameRule {
+        const char * pattern;
+        const char * replacement; // $1, $2, ... for the groups of pattern
+    };
+    void rename(Format format, const std::vector<NameRule> & rules);
 
     // Declare a tensor; no data is read yet. The pointer stays valid in the Weights
     // that load() returns. Throws std::runtime_error when missing or mismatched.
@@ -123,7 +141,12 @@ public:
     // converted to float. Counts as used.
     std::vector<float> read_host(const std::string & name, const std::vector<int64_t> & shape);
 
-    // File tensors starting with `prefix` are not needed by the model.
+    // A tensor the model computes instead of reading, e.g. a positional encoding a
+    // checkpoint may not store. F32, `data` in ggml order; it goes in the same buffer
+    // as the file tensors. A file tensor of the same name must be ignored.
+    ggml_tensor * computed(const std::string & name, const std::vector<int64_t> & shape, std::vector<float> data);
+
+    // File tensors starting with `prefix` (as renamed) are not needed by the model.
     void ignore_prefix(const std::string & prefix);
 
     // Check that every file tensor is accounted for, allocate one buffer on `device`,
@@ -137,6 +160,7 @@ protected:
     virtual std::optional<float>       find_f32 (const std::string & key) const = 0;
     virtual std::optional<bool>        find_bool(const std::string & key) const = 0;
     virtual std::optional<std::vector<std::string>> find_str_array(const std::string & key) const = 0;
+    virtual std::optional<std::vector<std::pair<std::string, int64_t>>> find_str_int_map(const std::string & key) const = 0;
 
 private:
     const char * name_of(Key key) const { return format() == Format::GGUF ? key.gguf : key.hf; }
@@ -145,12 +169,16 @@ private:
     void               prepare();
     const TensorInfo & check(const std::string & name, const std::vector<int64_t> & shape);
     std::string        where(const std::string & name) const; // "<file>: tensor '<name>'"
+    ggml_tensor *      new_tensor(const std::string & name, ggml_type type, const std::vector<int64_t> & shape);
 
+    std::vector<std::pair<std::string, std::string>> rules_;       // rename(): pattern, replacement
     ggml_context *                                 ctx_ = nullptr; // tensor descriptors, until load()
-    std::unordered_map<std::string, size_t>        index_;         // name -> tensors() index
+    std::vector<std::string>                       names_;         // tensors() names, renamed
+    std::unordered_map<std::string, size_t>        index_;         // renamed name -> tensors() index
     std::vector<bool>                              used_;
     std::vector<std::string>                       ignored_;
     std::vector<std::pair<ggml_tensor *, size_t>>  declared_;      // tensor, tensors() index
+    std::vector<std::pair<ggml_tensor *, std::vector<float>>> computed_;
     bool                                           loaded_ = false;
 };
 

@@ -7,7 +7,7 @@ many streams at once, with Prometheus metrics built in.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ```sh
-vwedjat serve -m nemotron-3.5-asr-streaming-0.6b.q8_0.gguf --port 8080
+vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --format gguf --port 8080
 curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav
 ```
 
@@ -15,7 +15,7 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav
 
 | Model | Task | Checkpoint |
 |---|---|---|
-| [Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | speech recognition, streaming, multilingual | `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` (742 MB) |
+| [Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | speech recognition, streaming, multilingual | `--format gguf` (Q8_0, 742 MB) or `--format safetensors` (F32, 2.5 GB) |
 | CosyVoice3 | text to speech | in progress |
 
 Devices: **CPU**, **CUDA** (NVIDIA) and **Metal** (Apple).
@@ -26,10 +26,7 @@ Devices: **CPU**, **CUDA** (NVIDIA) and **Metal** (Apple).
 git clone https://github.com/dotieuthien/vwedjat && cd vwedjat
 cmake --preset cpu-release && cmake --build --preset cpu-release   # or cuda-release, metal-release
 
-mkdir -p models && curl -L -o models/nemotron.gguf \
-  https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/resolve/main/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf
-
-build/cpu-release/bin/vwedjat transcribe -m models/nemotron.gguf speech.wav
+build/cpu-release/bin/vwedjat transcribe --model nvidia/nemotron-3.5-asr-streaming-0.6b --format gguf speech.wav
 ```
 
 `speech.wav` is a 16 kHz WAV file (16-bit PCM or float; stereo is mixed down).
@@ -61,14 +58,25 @@ Binaries go to `build/<preset>/bin/`.
 
 ```sh
 vwedjat devices                              # CPU, CUDA0, Metal, ...
-vwedjat transcribe -m MODEL [--device D] speech.wav
-vwedjat serve -m MODEL [--device D] [--host 0.0.0.0] [--port 8080] [--enable-metrics]
-vwedjat bench -m MODEL [--device D] [--streams N] [--realtime] speech.wav
-vwedjat inspect MODEL                        # hparams and pipeline, without loading weights
+vwedjat transcribe --model M [--device D] speech.wav
+vwedjat serve --model M [--device D] [--host 0.0.0.0] [--port 8080] [--enable-metrics]
+vwedjat bench --model M [--device D] [--streams N] [--realtime] speech.wav
+vwedjat inspect --model M                    # hparams and pipeline, without loading weights
 ```
 
-`--device` defaults to the first GPU, else the CPU. `-m` can be repeated in `serve` to
-serve several models.
+`M` is a local `.gguf` file, a model folder (`config.json` + `*.safetensors`), or a Hugging
+Face repo, downloaded once to `~/.cache/vwedjat` (`HF_TOKEN` for private repos). When a repo
+has more than one choice, pick it; the error lists what the repo has:
+
+```sh
+--model nvidia/nemotron-3.5-asr-streaming-0.6b --format gguf    # repo has GGUF and safetensors
+--model user/model-GGUF --quant Q4_K_M                           # repo has several GGUF files
+--model dotieuthien/zipformer-streaming-en                       # one choice: nothing to add
+```
+
+`--device` defaults to the first GPU, else the CPU. `--model` can be repeated in `serve` to
+serve several models; `--format`, `--quant` and `--served-model-name` apply to the
+`--model` before them.
 
 ### Server
 
@@ -96,8 +104,8 @@ print(client.audio.transcriptions.create(model="nemotron-3.5-asr-streaming", fil
 ### Benchmark
 
 ```sh
-vwedjat bench -m models/nemotron.gguf --device CUDA0 speech.wav                        # real-time factor
-vwedjat bench -m models/nemotron.gguf --device CUDA0 --streams 8 --realtime speech.wav # latency of 8 live streams
+vwedjat bench --model models/nemotron.gguf --device CUDA0 speech.wav                        # real-time factor
+vwedjat bench --model models/nemotron.gguf --device CUDA0 --streams 8 --realtime speech.wav # latency of 8 live streams
 ```
 
 `bench` prints the real-time factor, the time to the first and the final text (p50, p95),
@@ -107,7 +115,7 @@ and the time of each stage and model step. `--trace out.json` writes a trace for
 ### Monitoring
 
 ```sh
-vwedjat serve -m models/nemotron.gguf --enable-metrics --port 8080
+vwedjat serve --model models/nemotron.gguf --enable-metrics --port 8080
 cd examples/monitoring && docker compose up -d     # Grafana at http://localhost:3000
 ```
 

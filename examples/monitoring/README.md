@@ -8,7 +8,7 @@ the model's own steps (spans).
 ## Run
 
 ```sh
-vwedjat serve -m model.gguf --enable-metrics --port 8080
+vwedjat serve --model model.gguf --enable-metrics --port 8080
 docker compose up -d
 ```
 

@@ -8,6 +8,8 @@
 
 #include <vwedjat/model_runner.hpp>
 
+#include "core/model_loader.hpp"
+
 #include <ggml-backend.h>
 #include <ggml.h>
 
@@ -20,9 +22,11 @@
 namespace vwedjat {
 
 class GraphRunner;
-class ModelLoader;
 
 namespace nemotron_3_5_asr_streaming {
+
+// transformers' tensor names -> the GGUF (NeMo) names the model declares
+const std::vector<ModelLoader::NameRule> & hf_tensor_names();
 
 struct Params {
     // audio front end
@@ -94,6 +98,11 @@ struct ConformerLayer {
     ggml_tensor * out_norm_w, * out_norm_b;
 };
 
+// Relative positional encoding, as transformers computes it (no checkpoint needs to store
+// it): row r is position max_len - 1 - r, interleaved sin / cos of position * 10000^(-2i/d).
+// ggml shape {d, 2 * max_len - 1}.
+std::vector<float> rel_pos_encoding(int64_t d, int64_t max_len);
+
 struct EncoderWeights {
     ggml_tensor * sub_conv_w[5] = {}, * sub_conv_b[5] = {};           // pre_encode.conv.{0,2,3,5,6}
     ggml_tensor * sub_out_w = nullptr, * sub_out_b = nullptr;
@@ -123,7 +132,7 @@ struct Shared {
     DecoderWeights                 dec;
     std::vector<float>             mel_fb;     // [n_fft / 2 + 1, n_mels], on the CPU
     std::vector<std::string>       vocab;      // SentencePiece pieces, without blank
-    std::map<std::string, int32_t> prompt_ids; // "en-US" -> prompt id, from "lang:id" entries
+    std::map<std::string, int32_t> prompt_ids; // "en-US" -> prompt id; ids have aliases
 };
 
 // Log-mel spectrogram on the CPU, as NeMo's FilterbankFeatures without normalization:

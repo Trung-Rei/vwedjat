@@ -36,13 +36,14 @@ std::string sse(const json & event) {
     return "data: " + event.dump() + "\n\n";
 }
 
-// The model named in the request when it serves this task, otherwise the first
-// one that does, so clients sending "whisper-1" or "tts-1" still work.
+// The model named in the request (by its served name or its architecture) when it
+// serves this task, otherwise the first one that does, so clients sending
+// "whisper-1" or "tts-1" still work.
 Client * pick(std::vector<ServedModel> & models, Task task, const std::string & name) {
     Client * first = nullptr;
     for (auto & m : models) {
         if (m.model->task() != task) continue;
-        if (name == m.model->arch()) return m.client.get();
+        if (name == m.name || name == m.model->arch()) return m.client.get();
         if (!first) first = m.client.get();
     }
     return first;
@@ -218,12 +219,12 @@ void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool e
     });
     app.Get("/v1/models", [&models](const httplib::Request &, httplib::Response & res) {
         json data = json::array();
-        for (const auto & m : models) data.push_back(model_card(*m.model));
+        for (const auto & m : models) data.push_back(model_card(m.name, *m.model));
         send_json(res, {{"object", "list"}, {"data", data}});
     });
     app.Get("/model_info", [&models](const httplib::Request &, httplib::Response & res) {
         json data = json::array();
-        for (const auto & m : models) data.push_back(model_info(*m.model));
+        for (const auto & m : models) data.push_back(model_info(m.name, *m.model));
         send_json(res, {{"models", data}});
     });
     app.Post("/v1/audio/transcriptions", [&models](const httplib::Request & req, httplib::Response & res) {

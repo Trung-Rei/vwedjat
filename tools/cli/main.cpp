@@ -1,11 +1,15 @@
-// vwedjat: command line (sglang_omni/cli/).
+// vwedjat: command line (sglang_omni/cli/). Options are long only, named as in vLLM / sglang.
 //
-//   vwedjat serve -m MODEL [-m MODEL ...] [--device D] [--host H] [--port P] [--threads N]
-//                 [--enable-metrics] [--trace FILE]
-//   vwedjat bench -m MODEL [--device D] [--streams N] [--rounds R] [--realtime] [--trace FILE] (AUDIO.wav | --text T)
-//   vwedjat transcribe -m MODEL [--device D] AUDIO.wav
-//   vwedjat inspect MODEL
+//   vwedjat serve --model M [--format F] [--quant Q] [--served-model-name N] [--model M ...]
+//                 [--device D] [--host H] [--port P] [--threads N] [--enable-metrics] [--trace FILE]
+//   vwedjat transcribe --model M [--format F] [--quant Q] [--device D] AUDIO.wav
+//   vwedjat bench --model M [--format F] [--quant Q] [--device D] [--streams N] [--rounds R]
+//                 [--realtime] (AUDIO.wav | --text T)
+//   vwedjat inspect --model M [--format F] [--quant Q]
 //   vwedjat devices
+//
+// M is a local .gguf file or model folder, or a Hugging Face repo "user/name"; --format,
+// --quant, --revision and --download-dir apply to repos.
 
 #include <vwedjat/vwedjat.hpp>
 
@@ -13,6 +17,7 @@
 #include <vwedjat/serve.hpp>
 
 #include "serve/audio.hpp"
+#include "serve/model_source.hpp"
 
 namespace vwedjat {
 int bench(int argc, char ** argv); // bench.cpp
@@ -35,7 +40,9 @@ static int usage(FILE * out, int code) {
         "usage: vwedjat <command> [options]\n"
         "\n"
         "commands:\n"
-        "  serve -m MODEL [-m MODEL ...]   OpenAI-compatible server\n"
+        "  serve                            OpenAI-compatible server\n"
+        "        --model M                  model to serve; repeat it to serve several\n"
+        "        --served-model-name NAME   its id in the API (default: M)\n"
         "        --device NAME              device for the weights, from `vwedjat devices`\n"
         "                                   (default: the first GPU, else the CPU)\n"
         "        --host HOST                address to listen on (default 127.0.0.1)\n"
@@ -43,20 +50,28 @@ static int usage(FILE * out, int code) {
         "        --threads N                HTTP threads = concurrent requests (default 16)\n"
         "        --enable-metrics           Prometheus metrics at GET /metrics\n"
         "        --trace FILE               Chrome trace of stage batches and model steps (ui.perfetto.dev)\n"
-        "  bench -m MODEL (AUDIO.wav | --text TEXT)\n"
+        "  transcribe --model M AUDIO.wav\n"
+        "                                   stream a WAV file (at the model's rate) through an ASR model\n"
+        "  bench --model M (AUDIO.wav | --text TEXT)\n"
         "                                   latency and throughput, client side and per stage / model step\n"
-        "        --device NAME              as for serve\n"
         "        --streams N                requests at once per round (default 1)\n"
         "        --rounds R                 measured rounds (default 3), after one warm-up round\n"
         "        --realtime                 ASR: feed the audio at its pace (default: as fast as possible)\n"
         "        --no-warmup                measure the first round too\n"
         "        --trace FILE               Chrome trace of the measured rounds\n"
-        "  transcribe -m MODEL AUDIO.wav    stream a WAV file (at the model's rate) through an ASR model\n"
-        "        --device NAME              as for serve\n"
-        "  inspect MODEL                    model, hparams and pipeline of a checkpoint (no weights read)\n"
+        "  inspect --model M                model, hparams and pipeline of a checkpoint (no weights read)\n"
         "  devices                          ggml devices of this build\n"
         "\n"
-        "MODEL is a .gguf file, a .safetensors file or a model folder with config.json.\n");
+        "every command that loads a model also takes:\n"
+        "        --format F                 gguf or safetensors, when the repo has both\n"
+        "        --quant Q                  GGUF file of the repo (e.g. q8_0), when it has several\n"
+        "        --revision REV             branch, tag or commit of a Hugging Face repo (default main)\n"
+        "        --download-dir DIR         where repos are downloaded (default ~/.cache/vwedjat)\n"
+        "        --device NAME              (not inspect)\n"
+        "\n"
+        "M is a local .gguf file, a model folder (config.json + *.safetensors), or a Hugging Face\n"
+        "repo user/name. When the repo has more than one choice and --format / --quant does not\n"
+        "pick one, the error lists them. HF_TOKEN is used for private repos.\n");
     return code;
 }
 
@@ -68,7 +83,29 @@ static int devices() {
     return 0;
 }
 
-static int inspect(const std::string & path) {
+static int inspect(int argc, char ** argv) {
+    std::string source, format, quant, revision = "main", download_dir;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
+            return argv[++i];
+        };
+        if (a == "--model")              source = value();
+        else if (a == "--format")        format = value();
+        else if (a == "--quant")         quant = value();
+        else if (a == "--revision")      revision = value();
+        else if (a == "--download-dir")  download_dir = value();
+        else throw std::invalid_argument("unknown option " + a);
+    }
+    if (source.empty()) throw std::invalid_argument("inspect needs --model");
+#ifdef VWEDJAT_HAS_SERVER
+    const std::string path = serve::resolve_model_path({source, format, quant}, revision, download_dir);
+#else
+    // Hugging Face downloads live in the server library
+    if (!format.empty() || !quant.empty()) throw std::invalid_argument("--format and --quant need the server build");
+    const std::string & path = source;
+#endif
     LoadOptions opts;
     opts.weights = false;
     const auto model = load_model(path, opts);
@@ -93,7 +130,17 @@ static int serve(int argc, char ** argv) {
             if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
             return argv[++i];
         };
-        if (a == "-m" || a == "--model") args.model_paths.push_back(value());
+        // --format, --quant and --served-model-name belong to the --model before them
+        auto last = [&]() -> ServerModel & {
+            if (args.models.empty()) throw std::invalid_argument(a + " comes after its --model");
+            return args.models.back();
+        };
+        if (a == "--model")                   args.models.push_back({value(), "", "", ""});
+        else if (a == "--format")             last().format = value();
+        else if (a == "--quant")              last().quant = value();
+        else if (a == "--served-model-name")  last().served_model_name = value();
+        else if (a == "--revision")      args.revision = value();
+        else if (a == "--download-dir")  args.download_dir = value();
         else if (a == "--device")        args.device = value();
         else if (a == "--host")          args.host = value();
         else if (a == "--port")          args.port = std::stoi(value());
@@ -107,20 +154,25 @@ static int serve(int argc, char ** argv) {
 
 // Feeds the file in 160 ms pieces, as a live client would, and prints the text as it comes.
 static int transcribe(int argc, char ** argv) {
-    std::string model_path, device, wav_path;
+    serve::ModelSource src;
+    std::string device, wav_path, revision = "main", download_dir;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string {
             if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
             return argv[++i];
         };
-        if (a == "-m" || a == "--model") model_path = value();
+        if (a == "--model")              src.model = value();
+        else if (a == "--format")        src.format = value();
+        else if (a == "--quant")         src.quant = value();
         else if (a == "--device")        device = value();
+        else if (a == "--revision")      revision = value();
+        else if (a == "--download-dir")  download_dir = value();
         else if (!a.empty() && a[0] == '-') throw std::invalid_argument("unknown option " + a);
         else if (wav_path.empty())       wav_path = a;
         else throw std::invalid_argument("more than one audio file");
     }
-    if (model_path.empty() || wav_path.empty()) throw std::invalid_argument("transcribe needs -m MODEL and AUDIO.wav");
+    if (src.model.empty() || wav_path.empty()) throw std::invalid_argument("transcribe needs --model and AUDIO.wav");
 
     std::ifstream file(wav_path, std::ios::binary);
     if (!file) throw std::runtime_error("cannot open " + wav_path);
@@ -130,8 +182,8 @@ static int transcribe(int argc, char ** argv) {
 
     LoadOptions opts;
     opts.device = device;
-    const auto model = load_model(model_path, opts);
-    if (model->task() != Task::ASR) throw std::runtime_error(model_path + " is not an ASR model");
+    const auto model = load_model(serve::resolve_model_path(src, revision, download_dir), opts);
+    if (model->task() != Task::ASR) throw std::runtime_error(src.model + " is not an ASR model");
     if (uint32_t(audio.sample_rate) != model->sample_rate()) {
         throw std::runtime_error(wav_path + " is " + std::to_string(audio.sample_rate) + " Hz, the model takes " +
                                  std::to_string(model->sample_rate()) + " Hz");
@@ -165,9 +217,9 @@ int main(int argc, char ** argv) {
     const std::string cmd = argc > 1 ? argv[1] : "";
     try {
         if (cmd == "devices" && argc == 2) return devices();
-        if (cmd == "inspect" && argc == 3) return inspect(argv[2]);
+        if (cmd == "inspect") return inspect(argc, argv);
 #ifdef VWEDJAT_HAS_SERVER
-        if (cmd == "serve") return serve(argc, argv);
+        if (cmd == "serve") return ::serve(argc, argv); // not the vwedjat::serve namespace
         if (cmd == "bench") return bench(argc, argv);
         if (cmd == "transcribe") return transcribe(argc, argv);
 #else

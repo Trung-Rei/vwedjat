@@ -6,6 +6,8 @@ add_library(vwedjat STATIC
     core/gguf_loader.cpp
     core/safetensors_loader.cpp
 
+    layers/mel.cpp
+
     scheduling/scheduler.cpp
     scheduling/simple_scheduler.cpp
     scheduling/session_scheduler.cpp
@@ -52,6 +54,7 @@ if (VWEDJAT_BUILD_SERVER)
         serve/openapi.cpp
         serve/protocol.cpp
         serve/audio.cpp
+        serve/model_source.cpp
     )
     target_include_directories(vwedjat_serve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(vwedjat_serve
@@ -59,5 +62,28 @@ if (VWEDJAT_BUILD_SERVER)
         PRIVATE httplib::httplib nlohmann_json::nlohmann_json)
     if (NOT MSVC)
         target_compile_options(vwedjat_serve PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    # --model user/name downloads from Hugging Face over HTTPS
+    if (VWEDJAT_HF_DOWNLOAD)
+        if (APPLE AND NOT OPENSSL_ROOT_DIR)
+            foreach (prefix /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3)
+                if (EXISTS "${prefix}")
+                    set(OPENSSL_ROOT_DIR "${prefix}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+        find_package(OpenSSL 3 QUIET)
+    endif()
+    if (OpenSSL_FOUND)
+        message(STATUS "vwedjat: Hugging Face downloads (OpenSSL ${OPENSSL_VERSION})")
+        target_compile_definitions(vwedjat_serve PRIVATE VWEDJAT_HAS_HF CPPHTTPLIB_OPENSSL_SUPPORT)
+        target_link_libraries(vwedjat_serve PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        if (APPLE) # httplib reads the CA certificates from the keychain
+            target_link_libraries(vwedjat_serve PRIVATE "-framework CoreFoundation" "-framework Security")
+        endif()
+    else()
+        message(STATUS "vwedjat: no OpenSSL 3, --model takes local paths only")
     endif()
 endif()

@@ -21,7 +21,7 @@ json error_responses() {
 json model_ids(const std::vector<ServedModel> & models, Task task) {
     json ids = json::array();
     for (const auto & m : models) {
-        if (m.model->task() == task) ids.push_back(m.model->arch());
+        if (m.model->task() == task) ids.push_back(m.name);
     }
     return ids;
 }
@@ -46,7 +46,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
             {"required", {"file"}},
             {"properties", {
                 {"file", {{"type", "string"}, {"format", "binary"}, {"description", "WAV, 16-bit PCM or 32-bit float"}}},
-                {"model", {{"type", "string"}, {"description", "A served ASR model; other names go to the first one"},
+                {"model", {{"type", "string"}, {"description", "A served ASR model (its served name or architecture); other names go to the first one"},
                            {"example", asr_models.empty() ? json("whisper-1") : asr_models[0]}}},
                 {"language", {{"type", "string"}, {"example", "auto"}, {"description", "Not used yet: the model detects the language"}}},
                 {"response_format", {{"type", "string"}, {"enum", {"json", "text"}}, {"default", "json"}}},
