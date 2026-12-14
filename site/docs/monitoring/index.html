@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Metrics and tracing · vwedjat</title>
+  <meta name="description" content="Prometheus metrics, the Grafana dashboard and Chrome traces.">
+  <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Oswald:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../assets/site.js"></script>
+</head>
+<body data-root="../../" data-doc="monitoring">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>Metrics and tracing</h1>
+      <p class="lead">The runtime always records Prometheus metrics; <code>--enable-metrics</code> serves them at <code>/metrics</code>.</p>
+      <pre><code class="language-bash">vwedjat serve --model models/nemotron.gguf --enable-metrics --port 8080
+cd examples/monitoring &amp;&amp; docker compose up -d  # Grafana at http://localhost:3000</code></pre>
+
+      <h2>Metrics</h2>
+      <p>Names start with <code>vwedjat_</code> and carry a <code>model</code> label, plus <code>stage</code> (and <code>span</code>) where they apply.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Metric</th><th>Type</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>vwedjat_num_requests_total</code>, <code>…_failed_…</code>, <code>…_aborted_…</code></td><td>counter</td><td>Requests</td></tr>
+          <tr><td><code>vwedjat_num_active_requests</code></td><td>gauge</td><td>Requests in the pipeline</td></tr>
+          <tr><td><code>vwedjat_time_to_first_output_seconds</code></td><td>histogram</td><td>Submit to the first output</td></tr>
+          <tr><td><code>vwedjat_final_latency_seconds</code></td><td>histogram</td><td>End of the input to the last output</td></tr>
+          <tr><td><code>vwedjat_e2e_request_latency_seconds</code></td><td>histogram</td><td>Submit to the last output</td></tr>
+          <tr><td><code>vwedjat_audio_input_seconds_total</code>, <code>…_output_…</code></td><td>counter</td><td>Work done; the rate is the throughput in x real time</td></tr>
+          <tr><td><code>vwedjat_stage_batch_latency_seconds</code>, <code>vwedjat_stage_batch_size</code></td><td>histogram</td><td>One batch of a stage</td></tr>
+          <tr><td><code>vwedjat_stage_busy_seconds_total</code></td><td>counter</td><td>Its rate is the stage's busy fraction</td></tr>
+          <tr><td><code>vwedjat_stage_running_reqs</code>, <code>…_queue_reqs</code>, <code>…_max_slots</code></td><td>gauge</td><td>Requests holding or waiting for a slot</td></tr>
+          <tr><td><code>vwedjat_model_span_seconds</code></td><td>histogram</td><td>A step of the model code (<code>span</code> label)</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2>Tracing</h2>
+      <p><code>vwedjat bench --trace out.json</code> and <code>vwedjat serve --trace out.json</code> write a Chrome trace of every
+        stage batch and model step. Open it in <a href="https://ui.perfetto.dev">Perfetto</a>.</p>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

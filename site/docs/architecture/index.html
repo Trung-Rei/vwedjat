@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Architecture · vwedjat</title>
+  <meta name="description" content="How a request flows through vwedjat.">
+  <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Oswald:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../assets/site.js"></script>
+</head>
+<body data-root="../../" data-doc="architecture">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>Architecture</h1>
+      <p class="lead">The runtime follows <a href="https://github.com/sgl-project/sglang-omni">sglang-omni</a>'s roles, in one process with one thread per stage.</p>
+      <div class="figure-wide">
+        <img class="only-light" src="../../images/overview-light.svg" alt="vwedjat architecture: clients call vwedjat serve; for each model a Coordinator sends requests through its stages; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs.">
+        <img class="only-dark" src="../../images/overview-dark.svg" alt="vwedjat architecture: clients call vwedjat serve; for each model a Coordinator sends requests through its stages; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs.">
+      </div>
+
+      <h2>Roles</h2>
+      <ul>
+        <li><strong><code>vwedjat serve</code></strong> takes the HTTP, SSE and WebSocket requests and picks the model by name.</li>
+        <li><strong>Coordinator</strong>, one per model: request ids and state, input to the first stage, output back to the server, aborts. It does not batch.</li>
+        <li><strong>Stages</strong>, one thread each: the <strong>Scheduler</strong> keeps the requests (slots, input, phases), the
+          <strong>BatchPolicy</strong> picks which run together, and the <strong>ModelRunner</strong> runs them as ggml graphs.</li>
+      </ul>
+
+      <h2>The stage loop</h2>
+      <pre><code class="language-cpp">while (running) {
+    messages = inbox.get_all(block = idle)     // sleeps only when there is nothing to do
+    process_input_requests(messages)           // new requests, input chunks, aborts
+    if (scheduler.next_batch(batch)) {         // asks the stage&#x27;s BatchPolicy
+        outputs = model_runner.run_batch(batch, inputs)
+        route(outputs)                         // next stage&#x27;s inbox, or the Coordinator
+        scheduler.commit(batch)
+    }
+}</code></pre>
+
+      <h2>Batch policies</h2>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Kind</th><th>Used for</th><th>What it picks</th></tr></thead>
+        <tbody>
+          <tr><td><code>Simple</code></td><td>Preprocessing, one-shot encoders</td><td>Whole closed requests, in arrival order</td></tr>
+          <tr><td><code>Session</code></td><td>Streaming ASR</td><td>One fixed chunk per session per step, round-robin</td></tr>
+          <tr><td><code>Omni</code></td><td>Autoregressive LLMs</td><td>Decode tokens first, then chunked prefill</td></tr>
+          <tr><td><code>StreamingVocoder</code></td><td>Tokens to audio</td><td>A small first chunk for low latency, bigger ones after</td></tr>
+        </tbody>
+      </table></div>
+      <p>A model can bring its own policy for a stage. The <a href="https://github.com/dotieuthien/vwedjat/blob/main/docs/development.md">developer guide</a>
+        has the code layout, the metrics, and how to add a model or a batch policy.</p>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

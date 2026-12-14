@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Introduction · vwedjat</title>
+  <meta name="description" content="What vwedjat is and where to start.">
+  <link rel="icon" href="../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Oswald:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../assets/site.js"></script>
+</head>
+<body data-root="../" data-doc="intro">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>Introduction</h1>
+      <p class="lead">vwedjat is an inference engine for speech models built on <a href="https://github.com/ggml-org/ggml">ggml</a>.
+  It aims to be light, fast and high in throughput: one C++ binary that runs on a laptop for a personal app, or
+  behind an OpenAI-compatible server for a service with many users, on CPU, NVIDIA GPUs and Apple GPUs.</p>
+
+      <h2>What it does</h2>
+      <ul>
+        <li><strong>One binary, three devices.</strong> CPU, CUDA and Metal through ggml. No Python at runtime.</li>
+        <li><strong>Checkpoints as they are published.</strong> A <code>.gguf</code> file, a <code>config.json</code> +
+          safetensors folder, or a Hugging Face repo, downloaded once and cached.</li>
+        <li><strong>An OpenAI-compatible server.</strong> <code>/v1/audio/transcriptions</code> (with streaming),
+          live transcription over <code>/v1/realtime</code>, <code>/v1/audio/speech</code>, a web UI, Swagger docs.</li>
+        <li><strong>Many streams at once.</strong> Each model is a pipeline of stages, each with its own scheduler
+          and batch policy, so requests batch per stage and the stages run side by side.</li>
+        <li><strong>Measured.</strong> Prometheus metrics, a Chrome trace of every batch and model step, and a
+          load client for accuracy and capacity on public test sets.</li>
+      </ul>
+
+      <h2>Where to start</h2>
+      <div class="cards">
+        <a class="card feature" href="installation/"><h3>Installation</h3><p>Build for CPU, CUDA or Metal with one CMake preset.</p></a>
+        <a class="card feature" href="quickstart/"><h3>Quick start</h3><p>Transcribe a file, start the server, call it from curl or the OpenAI SDK.</p></a>
+        <a class="card feature" href="server/"><h3>Server API</h3><p>Every endpoint, with requests and responses.</p></a>
+        <a class="card feature" href="architecture/"><h3>Architecture</h3><p>Coordinator, stages, schedulers and batch policies.</p></a>
+      </div>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

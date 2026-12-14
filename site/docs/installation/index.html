@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Installation · vwedjat</title>
+  <meta name="description" content="Build vwedjat for CPU, CUDA or Metal.">
+  <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Oswald:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../assets/site.js"></script>
+</head>
+<body data-root="../../" data-doc="installation">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>Installation</h1>
+      <p class="lead">vwedjat builds from source with CMake. ggml and the other dependencies are fetched on the first configure.</p>
+
+      <h2>Requirements</h2>
+      <ul>
+        <li>CMake 3.21 or newer and a C++17 compiler (GCC, Clang or MSVC).</li>
+        <li>For NVIDIA GPUs: the CUDA toolkit.</li>
+        <li>For model downloads from Hugging Face: OpenSSL 3.</li>
+      </ul>
+
+      <h2>Build</h2>
+      <pre><code class="language-bash">git clone https://github.com/dotieuthien/vwedjat &amp;&amp; cd vwedjat
+cmake --preset cpu-release &amp;&amp; cmake --build --preset cpu-release</code></pre>
+      <p>Pick the preset for your device:</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Preset</th><th>Device</th></tr></thead>
+        <tbody>
+          <tr><td><code>cpu-release</code></td><td>CPU (Accelerate on macOS)</td></tr>
+          <tr><td><code>cuda-release</code></td><td>NVIDIA GPU; add <code>-DCMAKE_CUDA_ARCHITECTURES=89</code> (your GPU) or <code>=native</code></td></tr>
+          <tr><td><code>metal-release</code></td><td>Apple GPU</td></tr>
+          <tr><td><code>cpu-debug</code></td><td>CPU, for development</td></tr>
+        </tbody>
+      </table></div>
+      <pre><code class="language-bash">cmake --preset cuda-release -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build --preset cuda-release
+ctest --preset cuda-release</code></pre>
+      <p>Binaries go to <code>build/&lt;preset&gt;/bin/</code>. Check which devices the build sees:</p>
+      <pre><code class="language-bash">build/cuda-release/bin/vwedjat devices  # CPU, CUDA0, Metal, ...</code></pre>
+
+      <h2>Troubleshooting</h2>
+      <ul>
+        <li>Configure hangs at <code>Performing Test GGML_MACHINE_SUPPORTS_...</code>: add <code>-DGGML_NATIVE=OFF</code>.</li>
+        <li>Offline or behind a proxy: clone ggml once and pass <code>-DVWEDJAT_GGML_SOURCE_DIR=&lt;path&gt;</code>.</li>
+        <li>Private Hugging Face repos: set <code>HF_TOKEN</code>.</li>
+      </ul>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>
