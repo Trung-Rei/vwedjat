@@ -87,6 +87,39 @@ int main(int argc, char ** argv) {
     })";
     check_nemotron(*load_model(nemotron_st, header_only));
 
+    // Zipformer2, safetensors with the config.json of tools/convert/zipformer_to_safetensors.py:
+    // encoder.causal picks the streaming or the offline model
+    auto zipformer_config = [](bool causal) {
+        return std::string(R"({
+            "architecture": "zipformer2-transducer", "sample_rate": 16000,
+            "fbank": {"num_mel_bins": 80},
+            "encoder": {"num_encoder_layers": [2, 2, 3, 4, 3, 2], "downsampling_factor": [1, 2, 4, 8, 4, 2],
+                        "feedforward_dim": [512, 768, 1024, 1536, 1024, 768], "num_heads": [4, 4, 4, 8, 4, 4],
+                        "encoder_dim": [192, 256, 384, 512, 384, 256], "cnn_module_kernel": [31, 31, 15, 15, 15, 31],
+                        "query_head_dim": 32, "value_head_dim": 12, "pos_head_dim": 4, "pos_dim": 48,
+                        "output_downsampling_factor": 2, )") +
+               (causal ? R"("causal": true, "chunk_size": 16, "left_context_frames": 128)" : R"("causal": false)") + R"(},
+            "decoder": {"vocab_size": 500, "decoder_dim": 512, "context_size": 2, "blank_id": 0},
+            "joiner": {"joiner_dim": 512}
+        })";
+    };
+    auto check_zipformer = [](const Model & m, const char * arch, SchedulerKind kind) {
+        CHECK(std::string(m.arch()) == arch);
+        CHECK(m.task() == Task::ASR);
+        CHECK(m.sample_rate() == 16000);
+        const PipelineConfig config = m.pipeline_config();
+        CHECK(config.stages.size() == 1);
+        CHECK(config.stages[0].name == "asr" && config.stages[0].scheduler == kind);
+        PipelineRunner runner(m);
+        return config.stages[0].params;
+    };
+    const SchedulerParams streaming = check_zipformer(
+        *load_model(write_safetensors_dir(dir / "zipformer_streaming", zipformer_config(true)), header_only),
+        "zipformer-asr-streaming", SchedulerKind::Session);
+    CHECK(streaming.chunk == 32 * 160); // 2 * chunk_size fbank frames of 160 samples
+    check_zipformer(*load_model(write_safetensors_dir(dir / "zipformer_offline", zipformer_config(false)), header_only),
+                    "zipformer-asr-offline", SchedulerKind::Simple);
+
     // CosyVoice3, safetensors
     auto tts = load_model(write_safetensors_dir(dir / "cosyvoice3_st", R"({
         "model_type": "cosyvoice3", "sample_rate": 24000, "token_rate": 25,

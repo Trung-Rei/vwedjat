@@ -54,7 +54,8 @@ std::vector<uint32_t> u32_list(const ModelLoader & ml, const std::string & path)
 uint32_t u32(const ModelLoader & ml, const char * key) { return ml.get_u32({nullptr, key}); }
 
 bool matches(const ModelLoader & ml) {
-    return ml.format() == Format::Safetensors && ml.get_str(kArch, "") == "zipformer2-transducer";
+    return ml.format() == Format::Safetensors && ml.get_str(kArch, "") == "zipformer2-transducer" &&
+           ml.get_bool({nullptr, "encoder.causal"}, false);
 }
 
 Params load_params(const ModelLoader & ml) {
@@ -100,7 +101,6 @@ void check_supported(const ModelLoader & ml, const Params & p) {
         p.n_heads.size() != n || p.kernel.size() != n) {
         refuse("the encoder.* lists do not have one value per stack");
     }
-    if (!ml.get_bool({nullptr, "encoder.causal"}, false)) refuse("only causal (streaming) checkpoints are supported");
     if (ml.get_bool({nullptr, "fbank.snip_edges"}, false)) refuse("fbank.snip_edges = true is not supported");
     if (ml.get_str({nullptr, "fbank.window_type"}, "povey") != "povey") refuse("only the povey fbank window is supported");
     if (!ml.get_bool({nullptr, "fbank.round_to_power_of_two"}, true)) refuse("fbank.round_to_power_of_two = false is not supported");

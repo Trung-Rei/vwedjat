@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["torch", "safetensors", "sentencepiece", "numpy"]
 # ///
-"""Convert an icefall streaming Zipformer transducer to a vwedjat model folder.
+"""Convert an icefall Zipformer transducer, streaming or offline, to a vwedjat model folder.
 
     uv run tools/convert/zipformer_to_safetensors.py \
         --checkpoint pretrained.pt --bpe-model bpe.model --out models/zipformer-streaming-en
@@ -15,8 +15,10 @@ writes
     README.md          model card: source and license
 
 The architecture values are icefall's zipformer/train.py defaults, which the
-reference checkpoint (Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17,
-trained with --causal 1) uses; pass --encoder-* to convert one trained with others.
+reference checkpoints use: Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17
+(trained with --causal 1, the default here) and, with --causal 0,
+Zengwei/icefall-asr-librispeech-zipformer-2023-05-15. Pass --encoder-* to convert one
+trained with others.
 """
 
 import argparse
@@ -67,6 +69,7 @@ def main():
     p.add_argument("--decoder-dim", type=int, default=512)
     p.add_argument("--joiner-dim", type=int, default=512)
     p.add_argument("--context-size", type=int, default=2)
+    p.add_argument("--causal", type=int, choices=[0, 1], default=1, help="1: streaming (causal) model, 0: offline")
     # streaming settings of the release (its export.sh)
     p.add_argument("--chunk-size", type=int, default=16, help="encoder frames per chunk, after the x2 embed")
     p.add_argument("--left-context-frames", type=int, default=128)
@@ -126,9 +129,7 @@ def main():
             "pos_head_dim": args.pos_head_dim,
             "pos_dim": args.pos_dim,
             "output_downsampling_factor": 2,
-            "causal": True,
-            "chunk_size": args.chunk_size,
-            "left_context_frames": args.left_context_frames,
+            "causal": bool(args.causal),
         },
         "decoder": {
             "vocab_size": vocab_size,
@@ -139,6 +140,9 @@ def main():
         "joiner": {"joiner_dim": args.joiner_dim},
         "tokens": tokens,
     }
+    if args.causal:
+        config["encoder"]["chunk_size"] = args.chunk_size
+        config["encoder"]["left_context_frames"] = args.left_context_frames
 
     os.makedirs(args.out, exist_ok=True)
     weights_path = os.path.join(args.out, "model.safetensors")
@@ -170,12 +174,12 @@ def model_card(config, n_tensors, n_params, dropped):
 license: apache-2.0
 language: en
 pipeline_tag: automatic-speech-recognition
-tags: [zipformer, transducer, rnnt, streaming, icefall, k2, safetensors]
+tags: [zipformer, transducer, rnnt, {'streaming' if enc['causal'] else 'offline'}, icefall, k2, safetensors]
 ---
 
-# Streaming Zipformer transducer (English)
+# {'Streaming ' if enc['causal'] else ''}Zipformer transducer (English)
 
-Causal Zipformer transducer for streaming speech recognition,
+{'Causal Zipformer transducer for streaming' if enc['causal'] else 'Zipformer transducer for offline (whole-utterance)'} speech recognition,
 trained by the k2-fsa / icefall team on LibriSpeech (960 h).
 
 Original checkpoint: [{src}](https://huggingface.co/{src})
@@ -188,14 +192,14 @@ Original checkpoint: [{src}](https://huggingface.co/{src})
 | Parameters | {n_params / 1e6:.1f} M |
 | Input | {fb['num_mel_bins']}-dim Kaldi fbank, {config['sample_rate'] // 1000} kHz |
 | Output | {dec['vocab_size']} BPE tokens |
-| Streaming | chunks of {enc['chunk_size']} encoder frames (320 ms), {enc['left_context_frames']} frames of left context |
+| {'Streaming' if enc['causal'] else 'Decoding'} | {f"chunks of {enc['chunk_size']} encoder frames (320 ms), {enc['left_context_frames']} frames of left context" if enc['causal'] else 'the whole utterance at once'} |
 
 ## Files
 
 | File | |
 |---|---|
 | `model.safetensors` | weights, float32, {n_tensors} tensors with their original names |
-| `config.json` | architecture, fbank and streaming settings, tokens |
+| `config.json` | architecture, fbank {'and streaming ' if enc['causal'] else ''}settings, tokens |
 | `bpe.model` | SentencePiece model |
 
 ## Notes
