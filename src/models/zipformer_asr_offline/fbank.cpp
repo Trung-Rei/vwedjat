@@ -23,8 +23,8 @@ constexpr double kPi = 3.14159265358979323846;
 
 float mel_scale(float hz) { return 1127.0f * std::log(1.0f + hz / 700.0f); }
 
-// in-place radix-2 FFT
-void fft(std::vector<std::complex<double>> & a) {
+// in-place radix-2 FFT; tw[k] = exp(-2 pi i k / n), k < n / 2
+void fft(std::vector<std::complex<double>> & a, const std::vector<std::complex<double>> & tw) {
     const size_t n = a.size();
     for (size_t i = 1, j = 0; i < n; ++i) {
         size_t bit = n >> 1;
@@ -33,15 +33,12 @@ void fft(std::vector<std::complex<double>> & a) {
         if (i < j) std::swap(a[i], a[j]);
     }
     for (size_t len = 2; len <= n; len <<= 1) {
-        const double ang = -2.0 * kPi / double(len);
-        const std::complex<double> wl(std::cos(ang), std::sin(ang));
+        const size_t step = n / len;
         for (size_t i = 0; i < n; i += len) {
-            std::complex<double> w(1.0, 0.0);
             for (size_t k = 0; k < len / 2; ++k) {
-                const std::complex<double> u = a[i + k], v = a[i + k + len / 2] * w;
+                const std::complex<double> u = a[i + k], v = a[i + k + len / 2] * tw[k * step];
                 a[i + k]           = u + v;
                 a[i + k + len / 2] = u - v;
-                w *= wl;
             }
         }
     }
@@ -53,6 +50,12 @@ Fbank::Fbank(const Params & p) : p_(p) {
     const int len = int(p.frame_length());
     n_fft_ = 1;
     while (n_fft_ < len) n_fft_ <<= 1; // round_to_power_of_two
+
+    twiddle_.resize(size_t(n_fft_ / 2));
+    for (int k = 0; k < n_fft_ / 2; ++k) {
+        const double ang = -2.0 * kPi * double(k) / double(n_fft_);
+        twiddle_[size_t(k)] = {std::cos(ang), std::sin(ang)};
+    }
 
     window_.resize(size_t(len));
     for (int i = 0; i < len; ++i) {
@@ -71,16 +74,46 @@ Fbank::Fbank(const Params & p) : p_(p) {
     const float mel_lo = mel_scale(p.low_freq), mel_hi = mel_scale(high);
     const float delta  = (mel_hi - mel_lo) / float(p.n_mels + 1);
     banks_.assign(size_t(p.n_mels) * size_t(bins), 0.0f);
+    bank_range_.assign(size_t(p.n_mels), {0, 0});
     for (uint32_t m = 0; m < p.n_mels; ++m) {
         const float left = mel_lo + float(m) * delta, center = left + delta, right = center + delta;
+        auto & [lo, hi] = bank_range_[m];
         for (int k = 0; k < bins; ++k) {
             const float mel = mel_scale(bin_hz * float(k));
             if (mel > left && mel < right) {
                 banks_[size_t(m) * size_t(bins) + size_t(k)] =
                     mel <= center ? (mel - left) / (center - left) : (right - mel) / (right - center);
+                if (hi == 0) lo = k;
+                hi = k + 1;
             }
         }
     }
+}
+
+std::vector<float> Fbank::frame_dft() const {
+    const int64_t len = p_.frame_length(), bins = n_fft_ / 2;
+    std::vector<float> out(size_t(2 * bins * len));
+    std::vector<double> r(static_cast<size_t>(len)), q(static_cast<size_t>(len));
+    for (int64_t k = 0; k < bins; ++k) {
+        for (int part = 0; part < 2; ++part) {
+            // bin k as a weighting of the windowed frame: cos, then -sin
+            for (int64_t i = 0; i < len; ++i) {
+                const double a = 2.0 * kPi * double(k * i) / double(n_fft_);
+                r[size_t(i)] = (part == 0 ? std::cos(a) : -std::sin(a)) * double(window_[size_t(i)]);
+            }
+            // pre-emphasis y[i] = x[i] - p x[i - 1], y[0] = (1 - p) x[0]: the weight of x[j]
+            const double pe = p_.preemph;
+            for (int64_t j = 0; j < len; ++j) {
+                q[size_t(j)] = r[size_t(j)] * (j == 0 ? 1.0 - pe : 1.0) - (j + 1 < len ? pe * r[size_t(j + 1)] : 0.0);
+            }
+            // DC removal x - mean(x): every weight loses the mean of the weights
+            double sum = 0.0;
+            for (double v : q) sum += v;
+            const double mean = p_.remove_dc_offset ? sum / double(len) : 0.0;
+            for (int64_t i = 0; i < len; ++i) out[size_t((2 * k + part) * len + i)] = float(q[size_t(i)] - mean);
+        }
+    }
+    return out;
 }
 
 int64_t Fbank::first_sample(int64_t frame) const {
@@ -131,12 +164,13 @@ void Fbank::compute(const std::vector<float> & audio, int64_t audio_base, int64_
         for (int64_t i = 0; i < n_fft_; ++i) {
             spec[size_t(i)] = i < len ? frame[size_t(i)] * window_[size_t(i)] : 0.0;
         }
-        fft(spec);
+        fft(spec, twiddle_);
         for (int k = 0; k < bins; ++k) power[size_t(k)] = std::norm(spec[size_t(k)]);
         for (uint32_t m = 0; m < p_.n_mels; ++m) {
             const float * w = &banks_[size_t(m) * size_t(bins)];
             double e = 0.0;
-            for (int k = 0; k < bins; ++k) e += w[k] * power[size_t(k)];
+            // the bins outside the triangle have weight 0: skipping them leaves the sum unchanged
+            for (int k = bank_range_[m].first; k < bank_range_[m].second; ++k) e += w[k] * power[size_t(k)];
             out.push_back(std::log(std::max(float(e), FLT_EPSILON)));
         }
     }

@@ -55,7 +55,8 @@ variable and wakes within microseconds of a new message, so an idle server uses 
 
 Terms:
 - **Request:** one client request. It flows through every stage. Each stage's output is
-  a `StagePayload` (PCM, tokens or text), which becomes the next stage's input.
+  a `StagePayload` (PCM, tokens, text, or features: frames a model passes between two of
+  its own stages), which becomes the next stage's input.
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
   it sees `item.pos == 0`.

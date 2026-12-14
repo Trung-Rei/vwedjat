@@ -15,6 +15,12 @@ if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcription
     target_link_libraries(test_nemotron PRIVATE vwedjat_serve)
     target_compile_definitions(test_nemotron PRIVATE VWEDJAT_TEST_HAS_WAV)
 endif()
+vwedjat_test(test_zipformer)
+target_include_directories(test_zipformer PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/zipformer_asr_offline
+if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcriptions
+    target_link_libraries(test_zipformer PRIVATE vwedjat_serve)
+    target_compile_definitions(test_zipformer PRIVATE VWEDJAT_TEST_HAS_WAV)
+endif()
 target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
 vwedjat_test(test_layers)
 target_include_directories(test_layers PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/

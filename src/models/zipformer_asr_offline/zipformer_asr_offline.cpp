@@ -5,7 +5,12 @@
 //
 // Offline Zipformer2 transducer (icefall egs/librispeech/ASR/zipformer, non-causal).
 //
-// Pipeline:  asr [simple]  PCM -> Kaldi fbank -> encoder (whole utterance) -> greedy -> text
+// Pipeline:  encoder [zipformer_padded] -> decoder [simple]
+//            encoder: PCM -> Kaldi fbank -> encoder (whole utterances, a batch padded to its
+//                     longest) -> encoder frames; the fbank runs in the graph on CUDA
+//            decoder: encoder frames -> greedy search -> text
+//            The two stages run on their own threads: the decoder searches one batch on
+//            the CPU while the encoder runs the next on the device.
 //
 // Checkpoint: a folder of config.json + model.safetensors, as
 // tools/convert/zipformer_to_safetensors.py --causal 0 writes it from an icefall checkpoint
@@ -16,6 +21,7 @@
 
 #include "models/zipformer_asr_offline/zipformer_asr_offline.hpp"
 
+#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/metrics.hpp>
 #include <vwedjat/model.hpp>
 
@@ -24,7 +30,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <stdexcept>
+#include <thread>
 
 namespace vwedjat {
 namespace zipformer_asr_offline {
@@ -128,50 +136,182 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::
 }
 
 //
-// stage runner
+// stage runners
 //
 
-// Each item is the whole PCM of one request (the stage's input is closed). Output: its text.
-class AsrModelRunner : public ModelRunner {
+// fn(i) for i < n, spread over the hardware threads; rethrows the first error
+template <typename Fn>
+void parallel_for(size_t n, Fn fn) {
+    const size_t n_threads = std::min<size_t>(n, std::max(1u, std::thread::hardware_concurrency()));
+    if (n_threads <= 1) {
+        for (size_t i = 0; i < n; ++i) fn(i);
+        return;
+    }
+    std::vector<std::exception_ptr> errors(n_threads);
+    auto part = [&](size_t k) {
+        try {
+            for (size_t i = n * k / n_threads; i < n * (k + 1) / n_threads; ++i) fn(i);
+        } catch (...) {
+            errors[k] = std::current_exception();
+        }
+    };
+    std::vector<std::thread> threads;
+    for (size_t k = 1; k < n_threads; ++k) threads.emplace_back(part, k);
+    part(0);
+    for (std::thread & t : threads) t.join();
+    for (const std::exception_ptr & e : errors) {
+        if (e) std::rethrow_exception(e);
+    }
+}
+
+// On CUDA the GPU does everything: the fbank in the encoder's graph, the greedy search in
+// graphs it replays, so that the CPU only launches work. On the CPU and on Metal, the C++
+// fbank and greedy search on the CPU threads: a few ms per utterance there, and the graph
+// fbank was no faster on Metal.
+bool all_on_device(ggml_backend_dev_t dev) {
+    return std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) == "CUDA";
+}
+
+// Stage "encoder". Each item is the whole PCM of one request (the stage's input is
+// closed). Output: its encoder frames (joiner_dim floats each) as features.
+class EncoderModelRunner : public ModelRunner {
 public:
-    AsrModelRunner(const Shared & s, int max_slots) : s_(s), fbank_(s.p) {
+    explicit EncoderModelRunner(const Shared & s) : fbank_(s.p) {
         if (!s.device) return; // loaded without weights: run_batch fails
-        gr_      = std::make_unique<GraphRunner>(s.device);
-        encoder_ = std::make_unique<Encoder>(s, *gr_);
-        decoder_ = std::make_unique<Decoder>(s, max_slots);
+        gr_       = std::make_unique<GraphRunner>(s.device);
+        encoder_  = std::make_unique<Encoder>(s, *gr_);
+        in_graph_ = all_on_device(s.device);
     }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         if (!encoder_) throw std::runtime_error("zipformer-asr-offline: the model was loaded without weights");
-        std::vector<ModelRunnerOutput> out;
-        for (size_t i = 0; i < batch.items.size(); ++i) {
-            const BatchItem & item = batch.items[i];
-            const std::vector<float> & pcm = inputs[i].pcm;
-            std::vector<float> feats;
+        const size_t n = batch.items.size();
+        // TODO: split long audio into windows; the attention is quadratic in its length
+        if (in_graph_) {
+            std::vector<const std::vector<float> *> pcm;
+            for (const StagePayload & in : inputs) pcm.push_back(&in.pcm);
+            encoder_->forward_pcm(pcm, enc_); // fbank and encoder of the whole batch in one graph
+        } else {
+            std::vector<std::vector<float>> feats(n);
             {
                 metrics::Span span("features");
-                const int64_t n = int64_t(pcm.size());
-                fbank_.compute(pcm, 0, n, 0, fbank_.frames_ready(n, /*ended =*/ true), feats);
+                parallel_for(n, [&](size_t i) {
+                    const std::vector<float> & pcm = inputs[i].pcm;
+                    const int64_t len = int64_t(pcm.size());
+                    fbank_.compute(pcm, 0, len, 0, fbank_.frames_ready(len, /*ended =*/ true), feats[i]);
+                });
             }
-            const int64_t n_frames = int64_t(feats.size() / s_.p.n_mels);
-            // TODO: split long audio into windows; the attention is quadratic in its length
-            const int64_t n_out = encoder_->forward(feats.data(), n_frames, enc_);
-            decoder_->reset_slot(item.slot);
-            const auto tokens = decoder_->greedy(item.slot, enc_.data(), int(n_out));
-            StagePayload text;
-            text.text = decoder_->detokenize(item.slot, tokens);
-            out.push_back({item.id, std::move(text), true});
+            encoder_->forward(feats, enc_);
+        }
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < n; ++i) {
+            StagePayload frames;
+            frames.features = std::move(enc_[i]);
+            out.push_back({batch.items[i].id, std::move(frames), true});
         }
         return out;
     }
 
 private:
+    Fbank                           fbank_;
+    std::unique_ptr<GraphRunner>    gr_;
+    std::unique_ptr<Encoder>        encoder_;
+    bool                            in_graph_ = false;
+    std::vector<std::vector<float>> enc_;
+};
+
+// Stage "decoder". Each item is the encoder frames of one request; output: its text.
+// Greedy search on the device (all_on_device), or on the CPU threads, each thread's share
+// of the batch in one pass per frame.
+class DecoderModelRunner : public ModelRunner {
+public:
+    DecoderModelRunner(const Shared & s, int max_slots) : s_(s) {
+        if (!s.device) return; // loaded without weights: run_batch fails
+        decoder_ = std::make_unique<Decoder>(s, max_slots);
+        if (all_on_device(s.device)) gr_ = std::make_unique<GraphRunner>(s.device);
+    }
+
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        if (!decoder_) throw std::runtime_error("zipformer-asr-offline: the model was loaded without weights");
+        metrics::Span span("decoder");
+        const size_t n = batch.items.size(), J = s_.p.joiner_dim;
+        for (size_t i = 0; i < n; ++i) {
+            if (inputs[i].features.size() % J != 0) {
+                throw std::logic_error("zipformer-asr-offline: " + std::to_string(inputs[i].features.size()) +
+                                       " encoder floats, not frames of " + std::to_string(J));
+            }
+        }
+        std::vector<std::vector<int32_t>> tokens(n);
+        if (gr_) {
+            std::vector<const float *> enc;
+            std::vector<int> frames;
+            for (size_t i = 0; i < n; ++i) {
+                decoder_->reset_slot(batch.items[i].slot);
+                enc.push_back(inputs[i].features.data());
+                frames.push_back(int(inputs[i].features.size() / J));
+            }
+            tokens = decoder_->greedy_graph(*gr_, enc, frames);
+        } else {
+            search_on_threads(batch, inputs, tokens);
+        }
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < n; ++i) {
+            StagePayload text;
+            text.text = decoder_->detokenize(batch.items[i].slot, tokens[i]);
+            out.push_back({batch.items[i].id, std::move(text), true});
+        }
+        return out;
+    }
+
+private:
+    void search_on_threads(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs,
+                           std::vector<std::vector<int32_t>> & tokens) {
+        const size_t n = batch.items.size(), J = s_.p.joiner_dim;
+        const size_t n_threads = std::min<size_t>(n, std::max(1u, std::thread::hardware_concurrency()));
+        parallel_for(n_threads, [&](size_t k) {
+            std::vector<int> slots, frames;
+            std::vector<const float *> enc;
+            for (size_t i = n * k / n_threads; i < n * (k + 1) / n_threads; ++i) {
+                decoder_->reset_slot(batch.items[i].slot);
+                slots.push_back(batch.items[i].slot);
+                enc.push_back(inputs[i].features.data());
+                frames.push_back(int(inputs[i].features.size() / J));
+            }
+            std::vector<std::vector<int32_t>> found = decoder_->greedy(slots, enc, frames);
+            for (size_t j = 0; j < found.size(); ++j) tokens[n * k / n_threads + j] = std::move(found[j]);
+        });
+    }
+
     const Shared &               s_;
-    Fbank                        fbank_;
-    std::unique_ptr<GraphRunner> gr_;
-    std::unique_ptr<Encoder>     encoder_;
     std::unique_ptr<Decoder>     decoder_;
-    std::vector<float>           enc_;
+    std::unique_ptr<GraphRunner> gr_; // the greedy search on the device
+};
+
+// Whole requests in arrival order while the batch padded to its longest request stays
+// within max_batch_units samples: the encoder's memory and work follow the padded size,
+// and a short request would wait for a long one. The first request that does not fit
+// ends the batch, so a long one is not passed over.
+class PaddedPolicy : public BatchPolicy {
+public:
+    explicit PaddedPolicy(const SchedulerParams & params) : params_(params) {}
+
+    const char * name() const override { return "zipformer_padded"; }
+
+    Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point, ScheduleBatch & out) override {
+        int64_t longest = 0;
+        for (const Request * r : ready) {
+            if (int(out.items.size()) >= params_.max_batch_seqs) break;
+            if (!r->input_closed) continue;
+            const int64_t padded = std::max(longest, r->n_pending) * int64_t(out.items.size() + 1);
+            if (padded > params_.max_batch_units && !out.empty()) break;
+            out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, r->n_pending});
+            longest = std::max(longest, r->n_pending);
+        }
+        return {};
+    }
+
+private:
+    const SchedulerParams params_;
 };
 
 //
@@ -181,10 +321,7 @@ private:
 class ZipformerAsr : public Model {
 public:
     ZipformerAsr(ModelLoader & ml, ggml_backend_dev_t device) : n_tensors_(ml.tensors().size()) {
-        s_.p = load_params(ml);
-        if (device) {
-            load_weights(ml, device, s_, weights_);
-        }
+        load(ml, device, s_, weights_);
     }
 
     const char * arch() const override { return "zipformer-asr-offline"; }
@@ -206,16 +343,31 @@ public:
     }
 
     PipelineConfig pipeline_config() const override {
-        SchedulerParams asr; // units: PCM samples in, text bytes out
-        asr.max_slots       = 16;
-        asr.max_batch_units = int64_t(30) * s_.p.sample_rate; // requests run one by one; a longer one alone
+        // Big batches: a batch costs some 2000 kernel launches whatever its size, so the
+        // more audio each carries the better. The slots let requests queue here while a
+        // batch runs.
+        SchedulerParams enc; // units: PCM samples in, encoder floats out
+        enc.max_slots       = 64;
+        enc.max_batch_seqs  = 16;
+        enc.max_batch_units = int64_t(240) * s_.p.sample_rate; // padded audio per batch (PaddedPolicy); a longer one runs alone
+        SchedulerParams dec; // units: encoder floats in, text bytes out
+        dec.max_slots       = 64;
+        dec.max_batch_seqs  = 64;
+        dec.max_batch_units = int64_t(64) * 30 * 25 * s_.p.joiner_dim; // 64 requests of 30 s at 25 encoder frames per second
         return {{
-            {"asr", SchedulerKind::Simple, asr, ""},
+            {"encoder", SchedulerKind::Simple, enc, "decoder"},
+            {"decoder", SchedulerKind::Simple, dec, ""},
         }};
     }
 
+    std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig & stage) const override {
+        if (stage.name == "encoder") return std::make_unique<PaddedPolicy>(stage.params);
+        return nullptr;
+    }
+
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
-        if (stage.name == "asr") return std::make_unique<AsrModelRunner>(s_, stage.params.max_slots);
+        if (stage.name == "encoder") return std::make_unique<EncoderModelRunner>(s_);
+        if (stage.name == "decoder") return std::make_unique<DecoderModelRunner>(s_, stage.params.max_slots);
         throw std::invalid_argument("zipformer-asr-offline has no stage " + stage.name);
     }
 
@@ -226,6 +378,12 @@ private:
 };
 
 } // namespace
+
+void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights) {
+    s.p = load_params(ml);
+    if (device) load_weights(ml, device, s, weights);
+}
+
 } // namespace zipformer_asr_offline
 
 std::unique_ptr<Model> load_zipformer_asr_offline(ModelLoader & ml, ggml_backend_dev_t device) {

@@ -22,8 +22,11 @@
 #include <ggml-backend.h>
 #include <ggml.h>
 
+#include <complex>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vwedjat {
@@ -73,11 +76,21 @@ public:
     int64_t frames_ready(int64_t n_samples, bool ended) const;
     int64_t first_sample(int64_t frame) const;
 
+    // The same fbank as two products, for a graph (encoder.cpp): a frame of frame_length()
+    // samples times frame_dft(), [bins][2][frame_length()], gives the real and imaginary
+    // part of each bin after DC removal, pre-emphasis and window; their power times
+    // mel_banks(), [n_mels][bins], gives the mel energies.
+    int                        bins() const { return n_fft_ / 2; }
+    std::vector<float>         frame_dft() const;
+    const std::vector<float> & mel_banks() const { return banks_; }
+
 private:
-    const Params &     p_;
-    int                n_fft_ = 0;
-    std::vector<float> window_;
-    std::vector<float> banks_;
+    const Params &                    p_;
+    int                               n_fft_ = 0;
+    std::vector<std::complex<double>> twiddle_;    // exp(-2 pi i k / n_fft), k < n_fft / 2
+    std::vector<float>                window_;
+    std::vector<float>                banks_;      // [n_mels][n_fft / 2]
+    std::vector<std::pair<int, int>>  bank_range_; // bins [first, second) where a bank is not 0
 };
 
 struct Linear {
@@ -113,16 +126,27 @@ struct EncoderWeights {
     std::vector<StackWeights> stacks;
     ggml_tensor * downsample_output = nullptr;
     Linear        joiner_enc;                         // joiner.encoder_proj
+    ggml_tensor * fbank_dft = nullptr, * fbank_mel = nullptr; // Fbank::frame_dft() and mel_banks(), split for exact
+                                                              // products, for the fbank in the graph (computed)
 
     static EncoderWeights declare(ModelLoader & ml, const Params & p);
 };
 
-// Decoder and joiner run on the CPU: a few small matrix-vector products per frame.
+// Decoder and joiner: on the host for the greedy search on the CPU threads, and on the
+// device for the greedy search in a graph (Decoder::greedy_graph).
 struct DecoderWeights {
     std::vector<float> embedding;               // [vocab][decoder_dim]
     std::vector<float> conv;                    // [decoder_dim][4][context]: groups of 4 channels
-    std::vector<float> dec_proj_w, dec_proj_b;  // joiner.decoder_proj
-    std::vector<float> out_w, out_b;            // joiner.output_linear
+    std::vector<float> dec_proj_w, dec_proj_b;  // joiner.decoder_proj, weight transposed: [decoder_dim][joiner_dim]
+    std::vector<float> out_w, out_b;            // joiner.output_linear, weight transposed: [joiner_dim][vocab]
+
+    // on the device (computed at load), in ggml order
+    ggml_tensor * g_embedding = nullptr;              // [decoder_dim, vocab + 1]: row vocab is zero, "no token"
+    ggml_tensor * g_conv      = nullptr;              // [2 decoder_dim, decoder_dim]: the grouped conv over the
+                                                      // context [e0; e1], as a dense product
+    ggml_tensor * g_proj_w = nullptr, * g_proj_b = nullptr; // joiner.decoder_proj
+    ggml_tensor * g_out_w  = nullptr, * g_out_b  = nullptr; // joiner.output_linear
+    ggml_tensor * g_not_blank = nullptr;              // [1, vocab]: 0 for blank, 1 for every other token
 
     static DecoderWeights read(ModelLoader & ml, const Params & p);
 };
@@ -135,25 +159,44 @@ struct Shared {
     ggml_backend_dev_t       device = nullptr; // null: loaded without weights
 };
 
-// The encoder over one whole utterance.
+// The hparams of `ml` and, with a device, its weights onto it (zipformer_asr_offline.cpp).
+void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights);
+
+// The encoder over whole utterances, several at once in one graph.
 class Encoder {
 public:
-    Encoder(const Shared & s, GraphRunner & gr) : s_(s), gr_(gr) {}
-    // n_frames fbank frames -> ((n_frames - 7) / 2 + 1) / 2 joiner-projected frames, [joiner_dim]
-    // each; returns that frame count
-    int64_t forward(const float * fbank, int64_t n_frames, std::vector<float> & out);
+    Encoder(const Shared & s, GraphRunner & gr);
+    // fbank[i]: n_frames x n_mels -> out[i]: ((n_frames - 7) / 2 + 1) / 2 joiner-projected
+    // frames of joiner_dim (none when n_frames < 9), the same as for fbank[i] alone
+    void forward(const std::vector<std::vector<float>> & fbank, std::vector<std::vector<float>> & out);
+    // the same from the PCM of whole utterances, the fbank computed in the graph
+    void forward_pcm(const std::vector<const std::vector<float> *> & pcm, std::vector<std::vector<float>> & out);
+    // only the fbank of the graph: out[i] n_frames x n_mels, as Fbank::compute gives it
+    void fbank(const std::vector<const std::vector<float> *> & pcm, std::vector<std::vector<float>> & out);
 
 private:
+    struct Batch; // the graph inputs of one forward
+    ggml_tensor * graph_fbank(Batch & in, const std::vector<const std::vector<float> *> & pcm, int64_t N);
+    void          run(Batch & in, ggml_tensor * feats, std::vector<std::vector<float>> & out);
+
     const Shared & s_;
     GraphRunner &  gr_;
+    Fbank          fb_;
 };
 
-// Greedy search, one hypothesis per slot.
+// Greedy search, one hypothesis per slot. Calls on disjoint slots may run on different threads.
 class Decoder {
 public:
     Decoder(const Shared & s, int max_slots);
     void reset_slot(int slot);
-    std::vector<int32_t> greedy(int slot, const float * enc, int n_frames);
+    // the tokens of each utterance b: n_frames[b] encoder frames at enc[b], continuing slots[b]
+    std::vector<std::vector<int32_t>> greedy(const std::vector<int> & slots, const std::vector<const float *> & enc,
+                                             const std::vector<int> & n_frames);
+    // the same search for whole utterances (each from a reset slot), all of them at once
+    // in graphs on gr's device, kGraphSteps frames per graph
+    static constexpr int kGraphSteps = 16;
+    std::vector<std::vector<int32_t>> greedy_graph(GraphRunner & gr, const std::vector<const float *> & enc,
+                                                   const std::vector<int> & n_frames);
     std::string detokenize(int slot, const std::vector<int32_t> & tokens);
 
 private:
