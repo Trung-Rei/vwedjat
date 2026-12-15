@@ -32,6 +32,47 @@ static void test_simple() {
     CHECK(s->pop_done().size() == 1);
 }
 
+// max_batch_units is off unless a stage sets it
+static void test_unit_limit_is_opt_in() {
+    for (const int64_t limit : {int64_t(0), int64_t(4)}) {
+        SchedulerParams p;
+        p.max_batch_units = limit;
+        auto s = make_scheduler(SchedulerKind::Simple, p);
+        const RequestId a = s->submit();
+        const RequestId b = s->submit();
+        s->push_input(a, 5000, /*close=*/true);
+        s->push_input(b, 5000, /*close=*/true);
+
+        ScheduleBatch batch;
+        CHECK(s->next_batch(batch));
+        CHECK(batch.items[0].id == a && batch.items[0].n_units == 5000); // the first request always runs
+        CHECK(batch.items.size() == (limit == 0 ? 2u : 1u));
+    }
+
+    // Omni without a limit: prefill is bounded by prefill_chunk and max_batch_seqs only
+    SchedulerParams p;
+    p.prefill_chunk = 3000;
+    auto s = make_scheduler(SchedulerKind::Omni, p);
+    const RequestId a = s->submit();
+    const RequestId b = s->submit();
+    s->push_input(a, 5000, /*close=*/true);
+    s->push_input(b, 5000, /*close=*/true);
+    ScheduleBatch batch;
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 2 && batch.items[0].n_units == 3000 && batch.items[1].n_units == 3000);
+
+    // StreamingVocoder without a limit
+    SchedulerParams v;
+    v.chunk = 3000;
+    auto sv = make_scheduler(SchedulerKind::StreamingVocoder, v);
+    const RequestId c = sv->submit();
+    const RequestId d = sv->submit();
+    sv->push_input(c, 3000);
+    sv->push_input(d, 3000);
+    CHECK(sv->next_batch(batch));
+    CHECK(batch.items.size() == 2);
+}
+
 // ASR: one chunk per stream per step, round-robin, same-length chunks only
 static void test_session() {
     SchedulerParams p;
@@ -266,6 +307,7 @@ static void test_broken_policy() {
 
 int main() {
     test_simple();
+    test_unit_limit_is_opt_in();
     test_session();
     test_session_ignores_unit_budget();
     test_omni();

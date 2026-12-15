@@ -155,6 +155,7 @@ public:
     PipelineConfig pipeline_config() const override {
         // TODO: tune from benchmarks
         SchedulerParams pre;                  // units: text bytes in, text tokens out
+        pre.max_batch_units = 4096;           // whole texts share a batch up to this many bytes
 
         SchedulerParams tts;                  // units: text tokens in, speech tokens out
         tts.prefill_chunk = 256;              // prompts are short; keeps decode latency flat
