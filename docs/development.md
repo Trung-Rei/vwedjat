@@ -274,6 +274,17 @@ or the system's (glibc, libstdc++, libgcc, libgomp, the NVIDIA driver), and publ
 release with the packages and `SHA256SUMS`. A tag that does not match the version stops
 the workflow. A pull request that touches the build runs the same jobs without publishing.
 
-The CI machines have no GPU: before tagging, run the CUDA package of the pull request's run on a
+The CI machines have no GPU: before releasing, run the CUDA package of the pull request's run on a
 GPU (`vwedjat devices`, one transcription). To release again, raise the version in a pull
 request, merge it, and tag.
+
+To publish the packages a run already built instead of building them again (the CUDA package
+takes an hour), run `.github/workflows/publish.yml` on `main` with that run's id; it creates the
+tag and the release:
+
+```sh
+gh workflow run publish.yml --ref main -f run_id=<Release run id> -f tag=v0.0.1
+```
+
+Its packages report the commit the run built (for a pull request, its merge commit), not the
+tag's.
