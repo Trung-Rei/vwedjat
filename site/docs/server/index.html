@@ -26,7 +26,7 @@
       <div class="table-scroll"><table>
         <thead><tr><th>Endpoint</th><th></th></tr></thead>
         <tbody>
-          <tr><td><code>GET /</code></td><td>Web UI: upload audio, or record and watch the text appear as you speak; text to speech when a TTS model is served. <code>--no-webui</code> turns it off.</td></tr>
+          <tr><td><code>GET /</code></td><td>Web UI: upload audio, or record and watch the text appear as you speak; text to speech when a TTS model is served.</td></tr>
           <tr><td><code>POST /v1/audio/transcriptions</code></td><td>multipart <code>file</code> (WAV at the model's rate), <code>model</code>, <code>response_format</code> (<code>json</code>, <code>text</code>), <code>stream</code> (SSE <code>transcript.text.delta</code> events)</td></tr>
           <tr><td><code>GET /v1/realtime</code> (WebSocket)</td><td>Live transcription with OpenAI Realtime events</td></tr>
           <tr><td><code>POST /v1/audio/speech</code></td><td>JSON <code>input</code>, <code>model</code>, <code>voice</code>, <code>response_format</code> (<code>wav</code>, <code>pcm</code>), <code>stream</code></td></tr>
@@ -45,6 +45,13 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
       <p>Open a WebSocket to <code>/v1/realtime</code>, send <code>input_audio_buffer.append</code> (base64 PCM16, or
         binary frames of raw PCM16) at the model's rate, then <code>input_audio_buffer.commit</code>. You receive
         <code>conversation.item.input_audio_transcription.delta</code> as you speak and <code>.completed</code> at the end.</p>
+
+      <h2>Load control</h2>
+      <p>Each model takes up to <code>--max-running-requests</code> requests in its pipeline at once (256 by default).
+        Up to <code>--max-queued-requests</code> more (256) wait for a place, in arrival order. Past both, the server
+        answers <code>503</code> at once with a <code>server is busy</code> error, so an overloaded client learns it
+        right away and can retry, instead of waiting without end. A live session on <code>/v1/realtime</code>
+        holds a place for as long as it is open.</p>
 
       <h2>Text to speech</h2>
       <pre><code class="language-bash">curl localhost:8080/v1/audio/speech -H &#x27;content-type: application/json&#x27; \

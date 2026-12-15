@@ -28,7 +28,7 @@
       <div class="caption" data-i18n="hero.caption">Serve a model, then call it</div>
 <pre><code class="language-bash">vwedjat serve \
     --model nvidia/nemotron-3.5-asr-streaming-0.6b \
-    --format gguf --port 8080
+    --load-format gguf --port 8080
 
 curl localhost:8080/v1/audio/transcriptions \
     -F file=@speech.wav</code></pre>

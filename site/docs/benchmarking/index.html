@@ -32,7 +32,7 @@ vwedjat bench --model models/nemotron.gguf --device CUDA0 --streams 8 --realtime
 
       <h2>Under load</h2>
       <pre><code class="language-bash">uv venv &amp;&amp; uv pip install -r benchmarks/requirements.txt
-vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --threads 256 --enable-metrics
+vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --max-running-requests 1024 --enable-metrics
 python -m benchmarks --dataset librispeech-clean --concurrency 1,8,32  # N requests in flight
 python -m benchmarks --dataset librispeech-clean --min-seconds 9.75 --max-seconds 10.25 \
     --mode sustain --concurrency 64,128,256  # N users talking
@@ -48,7 +48,8 @@ python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 8
           <tr><td><code>realtime</code></td><td>N live sessions over <code>/v1/realtime</code>; end of speech to final text</td></tr>
         </tbody>
       </table></div>
-      <p>Give <code>serve</code> at least as many <code>--threads</code> as requests in flight. Results go to <code>bench-results/</code>.</p>
+      <p>Past <code>--max-running-requests</code> plus <code>--max-queued-requests</code> in flight, <code>serve</code>
+        answers 503: raise them above the highest level you measure. Results go to <code>bench-results/</code>.</p>
       <nav class="pager" data-docs-pager></nav>
     </article>
     <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>

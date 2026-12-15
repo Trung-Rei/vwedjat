@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Command line · vwedjat</title>
-  <meta name="description" content="The vwedjat commands and how --model is resolved.">
+  <meta name="description" content="The vwedjat commands, their options, and how --model is resolved.">
   <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -20,27 +20,67 @@
     <aside class="docs-nav" data-docs-nav></aside>
     <article class="prose">
       <h1>Command line</h1>
-      <p class="lead">One binary, five commands.</p>
-      <pre><code class="language-bash">vwedjat devices  # CPU, CUDA0, Metal, ...
-vwedjat transcribe --model M [--device D] speech.wav
-vwedjat serve --model M [--device D] [--host 0.0.0.0] [--port 8080] [--enable-metrics] [--no-webui]
-vwedjat bench --model M [--device D] [--streams N] [--realtime] speech.wav
-vwedjat inspect --model M  # hparams and pipeline, without loading weights</code></pre>
+      <p class="lead">One binary, five commands. Options are long only, named as in vLLM and SGLang.</p>
+      <pre><code class="language-bash">vwedjat serve --model M [options]       # OpenAI-compatible server
+vwedjat transcribe --model M speech.wav  # stream a WAV file through an ASR model
+vwedjat bench --model M speech.wav       # latency and throughput, in process
+vwedjat inspect --model M                # hparams and pipeline, without loading weights
+vwedjat devices                          # CPU, CUDA0, Metal, ...</code></pre>
 
       <h2>Choosing a model</h2>
-      <p><code>M</code> is a local <code>.gguf</code> file, a model folder (<code>config.json</code> +
-        <code>*.safetensors</code>), or a Hugging Face repo, downloaded once to <code>~/.cache/vwedjat</code>.
-        When a repo has more than one choice, pick it; the error lists what the repo has:</p>
-      <pre><code class="language-bash">--model nvidia/nemotron-3.5-asr-streaming-0.6b --format gguf  # repo has GGUF and safetensors
---model user/model-GGUF --quant Q4_K_M  # repo has several GGUF files
---model dotieuthien/zipformer-streaming-en  # one choice: nothing to add</code></pre>
+      <p><code>--model</code> is a local <code>.gguf</code> file, a model folder (<code>config.json</code> +
+        <code>*.safetensors</code>), or a Hugging Face repo. A repo is downloaded once to the Hugging Face cache
+        (<code>$HF_HUB_CACHE</code>, else <code>~/.cache/huggingface/hub</code>), the same one vLLM and the Python
+        tools use. When the repo has more than one choice, pick it; the error lists what the repo has.</p>
+      <pre><code class="language-bash">--model dotieuthien/zipformer-streaming-en                          # one choice: nothing to add
+--model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf  # repo has GGUF and safetensors
+--model unsloth/Qwen3-0.6B-GGUF:Q4_K_M                              # repo has several GGUF files
+--model models/nemotron.q8_0.gguf                                   # a local file</code></pre>
+      <p>The <code>:QUANT</code> tag picks a GGUF file of the repo, as in vLLM and llama.cpp. It matches a whole
+        token of the file name, case ignored, so <code>:F16</code> does not pick <code>BF16</code>.</p>
 
-      <h2>Choosing a device</h2>
-      <p><code>--device</code> defaults to the first GPU, else the CPU. <code>vwedjat devices</code> lists the names.</p>
+      <h2>Options of every command that loads a model</h2>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Option</th><th>Default</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>--model M</code></td><td></td><td>The model, as above</td></tr>
+          <tr><td><code>--load-format F</code></td><td><code>auto</code></td><td><code>auto</code>, <code>gguf</code> or <code>safetensors</code>: which files of a repo that has both</td></tr>
+          <tr><td><code>--revision REV</code></td><td><code>main</code></td><td>Branch, tag or commit of a Hugging Face repo</td></tr>
+          <tr><td><code>--download-dir DIR</code></td><td>Hugging Face cache</td><td>Where repos are downloaded</td></tr>
+          <tr><td><code>--device NAME</code></td><td>first GPU, else CPU</td><td>Where the weights go; <code>vwedjat devices</code> lists the names (not <code>inspect</code>)</td></tr>
+        </tbody>
+      </table></div>
+      <p><code>HF_TOKEN</code> is sent to Hugging Face when set, for private repos.</p>
 
-      <h2>Serving several models</h2>
-      <p><code>--model</code> can be repeated in <code>serve</code>; <code>--format</code>, <code>--quant</code> and
-        <code>--served-model-name</code> apply to the <code>--model</code> before them. Requests pick the model by name.</p>
+      <h2>serve</h2>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Option</th><th>Default</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>--served-model-name NAME</code></td><td>the <code>--model</code></td><td>The model's id in the API</td></tr>
+          <tr><td><code>--host HOST</code></td><td><code>127.0.0.1</code></td><td>Address to listen on</td></tr>
+          <tr><td><code>--port PORT</code></td><td><code>8080</code></td><td>Port</td></tr>
+          <tr><td><code>--max-running-requests N</code></td><td><code>256</code></td><td>Requests of a model in its pipeline at once</td></tr>
+          <tr><td><code>--max-queued-requests N</code></td><td><code>256</code></td><td>Requests of a model waiting for a place, in arrival order; past them the server answers 503 at once</td></tr>
+          <tr><td><code>--enable-metrics</code></td><td>off</td><td>Prometheus metrics at <code>GET /metrics</code></td></tr>
+        </tbody>
+      </table></div>
+      <p><code>--model</code> can be repeated to serve several models; <code>--load-format</code> and
+        <code>--served-model-name</code> apply to the <code>--model</code> before them. Requests pick the model by
+        name. Batch sizes and the other settings inside each stage belong to the model, tuned for it, and are not
+        options.</p>
+
+      <h2>bench</h2>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Option</th><th>Default</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>--streams N</code></td><td><code>1</code></td><td>Requests at once per round</td></tr>
+          <tr><td><code>--rounds R</code></td><td><code>3</code></td><td>Measured rounds, after one warm-up round</td></tr>
+          <tr><td><code>--realtime</code></td><td>off</td><td>ASR: feed the audio at its pace instead of as fast as possible</td></tr>
+          <tr><td><code>--no-warmup</code></td><td>off</td><td>Measure the first round too</td></tr>
+          <tr><td><code>--text T</code></td><td></td><td>TTS: the text to speak, instead of a WAV file</td></tr>
+          <tr><td><code>--trace FILE</code></td><td></td><td>Chrome trace of the measured rounds, for <a href="https://ui.perfetto.dev">Perfetto</a></td></tr>
+        </tbody>
+      </table></div>
       <nav class="pager" data-docs-pager></nav>
     </article>
     <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>

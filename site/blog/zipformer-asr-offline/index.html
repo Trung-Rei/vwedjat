@@ -248,7 +248,7 @@ ggml_tensor * conv_dw(ggml_context * ctx, ggml_tensor * a, ggml_tensor * x, int 
 
         <h2>Reproduce</h2>
 <pre><code class="language-bash">cmake --preset cuda-release -DCMAKE_CUDA_ARCHITECTURES=native &amp;&amp; cmake --build --preset cuda-release
-build/cuda-release/bin/vwedjat serve --model dotieuthien/zipformer-en --threads 1100 --enable-metrics --port 8090
+build/cuda-release/bin/vwedjat serve --model dotieuthien/zipformer-en --max-running-requests 1100 --enable-metrics --port 8090
 python -m benchmarks --base-url http://127.0.0.1:8090 --dataset librispeech-clean \
     --min-seconds 9.75 --max-seconds 10.25 --mode sustain --concurrency 128,256,384,512,640,768,1024</code></pre>
         <p>The code is on the <a href="https://github.com/dotieuthien/vwedjat/tree/zipformer-offline-batch"><code>zipformer-offline-batch</code></a>
