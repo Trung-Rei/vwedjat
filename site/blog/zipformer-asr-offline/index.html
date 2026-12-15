@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Offline Zipformer ASR: from one request at a time to 768 users on one RTX 3060 · vwedjat</title>
+  <meta name="description" content="How vwedjat's offline Zipformer went from serving one request at a time to the throughput of a hand-tuned Python server: batching that keeps every answer, profiling, direct convolutions, two stages, and a filterbank and a greedy search on the GPU.">
+  <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Oswald:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" integrity="sha384-nB0miv6/jRmo5UMMR1wu3Gz6NLsoTkbqJghGIsx//Rlm+ZU03BU6SQNC66uf4l5+" crossorigin="anonymous">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" integrity="sha384-7zkQWkzuo3B5mTepMUcHkMB5jZaolc2xDwL6VFqjFALcbeS9Ggm/Yr2r3Dy4lfFg" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" integrity="sha384-43gviWU0YVjaDtb/GhzOouOXtZMP/7XUzwPTstBeZFe/+rCMvRwr4yROQP43s0Xk" crossorigin="anonymous"></script>
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../assets/site.js"></script>
+</head>
+<body data-root="../../" data-section="blog">
+<header data-site-header></header>
+
+<main class="wrap">
+  <div class="article">
+    <aside class="docs-nav" data-blog-nav></aside>
+    <div>
+      <header class="article-head">
+        <div class="chips"><span class="chip">Zipformer</span><span class="chip">Performance</span><span class="chip">CUDA</span></div>
+        <h1>Offline Zipformer ASR: from one request at a time to 768 users on one RTX 3060</h1>
+        <p class="standfirst">How the offline Zipformer in vwedjat caught up with a hand-tuned Python server:
+          batching that keeps every answer, profiling instead of guessing, direct convolutions, two stages,
+          and a filterbank and a greedy search that run on the GPU.</p>
+        <div class="byline">
+          <div><span>Author</span>vwedjat</div>
+          <div><span>Published</span>Dec 14, 2026</div>
+          <div><span>Reading time</span>15 min</div>
+        </div>
+      </header>
+
+      <figure class="article-cover">
+        <img src="cover.svg" alt="Two stages side by side: the encoder stage runs fbank and encoder for one batch on the GPU while the decoder stage runs the greedy search of the batch before">
+      </figure>
+
+      <article class="prose">
+        <h2>TL;DR</h2>
+        <p>vwedjat serves icefall's offline Zipformer2 transducer (LibriSpeech, about 65 M parameters) from a
+          C++ binary on ggml. Its first version ran one request at a time. On one RTX 3060, under the load
+          test of <em>zipformer-asr-lite</em>, a Python server (torch and onnxruntime) for the same icefall
+          Zipformer recipe as exported to ONNX by sherpa-onnx, it now serves at least as many users as lite in
+          three of four scenarios, one utterance alone takes 0.04 to 0.05 s against lite's 0.076 s, and the
+          transcripts are unchanged.</p>
+        <div class="table-scroll"><table>
+          <thead><tr><th>Users at P90 ≤ 1 s, RTX 3060</th><th class="num">First version</th><th class="num">vwedjat now</th><th class="num">lite</th></tr></thead>
+          <tbody>
+            <tr><td>10 s utterances sent at once (burst)</td><td class="num">1</td><td class="num"><strong>64</strong></td><td class="num">64</td></tr>
+            <tr><td>10 s utterances, users talking non-stop (sustain)</td><td class="num">32</td><td class="num"><strong>768</strong></td><td class="num">768</td></tr>
+            <tr><td>Mixed lengths, users talking non-stop</td><td class="num">32</td><td class="num"><strong>320–384</strong></td><td class="num">320</td></tr>
+            <tr><td>Mixed lengths, sent at once</td><td class="num">1</td><td class="num">32–48</td><td class="num"><strong>64</strong></td></tr>
+            <tr><td>Throughput ceiling, 10 s utterances (x real time)</td><td class="num">48</td><td class="num"><strong>841</strong></td><td class="num">828</td></tr>
+            <tr><td>One 10 s utterance alone (P50)</td><td class="num">0.21 s</td><td class="num"><strong>0.04–0.05 s</strong></td><td class="num">0.076 s</td></tr>
+          </tbody>
+        </table></div>
+        <p>The "now" column has two builds measured on the same host as lite: the ranges are the build
+          before and after the last round of changes (bigger batches and the greedy search on the GPU),
+          which helped the 10 s scenarios and hurt the mixed ones; more on that at the end. The first
+          version was measured on another RTX 3060 host. Both builds measured against lite have a WER of
+          2.00% on LibriSpeech test-clean, and every transcript under load matches the same utterance
+          transcribed alone.</p>
+
+        <h2>The model and the load test</h2>
+        <p>The checkpoint is icefall's Zipformer2 for LibriSpeech, converted to safetensors
+          (<a href="https://huggingface.co/dotieuthien/zipformer-en"><code>dotieuthien/zipformer-en</code></a>).
+          A request goes through a Kaldi filterbank (80 mel bins every 10 ms), the encoder (a convolutional
+          front end, then six stacks of 16 layers in all, at frame rates from 50 down to 6.25 per second),
+          and a stateless transducer decoder with greedy search, one token per frame at most.</p>
+        <p>The load test sends LibriSpeech test-clean utterances: either the 55 of 9.75 to 10.25 s, or 300
+          drawn at random (1.4 to 33 s). <em>Burst</em> sends N at once; <em>sustain</em> has N users who
+          each send the next utterance as soon as they have finished saying the last one, so N users make
+          N seconds of audio per second. A level passes when every request succeeds and the P90 latency is
+          at most one second. Both servers were measured on the same machine, each with its own client.</p>
+
+        <h2>Step 1: one batch, the same answers</h2>
+        <p>The first version transcribed requests one by one. Batching the encoder means padding every
+          utterance to the longest of the batch, and the padding must not leak into the real frames. In
+          the Zipformer encoder four kinds of op mix frames, and each needs its own treatment:</p>
+        <ul>
+          <li><strong>Attention</strong> gets a key mask: the scores of keys past an utterance's end are
+            $-\infty$, so the softmax gives them zero weight.</li>
+          <li><strong>Convolutions over time</strong> (the ConvNeXt of the front end and the depthwise
+            convolution of each conv module) see the frames past the end multiplied by zero, which is the
+            zero padding they would have alone.</li>
+          <li><strong>Downsampling</strong> averages groups of $d$ frames with learned weights and pads the
+            last group by repeating the last frame. In a batch, each utterance repeats <em>its own</em> last
+            frame: the frame indices are
+            $\;\mathrm{row}(b, t) = b\,T_\text{in} + \min(t,\ \ell_b - 1)$,
+            a single <code>get_rows</code> for the whole batch.</li>
+          <li><strong>The front-end convolutions</strong> need nothing: a valid output frame only reads
+            valid input frames.</li>
+        </ul>
+        <p>The test that guards this runs utterances of 4.8, 6.6 and 16.7 s alone and in batches, in
+          different orders and with one repeated, and compares the encoder outputs. On the CPU they agree
+          to $1.2 \times 10^{-6}$ (the largest output is about 5.6): only the order of float additions
+          changes. Removing the attention mask, the convolution mask or the per-utterance last frame makes
+          the test fail.</p>
+        <div class="callout">
+          <div class="callout-title">Stricter than the reference</div>
+          <p>icefall's own batched forward is not exactly the per-utterance one: its ConvNeXt does not mask
+            the padding, and its downsampling repeats the last frame of the padded batch rather than of each
+            utterance. So there a short utterance's last frames depend on what it is batched with. Here the
+            output of an utterance does not depend on its batch at all.</p>
+        </div>
+        <p>With batching, a faster C++ filterbank and joiner, and a batch policy that bounds the
+          <em>padded</em> audio of a batch, the same host went from 63 to 181 times real time in process.
+          Then we profiled it before changing anything else.</p>
+
+        <h2>Step 2: profile, don't guess</h2>
+        <p>An Nsight Systems trace of 16 streams of a 10 s utterance showed the same 270 ms cycle over and
+          over for a batch of five utterances:</p>
+<pre><code class="language-text">CPU  |== fbank, 5 utterances ==|launch 2175 kernels|sync|== greedy ==|== fbank, next batch ...
+     145 ms, no CUDA calls      37 ms               21ms  30 ms
+GPU  |________ idle ___________|====== encoder 84 ms =====|________ idle __________________</code></pre>
+        <ul>
+          <li><strong>The GPU was idle two thirds of the time</strong>: the filterbank and the greedy search
+            ran on the CPU, in series with the encoder, on the stage's one thread. Five utterances of 10 s
+            in 0.27 s is 185 times real time, which is the ceiling the load test measured.</li>
+          <li><strong><code>im2col</code> took 44% of the encoder's GPU time.</strong> One of its calls alone,
+            in the ConvNeXt, took 14.3 ms of the 84.</li>
+          <li>A batch launched about 2000 kernels at about 20 µs of CPU each; a batch of one utterance spent
+            more time launching (33 ms) than the GPU spent running (20 ms).</li>
+        </ul>
+
+        <h2>Step 3: depthwise convolutions without im2col</h2>
+        <p>The encoder's convolutions over time are depthwise: each channel is convolved with its own kernel.
+          They were written as <code>im2col</code> followed by a matrix product, which copies every input value
+          once per kernel tap. For the ConvNeXt (a 7 × 7 kernel on 128 channels at 50 frames per second) the
+          input of a batch is about 24 MB and its <code>im2col</code> about 1.2 GB, written, then read back by a
+          product that does 49 multiply-adds per output.</p>
+        <p>ggml has a direct depthwise kernel on CPU, CUDA and Metal, and it accepts the channels-innermost
+          layout the encoder already uses, so the data needs no transpose either: only a view.</p>
+<pre><code class="language-cpp">// Depthwise conv of x [C, W, H, B] (channels innermost) with kernel a [KW, KH, 1, C]
+ggml_tensor * conv_dw(ggml_context * ctx, ggml_tensor * a, ggml_tensor * x, int p0, int p1) {
+    const int64_t KW = a-&gt;ne[0], KH = a-&gt;ne[1], C = a-&gt;ne[3];
+    ggml_tensor * in = ggml_permute(ctx, x, 2, 0, 1, 3); // (W, H, C, B) with C innermost: a view
+    ggml_tensor * k = a;
+    if (!ggml_is_contiguous(in)) {                       // the weights channels-innermost too (a few KB)
+        k = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_permute(ctx, a, 1, 2, 3, 0)), C, 1, KW, KH);
+        k = ggml_permute(ctx, k, 3, 2, 0, 1);
+    }
+    ggml_tensor * y = ggml_conv_2d_dw_direct(ctx, k, in, 1, 1, p0, p1, 1, 1);
+    return ggml_permute(ctx, y, 1, 2, 0, 3);
+}</code></pre>
+        <p>The outputs agree with the old ones to $1.7 \times 10^{-6}$ on the CPU. On an Apple M5, with 16
+          streams, the encoder's time per batch went from 159 to 86 ms; in the next RTX 3060 profile
+          <code>im2col</code> was down from 44% of the GPU time to 4.5%.</p>
+
+        <h2>Step 4: two stages</h2>
+        <p>vwedjat models are pipelines of stages, each with its own thread, scheduler and batch policy. The
+          offline Zipformer became two:</p>
+<pre><code class="language-cpp">return {{
+    {"encoder", SchedulerKind::Simple, enc, "decoder"},  // PCM -&gt; fbank -&gt; encoder frames
+    {"decoder", SchedulerKind::Simple, dec, ""},         // encoder frames -&gt; greedy search -&gt; text
+}};</code></pre>
+        <p>The encoder stage hands each request's encoder frames to the decoder stage and takes the next
+          batch while the decoder searches the last one. The decoder stage batches on its own terms: whatever
+          is ready, up to 64 requests.</p>
+
+        <h2>Step 5: the filterbank on the GPU</h2>
+        <p>On CUDA the encoder stage now computes the filterbank in the same graph as the encoder. ggml has
+          no FFT, but everything before the power spectrum is linear in a frame $\mathbf{x} \in \mathbb{R}^{400}$:
+          DC removal $\mathbf{D}$, pre-emphasis $\mathbf{P}$ ($y_0 = (1-\alpha)x_0$, $y_i = x_i - \alpha x_{i-1}$),
+          the window $\mathbf{W}$ and the DFT $\mathbf{F}$. So the spectrum is one product with a matrix
+          computed once, and the mel energies a second one:</p>
+        <p>$$\mathbf{s} = \mathbf{F}\,\mathbf{W}\,\mathbf{P}\,\mathbf{D}\;\mathbf{x}, \qquad
+          p_k = s_{2k}^2 + s_{2k+1}^2, \qquad \mathbf{f} = \log\max(\mathbf{H}\,\mathbf{p},\ \varepsilon).$$</p>
+        <p>The frames themselves are a view of the samples with a row stride of 160, so they cost no copy.
+          On the CPU backend this matched the C++ filterbank (double-precision FFT) to $4.5 \times 10^{-4}$ on
+          log-mel values up to about 16.</p>
+        <figure class="figure-wide" style="margin: 1.6rem 0;">
+          <img src="fbank.svg" alt="A waveform becomes frames, the frames times one matrix give a spectrum, the spectrum gives mel bands">
+        </figure>
+        <h3>The TF32 trap</h3>
+        <p>On Ampere and later GPUs ggml's CUDA backend multiplies F32 matrices with TF32 tensor cores, which
+          keep 10 bits of mantissa. A quiet bin of a spectrum is a sum of 400 large terms that cancel almost
+          exactly, so rounding the operands to 10 bits leaves an error larger than the bin. We simulated it
+          on the CPU before running on the GPU:</p>
+        <div class="table-scroll"><table>
+          <thead><tr><th>Product, one utterance</th><th class="num">Max $\lvert\Delta\rvert$ of log-mel</th></tr></thead>
+          <tbody>
+            <tr><td>F32</td><td class="num">$3.8 \times 10^{-5}$</td></tr>
+            <tr><td>TF32 operands</td><td class="num"><strong>0.59</strong></td></tr>
+            <tr><td>bfloat16 operands</td><td class="num"><strong>3.3</strong></td></tr>
+            <tr><td>Operands split into three bfloat16 pieces</td><td class="num">$6.7 \times 10^{-5}$</td></tr>
+          </tbody>
+        </table></div>
+        <p>The fix keeps the tensor cores and feeds them only numbers they hold exactly. Each operand splits
+          into three bfloat16 pieces, $x = x_1 + x_2 + x_3$ with $x_1 = \mathrm{bf16}(x)$ and
+          $x_2 = \mathrm{bf16}(x - x_1)$, and the six largest of the nine cross terms give the product to
+          about $2^{-24}$:</p>
+        <p>$$w x \approx w_1 x_1 + w_2 x_1 + w_1 x_2 + w_3 x_1 + w_2 x_2 + w_1 x_3 .$$</p>
+        <p>The six products are one product over a dimension six times longer: the weight pieces are stacked
+          once at load time, the frame pieces in the graph. On the RTX 3060 the filterbank in the graph now
+          matches the C++ one to $4 \times 10^{-5}$.</p>
+
+        <h2>Step 6: the greedy search in replayed graphs</h2>
+        <p>The greedy search takes one step per encoder frame: the joiner, an argmax, and, when the token is not
+          blank, the decoder on the new context. Run as one small graph per frame it would be all launch
+          overhead. Instead a graph takes 16 steps for every utterance of the batch, and keeps the context
+          in the graph:</p>
+        <ul>
+          <li>Every utterance steps on every frame; one past its end is masked, so a 16-step graph has one shape
+            for a given batch size (padded to 8, 16, 32 or 64) and ggml's CUDA backend can record it once and
+            replay it as a CUDA graph.</li>
+          <li>The context is two embeddings per utterance. A step blends in the new one where a token was
+            emitted: $\;\mathbf{e} \leftarrow \mathbf{e} + m\,(\mathbf{e}' - \mathbf{e})$, with $m \in \{0, 1\}$.</li>
+          <li>The decoder's grouped convolution over the two context embeddings is a dense product, built
+            once at load time.</li>
+        </ul>
+        <p>On every backend the tokens are the same as the CPU search's, on all three test utterances.</p>
+
+        <h2>Results</h2>
+        <p>All on one RTX 3060 host, with lite measured on it too. "Two stages" is Steps 1 to 5; "+ GPU greedy"
+          adds Step 6 and batches of up to 16 requests and 240 s of padded audio.</p>
+        <div class="table-scroll"><table>
+          <thead><tr><th>Scenario</th><th class="num">Two stages</th><th class="num">+ GPU greedy</th><th class="num">lite</th></tr></thead>
+          <tbody>
+            <tr><td>Burst, 10 s: users / ceiling</td><td class="num">64 / 728×</td><td class="num">64 / <strong>841×</strong></td><td class="num">64 / 828×</td></tr>
+            <tr><td>Sustain, 10 s: users / P90 at 768 users</td><td class="num">768 / 0.45 s</td><td class="num">768 / 0.28 s</td><td class="num">768 / 0.26 s</td></tr>
+            <tr><td>Sustain, 10 s: x real time at 1024 users (overloaded)</td><td class="num">768×</td><td class="num">899×</td><td class="num">923×</td></tr>
+            <tr><td>Burst, mixed: users / ceiling</td><td class="num">48 / 424×</td><td class="num">32 / 330×</td><td class="num"><strong>64 / 506×</strong></td></tr>
+            <tr><td>Sustain, mixed: users</td><td class="num"><strong>384</strong></td><td class="num">320</td><td class="num">320</td></tr>
+            <tr><td>One 10 s utterance alone (P50)</td><td class="num"><strong>0.044 s</strong></td><td class="num">0.051 s</td><td class="num">0.076 s</td></tr>
+          </tbody>
+        </table></div>
+        <blockquote>Bigger batches pay off when the utterances have the same length, and cost when they
+          don't.</blockquote>
+        <p>With mixed lengths, a batch of 240 s of padded audio can hold one 30 s utterance and a dozen short
+          ones, all padded to 30 s, and attention grows with the square of that length. Grouping utterances of
+          similar length into a batch, as the next step, should keep the gains of big batches without the
+          padding.</p>
+
+        <h2>What's next</h2>
+        <ul>
+          <li>Batches grouped by length, and buffers allocated for the largest batch at startup.</li>
+          <li>Fewer kernels per layer: elementwise ops are now 37% of the encoder's GPU time, and stock ggml
+            fuses few of them.</li>
+          <li>CUDA graphs for the encoder too, which needs a few fixed batch shapes.</li>
+          <li>Long audio in overlapping windows.</li>
+        </ul>
+
+        <h2>Reproduce</h2>
+<pre><code class="language-bash">cmake --preset cuda-release -DCMAKE_CUDA_ARCHITECTURES=native &amp;&amp; cmake --build --preset cuda-release
+build/cuda-release/bin/vwedjat serve --model dotieuthien/zipformer-en --max-running-requests 1100 --enable-metrics --port 8090
+python -m benchmarks --base-url http://127.0.0.1:8090 --dataset librispeech-clean \
+    --min-seconds 9.75 --max-seconds 10.25 --mode sustain --concurrency 128,256,384,512,640,768,1024</code></pre>
+        <p>The code is on the <a href="https://github.com/dotieuthien/vwedjat/tree/zipformer-offline-batch"><code>zipformer-offline-batch</code></a>
+          branch: <code>src/models/zipformer_asr_offline/</code>, with <code>tests/test_zipformer.cpp</code> for the
+          batching, the filterbank and the greedy search.</p>
+      </article>
+    </div>
+
+    <aside class="toc">
+      <div class="toc-title">On this page</div>
+      <nav data-toc></nav>
+    </aside>
+  </div>
+</main>
+
+<footer data-site-footer></footer>
+</body>
+</html>

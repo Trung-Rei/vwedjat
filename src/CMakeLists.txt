@@ -60,6 +60,7 @@ if (VWEDJAT_BUILD_SERVER)
         serve/protocol.cpp
         serve/audio.cpp
         serve/model_source.cpp
+        serve/admission.cpp
     )
     target_include_directories(vwedjat_serve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(vwedjat_serve

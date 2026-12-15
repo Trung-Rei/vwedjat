@@ -139,8 +139,7 @@ int bench(int argc, char ** argv) {
             return argv[++i];
         };
         if (a == "--model")              o.source.model = value();
-        else if (a == "--format")        o.source.format = value();
-        else if (a == "--quant")         o.source.quant = value();
+        else if (a == "--load-format")   o.source.load_format = value();
         else if (a == "--revision")      o.revision = value();
         else if (a == "--download-dir")  o.download_dir = value();
         else if (a == "--device")        o.device = value();

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600" role="img" aria-label="A waveform becomes frames, the frames times one matrix give a spectrum, the spectrum gives mel bands">
+  <rect width="1200" height="600" fill="#f5f4f2"/>
+  <!-- waveform -->
+  <polyline fill="none" stroke="#f5c400" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"
+    points="70,300 95,250 120,340 145,210 170,380 195,230 220,350 245,270 270,330 295,190 320,400 345,260 370,320"/>
+  <!-- frames: overlapping windows -->
+  <g fill="none" stroke="#f5c400" stroke-opacity="0.45" stroke-width="3">
+    <rect x="80" y="170" width="130" height="260" rx="10"/>
+    <rect x="140" y="160" width="130" height="280" rx="10"/>
+    <rect x="200" y="150" width="130" height="300" rx="10"/>
+  </g>
+  <!-- arrow -->
+  <path d="M410 300 h70" stroke="#141414" stroke-width="5" stroke-linecap="round"/>
+  <path d="M470 286 l16 14 l-16 14" fill="none" stroke="#141414" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- the matrix M -->
+  <g transform="translate(520 160)">
+    <rect width="230" height="280" rx="14" fill="#ffffff" stroke="#141414" stroke-width="4"/>
+    <g fill="#f5c400">
+      <rect x="22" y="24" width="186" height="14" rx="7" opacity="0.9"/>
+      <rect x="22" y="52" width="186" height="14" rx="7" opacity="0.75"/>
+      <rect x="22" y="80" width="186" height="14" rx="7" opacity="0.6"/>
+      <rect x="22" y="108" width="186" height="14" rx="7" opacity="0.5"/>
+      <rect x="22" y="136" width="186" height="14" rx="7" opacity="0.4"/>
+      <rect x="22" y="164" width="186" height="14" rx="7" opacity="0.32"/>
+      <rect x="22" y="192" width="186" height="14" rx="7" opacity="0.25"/>
+      <rect x="22" y="220" width="186" height="14" rx="7" opacity="0.18"/>
+      <rect x="22" y="248" width="186" height="14" rx="7" opacity="0.12"/>
+    </g>
+    <text x="115" y="-22" text-anchor="middle" font-family="Montserrat, sans-serif" font-size="40" font-weight="700" fill="#141414">M = F W P D</text>
+  </g>
+  <!-- arrow -->
+  <path d="M790 300 h70" stroke="#141414" stroke-width="5" stroke-linecap="round"/>
+  <path d="M850 286 l16 14 l-16 14" fill="none" stroke="#141414" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- mel bands -->
+  <g fill="#f5c400">
+    <rect x="900" y="330" width="22" height="110" rx="4"/>
+    <rect x="930" y="250" width="22" height="190" rx="4"/>
+    <rect x="960" y="190" width="22" height="250" rx="4"/>
+    <rect x="990" y="230" width="22" height="210" rx="4"/>
+    <rect x="1020" y="290" width="22" height="150" rx="4"/>
+    <rect x="1050" y="320" width="22" height="120" rx="4"/>
+    <rect x="1080" y="360" width="22" height="80" rx="4"/>
+    <rect x="1110" y="390" width="22" height="50" rx="4"/>
+  </g>
+</svg>

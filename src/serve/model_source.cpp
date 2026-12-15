@@ -1,4 +1,4 @@
-// --model-path: a local path, or a Hugging Face repo downloaded once.
+// --model: a local path, or a Hugging Face repo downloaded once.
 
 #include "serve/model_source.hpp"
 
@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <regex>
 #include <stdexcept>
@@ -85,27 +86,36 @@ std::string quants_of(const std::vector<HfFile> & ggufs) {
 
 } // namespace
 
+std::pair<std::string, std::string> split_quant_tag(const std::string & model) {
+    static const std::regex tagged(R"(^([A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+):([A-Za-z0-9_]+)$)");
+    std::smatch m;
+    if (std::regex_match(model, m, tagged)) return {m[1].str(), m[2].str()};
+    return {model, ""};
+}
+
 bool is_hf_repo(const std::string & model) {
-    static const std::regex repo(R"(^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$)");
+    static const std::regex repo(R"(^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+(:[A-Za-z0-9_]+)?$)");
     if (!std::regex_match(model, repo)) return false;
-    const std::string name = lower(model);
-    if (ends_with(name, ".gguf") || ends_with(name, ".safetensors")) return false; // a file, even if missing
     std::error_code ec;
-    return !fs::exists(model, ec); // a local "dir/file" wins
+    if (fs::exists(model, ec)) return false; // a local "dir/file" wins
+    const std::string name = lower(split_quant_tag(model).first);
+    if (ends_with(name, ".gguf") || ends_with(name, ".safetensors")) return false; // a file, even if missing
+    return !fs::exists(split_quant_tag(model).first, ec);
 }
 
 HfPlan plan_hf_download(const std::vector<HfFile> & repo_files, const ModelSource & src) {
-    const std::string & repo = src.model;
+    const auto [repo, quant] = split_quant_tag(src.model);
     std::vector<HfFile> ggufs;
     for (const auto & f : repo_files) {
         if (is_model_gguf(f.path)) ggufs.push_back(f);
     }
     const bool safetensors = has_safetensors(repo_files);
 
-    std::string format = lower(src.format);
-    if (format.empty()) {
+    std::string format = lower(src.load_format);
+    if ((format.empty() || format == "auto") && !quant.empty()) format = "gguf"; // repo:QUANT names a GGUF file
+    if (format.empty() || format == "auto") {
         if (!ggufs.empty() && safetensors) {
-            throw std::invalid_argument(repo + " has GGUF and safetensors files: add --format gguf or --format safetensors");
+            throw std::invalid_argument(repo + " has GGUF and safetensors files: add --load-format gguf or --load-format safetensors");
         }
         if (!ggufs.empty())   format = "gguf";
         else if (safetensors) format = "safetensors";
@@ -115,24 +125,27 @@ HfPlan plan_hf_download(const std::vector<HfFile> & repo_files, const ModelSourc
     HfPlan plan;
     if (format == "safetensors") {
         if (!safetensors) throw std::invalid_argument(repo + " has no config.json + .safetensors");
-        if (!src.quant.empty()) throw std::invalid_argument("--quant picks a GGUF file; " + repo + " is loaded from safetensors");
+        if (!quant.empty()) throw std::invalid_argument(src.model + ": a :" + quant + " tag picks a GGUF file, and --load-format is safetensors");
         for (const auto & f : repo_files) {
             if (is_safetensors_side(f.path)) plan.files.push_back(f);
         }
         return plan;
     }
-    if (format != "gguf") throw std::invalid_argument("--format is gguf or safetensors, not " + src.format);
-    if (ggufs.empty()) throw std::invalid_argument(repo + " has no GGUF file");
+    if (format != "gguf") throw std::invalid_argument("--load-format is auto, gguf or safetensors, not " + src.load_format);
+    if (ggufs.empty()) {
+        throw std::invalid_argument(repo + " has no GGUF file" + (quant.empty() ? "" : " for the :" + quant + " tag"));
+    }
 
     std::vector<HfFile> matches;
-    if (src.quant.empty()) {
+    if (quant.empty()) {
         if (ggufs.size() > 1) {
-            throw std::invalid_argument(repo + " has several GGUF files: add --quant (" + quants_of(ggufs) + ")");
+            throw std::invalid_argument(repo + " has several GGUF files: pick one with " + repo + ":QUANT (" +
+                                        quants_of(ggufs) + ")");
         }
         matches = ggufs;
     } else {
         std::string escaped; // a quant is [A-Za-z0-9_]; escape anything else
-        for (char c : src.quant) {
+        for (char c : quant) {
             if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') escaped += '\\';
             escaped += c;
         }
@@ -141,7 +154,7 @@ HfPlan plan_hf_download(const std::vector<HfFile> & repo_files, const ModelSourc
             if (std::regex_search(f.path, token)) matches.push_back(f);
         }
         if (matches.empty()) {
-            throw std::invalid_argument(repo + " has no --quant " + src.quant + " (it has " + quants_of(ggufs) + ")");
+            throw std::invalid_argument(repo + " has no GGUF file for :" + quant + " (it has " + quants_of(ggufs) + ")");
         }
     }
     static const std::regex split(R"(-\d{5}-of-\d{5}\.gguf$)", std::regex::icase);
@@ -151,7 +164,7 @@ HfPlan plan_hf_download(const std::vector<HfFile> & repo_files, const ModelSourc
     if (matches.size() > 1) {
         std::vector<std::string> names;
         for (const auto & f : matches) names.push_back(f.path);
-        throw std::invalid_argument("--quant " + src.quant + " matches several files of " + repo + ": " + join(names));
+        throw std::invalid_argument(":" + quant + " matches several files of " + repo + ": " + join(names));
     }
     plan.files = matches;
     plan.load  = matches.front().path;
@@ -159,20 +172,31 @@ HfPlan plan_hf_download(const std::vector<HfFile> & repo_files, const ModelSourc
 }
 
 std::string default_download_dir() {
-    if (const char * dir = std::getenv("VWEDJAT_CACHE")) return dir;
+    auto env = [](const char * name) -> std::string {
+        const char * v = std::getenv(name);
+        return v && *v ? v : "";
+    };
+    if (std::string dir = env("HF_HUB_CACHE"); !dir.empty()) return dir;
+    if (std::string home = env("HF_HOME"); !home.empty()) return (fs::path(home) / "hub").string();
+    if (std::string xdg = env("XDG_CACHE_HOME"); !xdg.empty()) return (fs::path(xdg) / "huggingface" / "hub").string();
 #ifdef _WIN32
-    if (const char * local = std::getenv("LOCALAPPDATA")) return std::string(local) + "\\vwedjat";
+    std::string home = env("USERPROFILE");
+#else
+    std::string home = env("HOME");
 #endif
-    if (const char * xdg = std::getenv("XDG_CACHE_HOME")) return std::string(xdg) + "/vwedjat";
-    if (const char * home = std::getenv("HOME")) return std::string(home) + "/.cache/vwedjat";
-    return ".cache/vwedjat";
+    return (fs::path(home.empty() ? "." : home) / ".cache" / "huggingface" / "hub").string();
 }
 
-// --format / --quant on a local path would be silently ignored, so they are refused
+std::string hf_repo_dir(const std::string & cache, const std::string & repo) {
+    std::string name = "models--" + repo;
+    for (size_t at = name.find('/'); at != std::string::npos; at = name.find('/', at)) name.replace(at, 1, "--");
+    return (fs::path(cache) / name).string();
+}
+
+// --load-format on a local path would be silently ignored, so it is refused
 static void check_local(const ModelSource & src) {
-    if (!src.format.empty() || !src.quant.empty()) {
-        throw std::invalid_argument("--format and --quant pick files of a Hugging Face repo; " + src.model +
-                                    " is a local path");
+    if (!src.load_format.empty() && lower(src.load_format) != "auto") {
+        throw std::invalid_argument("--load-format picks files of a Hugging Face repo; " + src.model + " is a local path");
     }
 }
 
@@ -216,6 +240,25 @@ httplib::Result get(std::string url, const httplib::ContentReceiver & receive,
         if (hop == 10) throw std::runtime_error("too many redirects from " + base + url);
         url = res->get_header_value("Location");
     }
+}
+
+// the commit a branch, tag or commit names
+std::string resolve_commit(const std::string & repo, const std::string & revision) {
+    std::string body;
+    const auto res = get("/api/models/" + repo + "/revision/" + revision, [&](const char * data, size_t n) {
+        body.append(data, n);
+        return true;
+    });
+    if (!res) throw std::runtime_error("cannot reach huggingface.co: " + httplib::to_string(res.error()));
+    if (res->status == 401 || res->status == 404) {
+        throw std::runtime_error(repo + " (" + revision + ") not found on Hugging Face, or private: set HF_TOKEN");
+    }
+    if (res->status != 200) {
+        throw std::runtime_error("looking up " + repo + " (" + revision + "): HTTP " + std::to_string(res->status));
+    }
+    const std::string sha = nlohmann::json::parse(body).value("sha", "");
+    if (sha.empty()) throw std::runtime_error("looking up " + repo + " (" + revision + "): no commit in the answer");
+    return sha;
 }
 
 std::vector<HfFile> list_repo(const std::string & repo, const std::string & revision) {
@@ -284,9 +327,16 @@ std::string resolve_model_path(const ModelSource & src, const std::string & revi
         check_local(src);
         return src.model;
     }
-    const HfPlan   plan = plan_hf_download(list_repo(src.model, revision), src);
-    const fs::path dir  = fs::path(download_dir.empty() ? default_download_dir() : download_dir) / src.model / revision;
-    for (const auto & f : plan.files) download(src.model, revision, f, dir / f.path);
+    const std::string id     = split_quant_tag(src.model).first; // the repo, without its :QUANT tag
+    const std::string commit = resolve_commit(id, revision);
+    const HfPlan      plan   = plan_hf_download(list_repo(id, commit), src);
+    const fs::path    repo   = hf_repo_dir(download_dir.empty() ? default_download_dir() : download_dir, id);
+    const fs::path    dir    = repo / "snapshots" / commit;
+    for (const auto & f : plan.files) download(id, commit, f, dir / f.path);
+    if (revision != commit) { // a branch or tag: which commit it was, as huggingface_hub records it
+        fs::create_directories(repo / "refs");
+        std::ofstream(repo / "refs" / revision, std::ios::binary) << commit;
+    }
     return (plan.load.empty() ? dir : dir / plan.load).string();
 }
 

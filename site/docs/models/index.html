@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Models · vwedjat</title>
+  <meta name="description" content="Supported models, checkpoints and pipelines.">
+  <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Oswald:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../assets/site.js"></script>
+</head>
+<body data-root="../../" data-doc="models">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>Models</h1>
+      <p class="lead">Each model is a pipeline of stages. <code>vwedjat inspect --model M</code> prints its hparams and pipeline without loading weights.</p>
+
+      <h2>Supported models</h2>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Model</th><th>Task</th><th>Checkpoint</th></tr></thead>
+        <tbody>
+          <tr><td><a href="https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b">Nemotron 3.5 ASR Streaming 0.6B</a></td><td>speech recognition, streaming, multilingual</td><td><code>--load-format gguf</code> (Q8_0, 742 MB) or <code>--load-format safetensors</code> (F32, 2.5 GB)</td></tr>
+          <tr><td><a href="https://huggingface.co/dotieuthien/zipformer-streaming-en">Streaming Zipformer</a> (icefall, LibriSpeech)</td><td>speech recognition, streaming, English</td><td>safetensors F32, 262 MB (in review)</td></tr>
+          <tr><td><a href="https://huggingface.co/dotieuthien/zipformer-en">Zipformer</a> (icefall, LibriSpeech)</td><td>speech recognition, whole utterance, English</td><td>safetensors F32, 260 MB (in review)</td></tr>
+          <tr><td>CosyVoice3</td><td>text to speech</td><td>in progress</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2>Pipelines</h2>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Model</th><th>Stages [batch policy]</th></tr></thead>
+        <tbody>
+          <tr><td><code>nemotron-3.5-asr-streaming</code></td><td><code>asr</code> [session]</td></tr>
+          <tr><td><code>cosyvoice-3-tts-streaming</code></td><td><code>preprocessing</code> [simple] → <code>tts_engine</code> [omni] → <code>vocoder</code> [streaming_vocoder]</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2>Checkpoints</h2>
+      <ul>
+        <li><strong>Nemotron, GGUF:</strong> NVIDIA's <code>nemotron-3.5-asr-streaming-0.6b.q8_0.gguf</code>. Other GGUFs of this
+          model on Hugging Face use other schemas and do not load.</li>
+        <li><strong>Nemotron, safetensors:</strong> the same repo's <code>model.safetensors</code> (F32) with transformers'
+          configs; the transcripts match the GGUF's.</li>
+      </ul>
+      <p>Adding a model: see <a href="https://github.com/dotieuthien/vwedjat/blob/main/docs/development.md#add-a-model">the developer guide</a>.</p>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

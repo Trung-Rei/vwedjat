@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenAI-compatible server · vwedjat</title>
+  <meta name="description" content="Endpoints of vwedjat serve.">
+  <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Oswald:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../assets/site.js"></script>
+</head>
+<body data-root="../../" data-doc="server">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>OpenAI-compatible server</h1>
+      <p class="lead"><code>vwedjat serve</code> speaks the OpenAI audio API, plus a web UI, metrics and API docs.</p>
+
+      <h2>Endpoints</h2>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Endpoint</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>GET /</code></td><td>Web UI: upload audio, or record and watch the text appear as you speak; text to speech when a TTS model is served.</td></tr>
+          <tr><td><code>POST /v1/audio/transcriptions</code></td><td>multipart <code>file</code> (WAV at the model's rate), <code>model</code>, <code>response_format</code> (<code>json</code>, <code>text</code>), <code>stream</code> (SSE <code>transcript.text.delta</code> events)</td></tr>
+          <tr><td><code>GET /v1/realtime</code> (WebSocket)</td><td>Live transcription with OpenAI Realtime events</td></tr>
+          <tr><td><code>POST /v1/audio/speech</code></td><td>JSON <code>input</code>, <code>model</code>, <code>voice</code>, <code>response_format</code> (<code>wav</code>, <code>pcm</code>), <code>stream</code></td></tr>
+          <tr><td><code>GET /v1/models</code>, <code>/model_info</code>, <code>/health</code></td><td>What is served, and whether it is up</td></tr>
+          <tr><td><code>GET /metrics</code></td><td>Prometheus, with <code>--enable-metrics</code></td></tr>
+          <tr><td><code>GET /docs</code>, <code>/openapi.json</code></td><td>Swagger UI and the OpenAPI description</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2>Transcriptions</h2>
+      <pre><code class="language-bash">curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav  # JSON
+curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F response_format=text
+curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  # SSE</code></pre>
+
+      <h2>Live transcription</h2>
+      <p>Open a WebSocket to <code>/v1/realtime</code>, send <code>input_audio_buffer.append</code> (base64 PCM16, or
+        binary frames of raw PCM16) at the model's rate, then <code>input_audio_buffer.commit</code>. You receive
+        <code>conversation.item.input_audio_transcription.delta</code> as you speak and <code>.completed</code> at the end.</p>
+
+      <h2>Load control</h2>
+      <p>Each model takes up to <code>--max-running-requests</code> requests in its pipeline at once (256 by default).
+        Up to <code>--max-queued-requests</code> more (256) wait for a place, in arrival order. Past both, the server
+        answers <code>503</code> at once with a <code>server is busy</code> error, so an overloaded client learns it
+        right away and can retry, instead of waiting without end. A live session on <code>/v1/realtime</code>
+        holds a place for as long as it is open.</p>
+
+      <h2>Text to speech</h2>
+      <pre><code class="language-bash">curl localhost:8080/v1/audio/speech -H &#x27;content-type: application/json&#x27; \
+    -d &#x27;{&quot;model&quot;: &quot;cosyvoice-3-tts-streaming&quot;, &quot;input&quot;: &quot;Hello!&quot;, &quot;response_format&quot;: &quot;wav&quot;}&#x27; -o hello.wav</code></pre>
+      <div class="callout warning"><div class="callout-title">In progress</div>
+        <p>CosyVoice3 is not complete yet; the endpoint is there for when it is.</p></div>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>
