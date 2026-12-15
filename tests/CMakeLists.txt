@@ -46,6 +46,11 @@ if (TARGET vwedjat_serve) # server-side code: WAV
     target_include_directories(test_webui PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME test_webui COMMAND test_webui)
 
+    add_executable(test_transcription_chunking test_transcription_chunking.cpp)
+    target_link_libraries(test_transcription_chunking PRIVATE vwedjat_serve httplib::httplib nlohmann_json::nlohmann_json)
+    target_include_directories(test_transcription_chunking PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_test(NAME test_transcription_chunking COMMAND test_transcription_chunking)
+
     add_executable(test_openapi test_openapi.cpp)
     target_link_libraries(test_openapi PRIVATE vwedjat_serve nlohmann_json::nlohmann_json)
     target_include_directories(test_openapi PRIVATE ${PROJECT_SOURCE_DIR}/src)

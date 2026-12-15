@@ -71,6 +71,7 @@ Binaries go to `build/<preset>/bin/`.
 vwedjat devices                              # CPU, CUDA0, Metal, ...
 vwedjat transcribe --model M [--device D] speech.wav
 vwedjat serve --model M [--device D] [--host 0.0.0.0] [--port 8080] [--enable-metrics] [--no-webui]
+              [--max-audio-clip-s 30] [--max-total-audio-s 3600] [--max-concurrent-chunks 8]
 vwedjat bench --model M [--device D] [--streams N] [--realtime] speech.wav
 vwedjat inspect --model M                    # hparams and pipeline, without loading weights
 ```
@@ -94,7 +95,7 @@ serve several models; `--format`, `--quant` and `--served-model-name` apply to t
 | Endpoint | |
 |---|---|
 | `GET /` | Web UI: upload audio (any format the browser decodes), or record and watch the text appear as you speak; text to speech when a TTS model is served. `--no-webui` turns it off |
-| `POST /v1/audio/transcriptions` | multipart `file` (WAV at the model's rate), `model`, `response_format` (`json`, `text`), `stream` (SSE `transcript.text.delta` events) |
+| `POST /v1/audio/transcriptions` | multipart `file` (WAV at the model's rate), `model`, `response_format` (`json`, `text`), `stream` (SSE `transcript.text.delta` events). With offline models, audio longer than `--max-audio-clip-s` is split at quiet points into chunks transcribed in parallel (`--max-concurrent-chunks`), and audio longer than `--max-total-audio-s` is refused |
 | `GET /v1/realtime` (WebSocket) | Live transcription, OpenAI Realtime events: send `input_audio_buffer.append` (base64 PCM16, or binary frames of raw PCM16) at the model's rate, then `input_audio_buffer.commit`; receive `conversation.item.input_audio_transcription.delta` as you speak and `.completed` |
 | `POST /v1/audio/speech` | JSON `input`, `model`, `voice`, `response_format` (`wav`, `pcm`), `stream` |
 | `GET /v1/models`, `GET /model_info`, `GET /health` | |

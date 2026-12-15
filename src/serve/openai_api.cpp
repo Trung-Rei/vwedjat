@@ -9,10 +9,14 @@
 
 #include <httplib.h>
 
+#include <cstdio>
+#include <deque>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace vwedjat::serve {
 
@@ -74,6 +78,118 @@ struct OpenStream {
     }
 };
 
+// The chunks of a long upload (transcription_chunking), each a request of its own, up
+// to max_in_flight of them at once, read in order. A silent chunk is not decoded.
+struct ChunkedTranscription {
+    Client *                                    client = nullptr;
+    std::vector<float>                          pcm;
+    int                                         sample_rate = 0;
+    std::vector<ChunkSpan>                      spans;
+    std::string                                 language;
+    int                                         max_in_flight = 1;
+    size_t                                      next_submit = 0, next_read = 0;
+    std::deque<std::pair<size_t, std::string>>  in_flight; // span index, request id
+    std::string                                 text;      // transcript so far
+
+    bool done() const { return next_read == spans.size(); }
+
+    // the text of the next chunk; `error` is set when it failed, and the rest is aborted
+    std::string next(std::string & error) {
+        fill();
+        const size_t i = next_read++;
+        if (!spans[i].has_speech) return "";
+        const std::string id = in_flight.front().second;
+        in_flight.pop_front();
+        std::string out;
+        for (;;) {
+            StreamItem item = client->recv(id);
+            if (!item.error.empty()) {
+                char where[96];
+                std::snprintf(where, sizeof where, "transcription failed for chunk %zu (%.1fs-%.1fs): ", i,
+                              double(spans[i].start) / sample_rate, double(spans[i].end) / sample_rate);
+                error = where + item.error;
+                abort();
+                return "";
+            }
+            out += item.data.text;
+            if (item.done) break;
+        }
+        fill();
+        return out;
+    }
+
+    void abort() {
+        for (const auto & f : in_flight) client->abort(f.second);
+        in_flight.clear();
+    }
+
+    // submits chunks in order while fewer than max_in_flight are
+    void fill() {
+        while (next_submit < spans.size() && int(in_flight.size()) < max_in_flight) {
+            const ChunkSpan & s = spans[next_submit];
+            if (s.has_speech) {
+                OmniRequest request;
+                request.inputs.pcm.assign(pcm.begin() + s.start, pcm.begin() + s.end);
+                if (!language.empty()) request.params["language"] = language;
+                in_flight.emplace_back(next_submit, client->submit(request));
+            }
+            ++next_submit;
+        }
+    }
+};
+
+void send_transcript(httplib::Response & res, const std::string & text, const std::string & response_format) {
+    if (response_format == "text") {
+        res.set_content(text, "text/plain; charset=utf-8");
+    } else {
+        send_json(res, {{"text", text}});
+    }
+}
+
+void transcribe_chunks(std::shared_ptr<ChunkedTranscription> st, bool stream, const std::string & response_format,
+                       httplib::Response & res) {
+    // the first chunk before the response starts, so that a failure still gets a status code
+    std::string error;
+    std::string first = st->next(error);
+    if (!error.empty()) return send_failure(res, error);
+
+    if (!stream) {
+        append_transcript_part(st->text, first);
+        while (!st->done()) {
+            const std::string part = st->next(error);
+            if (!error.empty()) return send_failure(res, error);
+            append_transcript_part(st->text, part);
+        }
+        return send_transcript(res, st->text, response_format);
+    }
+
+    auto pending = std::make_shared<std::optional<std::string>>(std::move(first));
+    res.set_chunked_content_provider("text/event-stream",
+        [st, pending](size_t, httplib::DataSink & sink) {
+            std::string part, error;
+            if (*pending) {
+                part = std::move(**pending);
+                pending->reset();
+            } else {
+                part = st->next(error);
+            }
+            std::string out;
+            if (!error.empty()) {
+                out = sse({{"type", "error"}, {"error", {{"message", error}}}});
+            } else {
+                const std::string delta = append_transcript_part(st->text, part);
+                if (!delta.empty()) out += sse({{"type", "transcript.text.delta"}, {"delta", delta}});
+                if (st->done()) out += sse({{"type", "transcript.text.done"}, {"text", st->text}});
+            }
+            if (!out.empty() && !sink.write(out.data(), out.size())) return false;
+            if (!error.empty() || st->done()) sink.done();
+            return true;
+        },
+        [st](bool success) {
+            if (!success) st->abort(); // client went away
+        });
+}
+
 //
 // POST /v1/audio/transcriptions
 //
@@ -89,19 +205,43 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
     form.response_format = field("response_format", "json");
     form.stream          = field("stream", "false") == "true";
 
-    Client * client = nullptr;
-    Audio    audio;
+    ServedModel *          m      = nullptr;
+    Client *               client = nullptr;
+    Audio                  audio;
+    std::vector<ChunkSpan> spans;
     try {
         form.validate();
-        client = pick(models, Task::ASR, form.model);
-        if (!client) throw ProtocolError("no ASR model is loaded");
+        m = pick_model(models, Task::ASR, form.model);
+        if (!m) throw ProtocolError("no ASR model is loaded");
+        client = m->client.get();
         audio = decode_wav(form.file);
         if (audio.sample_rate != int(client->model().sample_rate())) { // TODO: resample
             throw ProtocolError("expected " + std::to_string(client->model().sample_rate()) +
                                 " Hz audio, got " + std::to_string(audio.sample_rate));
         }
+        const double duration = double(audio.samples.size()) / audio.sample_rate;
+        if (needs_chunking(duration, m->chunking)) {
+            check_total_duration(duration, m->chunking);
+            spans = plan_audio_chunks(audio.samples, audio.sample_rate, m->chunking);
+        } else if (m->chunking.max_native_clip_s > 0 && duration > m->chunking.max_native_clip_s) {
+            char msg[128];
+            std::snprintf(msg, sizeof msg, "%s accepts audio up to %g seconds, got %.3f seconds", m->name.c_str(),
+                          m->chunking.max_native_clip_s, duration);
+            throw ProtocolError(msg);
+        }
     } catch (const std::exception & e) {
         return send_error(res, e.what(), 400);
+    }
+
+    if (!spans.empty()) {
+        auto st           = std::make_shared<ChunkedTranscription>();
+        st->client        = client;
+        st->pcm           = std::move(audio.samples);
+        st->sample_rate   = audio.sample_rate;
+        st->spans         = std::move(spans);
+        st->language      = form.language;
+        st->max_in_flight = m->chunking.max_concurrent_chunks;
+        return transcribe_chunks(st, form.stream, form.response_format, res);
     }
 
     OmniRequest request;
@@ -121,12 +261,7 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
             text += item.data.text;
             if (item.done) break;
         }
-        if (form.response_format == "text") {
-            res.set_content(text, "text/plain; charset=utf-8");
-        } else {
-            send_json(res, {{"text", text}});
-        }
-        return;
+        return send_transcript(res, text, form.response_format);
     }
 
     res.set_chunked_content_provider("text/event-stream",

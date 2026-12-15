@@ -2,7 +2,7 @@
 //
 //   vwedjat serve --model M [--format F] [--quant Q] [--served-model-name N] [--model M ...]
 //                 [--device D] [--host H] [--port P] [--threads N] [--enable-metrics] [--no-webui]
-//                 [--trace FILE]
+//                 [--trace FILE] [--max-audio-clip-s S] [--max-total-audio-s S] [--max-concurrent-chunks N]
 //   vwedjat transcribe --model M [--format F] [--quant Q] [--device D] AUDIO.wav
 //   vwedjat bench --model M [--format F] [--quant Q] [--device D] [--streams N] [--rounds R]
 //                 [--realtime] (AUDIO.wav | --text T)
@@ -52,6 +52,11 @@ static int usage(FILE * out, int code) {
         "        --enable-metrics           Prometheus metrics at GET /metrics\n"
         "        --no-webui                 no web page at GET / to try the models\n"
         "        --trace FILE               Chrome trace of stage batches and model steps (ui.perfetto.dev)\n"
+        "        --max-audio-clip-s S       transcriptions longer than this are split into chunks of at most\n"
+        "                                   S seconds, each a request, cut at quiet points (default 30;\n"
+        "                                   models that take whole utterances)\n"
+        "        --max-total-audio-s S      refuse longer transcriptions, 0 = no limit (default 3600)\n"
+        "        --max-concurrent-chunks N  chunks of one transcription in flight at once (default 8)\n"
         "  transcribe --model M AUDIO.wav\n"
         "                                   stream a WAV file (at the model's rate) through an ASR model\n"
         "  bench --model M (AUDIO.wav | --text TEXT)\n"
@@ -150,6 +155,9 @@ static int serve(int argc, char ** argv) {
         else if (a == "--enable-metrics") args.enable_metrics = true;
         else if (a == "--no-webui")      args.webui = false;
         else if (a == "--trace")         args.trace_path = value();
+        else if (a == "--max-audio-clip-s")      args.audio_chunking.max_audio_clip_s = std::stod(value());
+        else if (a == "--max-total-audio-s")     args.audio_chunking.max_total_audio_s = std::stod(value());
+        else if (a == "--max-concurrent-chunks") args.audio_chunking.max_concurrent_chunks = std::stoi(value());
         else throw std::invalid_argument("unknown option " + a);
     }
     return launch_server(args);

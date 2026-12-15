@@ -14,6 +14,8 @@
 #include <vwedjat/model.hpp>
 #include <vwedjat/pipeline.hpp>
 
+#include "serve/transcription_chunking.hpp"
+
 #include <memory>
 #include <vector>
 
@@ -29,6 +31,7 @@ struct ServedModel {
     std::unique_ptr<Model>          model;
     std::unique_ptr<PipelineRunner> runner;
     std::unique_ptr<Client>         client;
+    ResolvedAudioChunking           chunking; // long uploads to /v1/audio/transcriptions
 };
 
 // The routes. `webui`: GET / serves a page to try the models from a browser.

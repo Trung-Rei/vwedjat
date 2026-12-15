@@ -33,6 +33,7 @@ Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts
 | `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)` |
 | `Client` (`pipeline/client.cpp`) | `Client` | What the server (or an app) calls: `submit`, `open_session` / `append_session` / `close_session`, `recv`, `abort` |
 | `serve/openai_api`, `serve/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
+| `serve/transcription_chunking` | same | Long uploads to `/v1/audio/transcriptions`: split at quiet points into chunks of at most `--max-audio-clip-s`, each a request of its own, texts joined; for models whose `PipelineConfig` sets `allow_audio_chunking` |
 
 Each stage thread runs this loop:
 
@@ -107,7 +108,7 @@ Checkpoints:
 ```
 include/vwedjat/            public API
   proto.hpp                   StagePayload, OmniRequest, RequestState, StreamItem
-  config.hpp                  PipelineConfig, StageConfig
+  config.hpp                  PipelineConfig, StageConfig, AudioChunkingConfig
   scheduler.hpp               Scheduler, Request, ScheduleBatch, SchedulerKind, SchedulerParams
   batch_policy.hpp            BatchPolicy, the default policies, stage_batch_policy()
   model_runner.hpp            ModelRunner, ModelRunnerOutput
@@ -200,7 +201,9 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
      - `matches()`;
      - one `ModelRunner` per stage;
      - the `Model` class, whose `pipeline_config()` lists the stages and their default batch policies and
-       whose `create_model_runner()` builds the runners;
+       whose `create_model_runner()` builds the runners. An ASR model that takes whole utterances sets
+       `allow_audio_chunking` (and `max_native_clip_s` when it has a limit), so the server splits long
+       uploads instead of running them whole;
      - `load_<name>()` at the end.
    - One set of tensor names, the GGUF's when there is a GGUF. A safetensors checkpoint
      that names them otherwise is mapped with `ml.rename(Format::Safetensors, rules)`

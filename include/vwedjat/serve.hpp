@@ -2,6 +2,8 @@
 
 // OpenAI-compatible HTTP server (sglang_omni/serve/). `vwedjat serve` calls launch_server().
 
+#include <vwedjat/config.hpp>
+
 #include <string>
 #include <vector>
 
@@ -26,6 +28,7 @@ struct ServerArgs {
     bool                     enable_metrics = false; // GET /metrics, Prometheus text format
     bool                     webui = true;      // GET /: a page to try the models in a browser
     std::string              trace_path;        // Chrome trace of stage batches and model spans; empty = none
+    AudioChunkingConfig      audio_chunking;    // long uploads to POST /v1/audio/transcriptions
 };
 
 // Loads the models, starts their pipelines and serves until SIGINT / SIGTERM.

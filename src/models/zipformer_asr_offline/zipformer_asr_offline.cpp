@@ -186,7 +186,8 @@ public:
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         if (!encoder_) throw std::runtime_error("zipformer-asr-offline: the model was loaded without weights");
         const size_t n = batch.items.size();
-        // TODO: split long audio into windows; the attention is quadratic in its length
+        // The attention is quadratic in the length: the server splits long uploads into chunks
+        // (allow_audio_chunking), so a request is at most --max-audio-clip-s long from there.
         if (in_graph_) {
             std::vector<const std::vector<float> *> pcm;
             for (const StagePayload & in : inputs) pcm.push_back(&in.pcm);
@@ -354,10 +355,12 @@ public:
         dec.max_slots       = 64;
         dec.max_batch_seqs  = 64;
         dec.max_batch_units = int64_t(64) * 30 * 25 * s_.p.joiner_dim; // 64 requests of 30 s at 25 encoder frames per second
-        return {{
+        PipelineConfig config{{
             {"encoder", SchedulerKind::Simple, enc, "decoder"},
             {"decoder", SchedulerKind::Simple, dec, ""},
         }};
+        config.allow_audio_chunking = true; // whole utterances: a chunk is one more utterance
+        return config;
     }
 
     std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig & stage) const override {
