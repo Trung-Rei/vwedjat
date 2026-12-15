@@ -40,6 +40,10 @@
       <pre><code class="language-bash">curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav  # JSON
 curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F response_format=text
 curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  # SSE</code></pre>
+      <p>Models that take whole utterances (the offline Zipformer) split a long upload at its quietest points into
+        chunks of up to 30 seconds. Each chunk is a request of its own, batched with the others, up to 8 of one
+        upload at once; silent chunks are skipped, and the texts are joined in order. An upload longer than an hour
+        is refused with <code>400</code>. These limits are the model's, not options.</p>
 
       <h2>Live transcription</h2>
       <p>Open a WebSocket to <code>/v1/realtime</code>, send <code>input_audio_buffer.append</code> (base64 PCM16, or

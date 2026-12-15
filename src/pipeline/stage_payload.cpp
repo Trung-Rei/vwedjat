@@ -8,6 +8,7 @@ void StagePayload::append(const StagePayload & other) {
     pcm.insert(pcm.end(), other.pcm.begin(), other.pcm.end());
     tokens.insert(tokens.end(), other.tokens.begin(), other.tokens.end());
     text += other.text;
+    features.insert(features.end(), other.features.begin(), other.features.end());
 }
 
 StagePayload StagePayload::take_front(int64_t n_units) {
@@ -29,6 +30,11 @@ StagePayload StagePayload::take_front(int64_t n_units) {
     const size_t n_txt = std::min(n, text.size());
     out.text = text.substr(0, n_txt);
     text.erase(0, n_txt);
+    n -= n_txt;
+
+    const size_t n_feat = std::min(n, features.size());
+    out.features.assign(features.begin(), features.begin() + n_feat);
+    features.erase(features.begin(), features.begin() + n_feat);
     return out;
 }
 

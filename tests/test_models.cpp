@@ -1,5 +1,6 @@
 // Writes tiny checkpoints in both formats and checks that each loads into the right model.
 
+#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/model.hpp>
 #include <vwedjat/pipeline.hpp>
 
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 using namespace vwedjat;
 namespace fs = std::filesystem;
@@ -96,6 +98,76 @@ int main(int argc, char ** argv) {
         "feature_extractor": {"sampling_rate": 16000, "feature_size": 128, "hop_length": 160, "win_length": 400}
     })";
     check_nemotron(*load_model(nemotron_st, header_only));
+
+    // Zipformer2, safetensors with the config.json of tools/convert/zipformer_to_safetensors.py:
+    // encoder.causal picks the streaming or the offline model
+    auto zipformer_config = [](bool causal) {
+        return std::string(R"({
+            "architecture": "zipformer2-transducer", "sample_rate": 16000,
+            "fbank": {"num_mel_bins": 80},
+            "encoder": {"num_encoder_layers": [2, 2, 3, 4, 3, 2], "downsampling_factor": [1, 2, 4, 8, 4, 2],
+                        "feedforward_dim": [512, 768, 1024, 1536, 1024, 768], "num_heads": [4, 4, 4, 8, 4, 4],
+                        "encoder_dim": [192, 256, 384, 512, 384, 256], "cnn_module_kernel": [31, 31, 15, 15, 15, 31],
+                        "query_head_dim": 32, "value_head_dim": 12, "pos_head_dim": 4, "pos_dim": 48,
+                        "output_downsampling_factor": 2, )") +
+               (causal ? R"("causal": true, "chunk_size": 16, "left_context_frames": 128)" : R"("causal": false)") + R"(},
+            "decoder": {"vocab_size": 500, "decoder_dim": 512, "context_size": 2, "blank_id": 0},
+            "joiner": {"joiner_dim": 512}
+        })";
+    };
+    auto check_zipformer = [](const Model & m, const char * arch) {
+        CHECK(std::string(m.arch()) == arch);
+        CHECK(m.task() == Task::ASR);
+        CHECK(m.sample_rate() == 16000);
+        PipelineRunner runner(m);
+        return m.pipeline_config();
+    };
+    const PipelineConfig streaming = check_zipformer(
+        *load_model(write_safetensors_dir(dir / "zipformer_streaming", zipformer_config(true)), header_only),
+        "zipformer-asr-streaming");
+    CHECK(streaming.stages.size() == 1);
+    CHECK(streaming.stages[0].name == "asr" && streaming.stages[0].scheduler == SchedulerKind::Session);
+    CHECK(streaming.stages[0].params.chunk == 32 * 160); // 2 * chunk_size fbank frames of 160 samples
+    CHECK(!streaming.audio_chunking.enabled); // a stream takes its audio as it comes
+    const auto offline = load_model(write_safetensors_dir(dir / "zipformer_offline", zipformer_config(false)), header_only);
+    const PipelineConfig offline_config = check_zipformer(*offline, "zipformer-asr-offline");
+    // the encoder on one thread, the greedy search on another
+    CHECK(offline_config.stages.size() == 2);
+    CHECK(offline_config.stages[0].name == "encoder" && offline_config.stages[0].next == "decoder");
+    CHECK(offline_config.stages[1].name == "decoder" && offline_config.stages[1].next.empty());
+    CHECK(offline_config.stages[0].scheduler == SchedulerKind::Simple && offline_config.stages[1].scheduler == SchedulerKind::Simple);
+    CHECK(std::string(stage_batch_policy(*offline, offline_config.stages[1])->name()) == "simple");
+    CHECK(offline_config.audio_chunking.enabled); // the server splits long uploads into utterances
+    const SchedulerParams params = offline_config.stages[0].params;
+    {
+        // the offline stage batches whole requests while the batch padded to its longest fits
+        const auto policy = stage_batch_policy(*offline, offline_config.stages[0]);
+        CHECK(std::string(policy->name()) == "zipformer_padded");
+        const int64_t s = 16000, budget = params.max_batch_units;
+        CHECK(budget == 240 * s);
+        std::vector<Request> reqs(5);
+        const int64_t secs[5] = {40, 80, 40, 100, 4};
+        for (int i = 0; i < 5; ++i) {
+            reqs[size_t(i)].id = i;
+            reqs[size_t(i)].slot = i;
+            reqs[size_t(i)].n_pending = secs[i] * s;
+            reqs[size_t(i)].input_closed = true;
+        }
+        reqs[0].input_closed = false; // still receiving: not ready
+        std::vector<const Request *> ready;
+        for (const Request & r : reqs) ready.push_back(&r);
+        ScheduleBatch batch;
+        policy->select(ready, Clock::now(), batch);
+        // 80 s, then 40 s (2 x 80 = 160 s), then 100 s would make 3 x 100 = 300 s: the batch
+        // ends there, the 4 s request after it waits rather than pass the 100 s one
+        CHECK(batch.items.size() == 2 && batch.items[0].id == 1 && batch.items[1].id == 2);
+        CHECK(batch.items[0].n_units == 80 * s && batch.items[0].pos == 0);
+        // a request longer than the budget runs alone
+        reqs[1].n_pending = 300 * s;
+        batch = {};
+        policy->select(ready, Clock::now(), batch);
+        CHECK(batch.items.size() == 1 && batch.items[0].id == 1);
+    }
 
     // CosyVoice3, safetensors
     auto tts = load_model(write_safetensors_dir(dir / "cosyvoice3_st", R"({

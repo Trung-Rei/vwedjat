@@ -1,0 +1,55 @@
+name: Publish
+
+# Publishes the packages that a Release run already built and checked, typically the
+# pull request's run, so that a release does not build them again (the CUDA package takes
+# an hour). The tag goes on the commit this workflow runs on; a tag created here starts
+# no Release run.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Release workflow run whose packages to publish
+        required: true
+      tag:
+        description: Tag to create, v<version of CMakeLists.txt>
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.run_id }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the run and the version
+        run: |
+          read -r name conclusion < <(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json workflowName,conclusion --jq '.workflowName + " " + .conclusion')
+          if [[ "$name" != Release || "$conclusion" != success ]]; then
+            echo "::error::run $RUN_ID is a $name run that ended in $conclusion, not a successful Release run"; exit 1
+          fi
+          v=$(sed -n 's/^project(vwedjat VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          if [[ "${TAG#v}" != "$v" ]]; then
+            echo "::error::tag $TAG, but CMakeLists.txt says $v"; exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && ls -l && sha256sum *.tar.gz | tee SHA256SUMS
+
+      - name: GitHub release
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "vwedjat $TAG" --generate-notes

@@ -33,6 +33,7 @@ Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts
 | `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)` |
 | `Client` (`pipeline/client.cpp`) | `Client` | What the server (or an app) calls: `submit`, `open_session` / `append_session` / `close_session`, `recv`, `abort` |
 | `serve/openai_api`, `serve/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
+| `serve/transcription_chunking` | same | Long uploads to `/v1/audio/transcriptions`: split at quiet points into chunks, each a request of its own, texts joined; for models whose `PipelineConfig::audio_chunking` is enabled, with its limits |
 | `serve/admission` | `max_running_requests`, `max_queued_requests` | Per model: requests in the pipeline at once, how many more wait in arrival order, HTTP 503 past both |
 
 Each stage thread runs this loop:
@@ -56,7 +57,8 @@ variable and wakes within microseconds of a new message, so an idle server uses 
 
 Terms:
 - **Request:** one client request. It flows through every stage. Each stage's output is
-  a `StagePayload` (PCM, tokens or text), which becomes the next stage's input.
+  a `StagePayload` (PCM, tokens, text, or features: frames a model passes between two of
+  its own stages), which becomes the next stage's input.
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
   it sees a request id the slot did not hold before (`SlotRequests`).
@@ -107,7 +109,7 @@ Checkpoints:
 ```
 include/vwedjat/            public API
   proto.hpp                   StagePayload, OmniRequest, RequestState, StreamItem
-  config.hpp                  PipelineConfig, StageConfig
+  config.hpp                  PipelineConfig, StageConfig, AudioChunking
   scheduler.hpp               Scheduler, Request, ScheduleBatch, SchedulerKind, SchedulerParams
   batch_policy.hpp            BatchPolicy, the default policies, stage_batch_policy()
   model_runner.hpp            ModelRunner, ModelRunnerOutput
@@ -132,6 +134,7 @@ src/
       <name>.hpp              Params + network classes, shared inside the folder
       <network>.cpp           one file per network
 tools/cli/                    the vwedjat command: serve, bench, inspect, devices
+tools/convert/                checkpoint converters (Python)
 benchmarks/                   accuracy and capacity of a running server over HTTP (Python):
                               datasets, WER, load modes, report; test_benchmarks.py
 tests/                        scheduler, pipeline (threaded), model loading, graphs, layers, CPU count, WAV, metrics, downloads
@@ -203,7 +206,9 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
        a key keeps its own graph memory, which a CUDA graph needs to be replayed, and a
        graph can be computed again without building it while `generation()` is unchanged;
      - the `Model` class, whose `pipeline_config()` lists the stages and their default batch policies and
-       whose `create_model_runner()` builds the runners;
+       whose `create_model_runner()` builds the runners. An ASR model that takes whole utterances enables
+       `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
+       them whole;
      - `load_<name>()` at the end.
    - One set of tensor names, the GGUF's when there is a GGUF. A safetensors checkpoint
      that names them otherwise is mapped with `ml.rename(Format::Safetensors, rules)`
@@ -259,3 +264,37 @@ that the file was modified.
   for code that is not implemented yet and for a caller that breaks a contract.
 - Every change keeps `ctest` green. Add tests next to the feature.
 - Unfinished code is a `// TODO:` that says what is missing.
+
+## Release
+
+A release is a tag `v<version>` on `main`, where `<version>` is the one in
+`CMakeLists.txt` (`project(vwedjat VERSION ...)`):
+
+```sh
+git checkout main && git pull
+git tag v0.0.1 && git push origin v0.0.1
+```
+
+`.github/workflows/release.yml` then builds the presets `release-macos-arm64`,
+`release-linux-x64` and `release-linux-x64-cuda`, runs the tests, packs each `build/<preset>/bin`
+(the binary and ggml's libraries, found next to it through the rpath; the CUDA runtime goes in
+a package of its own, `cudart-vwedjat-linux-x64-cuda12`, unpacked into the same folder), runs the
+unpacked binary away from the build tree and checks that every library it loads is in the package
+or the system's (glibc, libstdc++, libgcc, libgomp, the NVIDIA driver), and publishes a GitHub
+release with the packages and `SHA256SUMS`. A tag that does not match the version stops
+the workflow. A pull request that touches the build runs the same jobs without publishing.
+
+The CI machines have no GPU: before releasing, run the CUDA package of the pull request's run on a
+GPU (`vwedjat devices`, one transcription). To release again, raise the version in a pull
+request, merge it, and tag.
+
+To publish the packages a run already built instead of building them again (the CUDA package
+takes an hour), run `.github/workflows/publish.yml` on `main` with that run's id; it creates the
+tag and the release:
+
+```sh
+gh workflow run publish.yml --ref main -f run_id=<Release run id> -f tag=v0.0.1
+```
+
+Its packages report the commit the run built (for a pull request, its merge commit), not the
+tag's.

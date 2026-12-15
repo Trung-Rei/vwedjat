@@ -199,6 +199,19 @@ static StagePayload pcm(size_t n) {
 }
 
 int main() {
+    // features (a model's frames between two of its stages) count as units and move like the rest
+    {
+        StagePayload a;
+        a.features = {1, 2, 3};
+        StagePayload b;
+        b.features = {4, 5};
+        a.append(b);
+        CHECK(a.n_units() == 5 && !a.empty());
+        const StagePayload head = a.take_front(4);
+        CHECK((head.features == std::vector<float>{1, 2, 3, 4}));
+        CHECK((a.features == std::vector<float>{5}));
+    }
+
     // TTS, streamed out: text -> tokens -> speech tokens -> PCM
     {
         FakeTts model;

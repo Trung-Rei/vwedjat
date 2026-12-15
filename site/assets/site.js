@@ -34,107 +34,54 @@ const POSTS = [
     path: "blog/zipformer-asr-offline/", date: "Dec 14, 2026" },
 ];
 
-// English first; Vietnamese for the shared parts and the home page. An element with
-// data-i18n="key" gets the string; data-i18n-html="key" for strings with markup. The user
-// guide and the blog are in English; in Vietnamese they say so at the top.
+// The text of the shared parts and the home page: an element with data-i18n="key" gets
+// the string, data-i18n-html="key" for strings with markup.
 const STRINGS = {
-  en: {
-    "nav.guide": "User guide", "nav.blog": "Blog", "nav.models": "Models",
-    "foot.tagline": "Lightweight, fast speech inference on ggml.", "foot.docs": "Docs", "foot.project": "Project",
-    "foot.quickstart": "Quick start", "foot.api": "Server API", "foot.models": "Models",
-    "foot.issues": "Issues", "foot.license": 'Code under the <a href="' + GITHUB + '/blob/main/LICENSE">MIT License</a>.',
-    "foot.made": "Open source, built in Vietnam.",
-    "pager.prev": "Previous", "pager.next": "Next", "toc": "On this page",
-    "note.english": "",
-    "hero.title": "Lightweight, fast speech inference on ggml",
-    "hero.lead": "One C++ binary that runs speech models and serves them with high throughput, from an app on your own machine to a service for many users.",
-    "hero.start": "Get started", "hero.guide": "User guide",
-    "hero.caption": "Serve a model, then call it",
-    "welcome": "<strong>vwedjat</strong> is an inference engine for speech models built on <a href=\"https://github.com/ggml-org/ggml\">ggml</a>. It aims to be light enough for a laptop and fast enough to serve your users: no Python at runtime, every stage of a model batched, and the OpenAI audio API.",
-    "read.title": "From the blog", "meta.blog": "Blog", "meta.guide": "User guide",
-    "card.quickstart.title": "Quick start: from a binary to transcripts in three commands",
-    "card.quickstart.text": "Transcribe a file, start the server, and call it from curl or any OpenAI client.",
-    "card.arch.title": "How a request flows: coordinator, stages, batch policies",
-    "card.arch.text": "Each model is a pipeline of stages, each with its own scheduler, so batches form per stage.",
-    "quote.text": "A DFT is a matrix product. On Ampere GPUs a matrix product rounds its inputs to ten bits, and the quiet bands of a spectrum do not survive that. So we split every operand in three.",
-    "quote.by": "From “Offline Zipformer ASR”, Step 5", "quote.cta": "Read the post",
-    "why.kicker": "Why vwedjat", "why.title": "Light, fast, high throughput",
-    "why.1.title": "Light", "why.1.text": "One C++ binary. No Python.",
-    "why.2.title": "Fast", "why.2.text": "ggml graphs on CPU, CUDA and Metal.",
-    "why.3.title": "High throughput", "why.3.text": "Many streams batched on one GPU.",
-    "blog.kicker": "From the blog", "blog.title": "Latest", "blog.all": "All posts →",
-    "post.zipformer.title": "Offline Zipformer ASR: from one request at a time to 768 users on one RTX 3060",
-    "post.zipformer.text": "Batching that keeps every answer, profiling instead of guessing, direct convolutions, two stages, and a filterbank and a greedy search on the GPU.",
-    "post.zipformer.meta": "Dec 14, 2026 · 15 min read",
-    "stat.1": "users talking at once, on one RTX 3060",
-    "stat.2": "to transcribe a 10 s utterance",
-    "stat.3": "real time at full load",
-    "stat.note": "Offline Zipformer, LibriSpeech test-clean, WER 2.00%. <a href=\"blog/zipformer-asr-offline/\">How we measured it</a>",
-    "who.title": "For your app, or for your users",
-    "who.1.title": "Personal",
-    "who.1.text": "Runs on your laptop. Your audio stays on your machine.",
-    "who.2.title": "Business",
-    "who.2.text": "Serve your users through an OpenAI-compatible API.",
-    "hero.eyebrow": "Inference engine on ggml",
-    "hero.title2": "Light. Fast. <em>Built to serve.</em>",
-    "welcome2": "<strong>vwedjat</strong> is an inference engine for speech models, built on ggml. Light enough for a laptop, fast enough to serve your users.",
-    "blogpage.title": "Notes from building vwedjat",
-    "blogpage.lead": "How the engine is built and measured, with the code and the commands behind it.",
-  },
-  vi: {
-    "nav.guide": "Hướng dẫn", "nav.blog": "Blog", "nav.models": "Mô hình",
-    "foot.tagline": "Suy luận tiếng nói nhẹ và nhanh trên ggml.", "foot.docs": "Tài liệu", "foot.project": "Dự án",
-    "foot.quickstart": "Bắt đầu nhanh", "foot.api": "API của server", "foot.models": "Mô hình",
-    "foot.issues": "Báo lỗi", "foot.license": 'Mã nguồn theo <a href="' + GITHUB + '/blob/main/LICENSE">giấy phép MIT</a>.',
-    "foot.made": "Mã nguồn mở, làm tại Việt Nam.",
-    "pager.prev": "Trang trước", "pager.next": "Trang sau", "toc": "Trong trang này",
-    "note.english": "Trang này hiện chỉ có bằng tiếng Anh.",
-    "hero.title": "Suy luận tiếng nói nhẹ và nhanh trên ggml",
-    "hero.lead": "Một binary C++ chạy các mô hình tiếng nói và phục vụ chúng với throughput cao, từ một ứng dụng trên máy của bạn tới một dịch vụ cho nhiều người dùng.",
-    "hero.start": "Bắt đầu", "hero.guide": "Hướng dẫn",
-    "hero.caption": "Chạy một model, rồi gọi nó",
-    "welcome": "<strong>vwedjat</strong> là một inference engine cho mô hình tiếng nói, xây trên <a href=\"https://github.com/ggml-org/ggml\">ggml</a>. Mục tiêu là đủ nhẹ để chạy trên laptop và đủ nhanh để phục vụ người dùng của bạn: không cần Python khi chạy, mọi stage của mô hình đều gom batch, và nói chuẩn API audio của OpenAI.",
-    "read.title": "Từ blog", "meta.blog": "Blog", "meta.guide": "Hướng dẫn",
-    "card.quickstart.title": "Bắt đầu nhanh: từ binary tới bản chép lời trong ba lệnh",
-    "card.quickstart.text": "Chép lời một file, chạy server, rồi gọi nó bằng curl hoặc bất kỳ client OpenAI nào.",
-    "card.arch.title": "Một request đi qua đâu: coordinator, stage, batch policy",
-    "card.arch.text": "Mỗi model là một pipeline nhiều stage, mỗi stage có scheduler riêng, nên batch được gom theo từng stage.",
-    "quote.text": "DFT là một phép nhân ma trận. Trên GPU Ampere, phép nhân ma trận làm tròn đầu vào còn mười bit, và những dải yên lặng của phổ không sống sót qua đó. Nên chúng tôi tách mỗi toán hạng làm ba.",
-    "quote.by": "Trích “Offline Zipformer ASR”, bước 5", "quote.cta": "Đọc bài viết",
-    "why.kicker": "Vì sao chọn vwedjat", "why.title": "Nhẹ, nhanh, throughput cao",
-    "why.1.title": "Nhẹ", "why.1.text": "Một binary C++. Không cần Python.",
-    "why.2.title": "Nhanh", "why.2.text": "Graph ggml trên CPU, CUDA và Metal.",
-    "why.3.title": "Throughput cao", "why.3.text": "Nhiều luồng gom batch trên một GPU.",
-    "blog.kicker": "Từ blog", "blog.title": "Mới nhất", "blog.all": "Tất cả bài viết →",
-    "post.zipformer.title": "Zipformer ASR offline: từ từng request một tới 768 người dùng trên một RTX 3060",
-    "post.zipformer.text": "Batch mà vẫn giữ đúng từng kết quả, profile thay vì đoán, conv trực tiếp, hai stage, fbank và greedy search trên GPU.",
-    "post.zipformer.meta": "14/12/2026 · 15 phút đọc",
-    "stat.1": "người nói cùng lúc, trên một RTX 3060",
-    "stat.2": "để chép lời một câu 10 giây",
-    "stat.3": "nhanh hơn thời gian thực khi tải đầy",
-    "stat.note": "Zipformer offline, LibriSpeech test-clean, WER 2,00%. <a href=\"blog/zipformer-asr-offline/\">Cách chúng tôi đo</a>",
-    "who.title": "Cho ứng dụng của bạn, hoặc cho người dùng của bạn",
-    "who.1.title": "Cá nhân",
-    "who.1.text": "Chạy trên laptop. Âm thanh không rời khỏi máy.",
-    "who.2.title": "Doanh nghiệp",
-    "who.2.text": "Phục vụ người dùng qua API tương thích OpenAI.",
-    "hero.eyebrow": "Inference engine trên ggml",
-    "hero.title2": "Nhẹ. Nhanh. <em>Sẵn sàng phục vụ.</em>",
-    "welcome2": "<strong>vwedjat</strong> là inference engine cho mô hình tiếng nói, xây trên ggml. Đủ nhẹ cho laptop, đủ nhanh để phục vụ người dùng của bạn.",
-    "blogpage.title": "Ghi chép khi xây vwedjat",
-    "blogpage.lead": "Engine được xây và đo như thế nào, kèm code và các lệnh đằng sau.",
-  },
+  "nav.guide": "User guide", "nav.blog": "Blog", "nav.models": "Models",
+  "foot.tagline": "Lightweight, fast speech inference on ggml.", "foot.docs": "Docs", "foot.project": "Project",
+  "foot.quickstart": "Quick start", "foot.api": "Server API", "foot.models": "Models",
+  "foot.issues": "Issues", "foot.license": 'Code under the <a href="' + GITHUB + '/blob/main/LICENSE">MIT License</a>.',
+  "foot.made": "Open source, built in Vietnam.",
+  "pager.prev": "Previous", "pager.next": "Next", "toc": "On this page",
+  "hero.title": "Lightweight, fast speech inference on ggml",
+  "hero.lead": "One C++ binary that runs speech models and serves them with high throughput, from an app on your own machine to a service for many users.",
+  "hero.start": "Get started", "hero.guide": "User guide",
+  "hero.caption": "Serve a model, then call it",
+  "welcome": "<strong>vwedjat</strong> is an inference engine for speech models built on <a href=\"https://github.com/ggml-org/ggml\">ggml</a>. It aims to be light enough for a laptop and fast enough to serve your users: no Python at runtime, every stage of a model batched, and the OpenAI audio API.",
+  "read.title": "From the blog", "meta.blog": "Blog", "meta.guide": "User guide",
+  "card.quickstart.title": "Quick start: from a binary to transcripts in two commands",
+  "card.quickstart.text": "Start the server and call it from curl or any OpenAI client.",
+  "card.arch.title": "How a request flows: coordinator, stages, batch policies",
+  "card.arch.text": "Each model is a pipeline of stages, each with its own scheduler, so batches form per stage.",
+  "quote.text": "A DFT is a matrix product. On Ampere GPUs a matrix product rounds its inputs to ten bits, and the quiet bands of a spectrum do not survive that. So we split every operand in three.",
+  "quote.by": "From “Offline Zipformer ASR”, Step 5", "quote.cta": "Read the post",
+  "why.kicker": "Why vwedjat", "why.title": "Light, fast, high throughput",
+  "why.1.title": "Light", "why.1.text": "One C++ binary. No Python.",
+  "why.2.title": "Fast", "why.2.text": "ggml graphs on CPU, CUDA and Metal.",
+  "why.3.title": "High throughput", "why.3.text": "Many streams batched on one GPU.",
+  "blog.kicker": "From the blog", "blog.title": "Latest", "blog.all": "All posts →",
+  "post.zipformer.title": "Offline Zipformer ASR: from one request at a time to 768 users on one RTX 3060",
+  "post.zipformer.text": "Batching that keeps every answer, profiling instead of guessing, direct convolutions, two stages, and a filterbank and a greedy search on the GPU.",
+  "post.zipformer.meta": "Dec 14, 2026 · 15 min read",
+  "stat.1": "users talking at once, on one RTX 3060",
+  "stat.2": "to transcribe a 10 s utterance",
+  "stat.3": "real time at full load",
+  "stat.note": "Offline Zipformer, LibriSpeech test-clean, WER 2.00%. <a href=\"blog/zipformer-asr-offline/\">How we measured it</a>",
+  "who.title": "For your app, or for your users",
+  "who.1.title": "Personal",
+  "who.1.text": "Runs on your laptop. Your audio stays on your machine.",
+  "who.2.title": "Business",
+  "who.2.text": "Serve your users through an OpenAI-compatible API.",
+  "hero.eyebrow": "Inference engine on ggml",
+  "hero.title2": "Light. Fast. <em>Built to serve.</em>",
+  "welcome2": "<strong>vwedjat</strong> is an inference engine for speech models, built on ggml. Light enough for a laptop, fast enough to serve your users.",
+  "blogpage.title": "Notes from building vwedjat",
+  "blogpage.lead": "How the engine is built and measured, with the code and the commands behind it.",
+
 };
 
-let LANG = "en";
-try {
-  const saved = localStorage.getItem("lang");
-  if (saved === "en" || saved === "vi") LANG = saved;
-} catch (e) { /* storage unavailable: English */ }
-document.documentElement.lang = LANG;
-
 function t(key) {
-  return (STRINGS[LANG] && STRINGS[LANG][key] !== undefined ? STRINGS[LANG][key] : STRINGS.en[key]) || "";
+  return STRINGS[key] || "";
 }
 
 (function () {
@@ -155,7 +102,6 @@ function t(key) {
         ${link(r + "docs/", t("nav.guide"), "docs")}
         ${link(r + "blog/", t("nav.blog"), "blog")}
         <a class="icon-btn" href="${GITHUB}" aria-label="GitHub">${GITHUB_ICON}</a>
-        <button class="icon-btn" type="button" data-lang-toggle aria-label="English / Tiếng Việt">${LANG === "en" ? "VI" : "EN"}</button>
       </nav>
     </div>`;
   }
@@ -232,21 +178,6 @@ function t(key) {
     document.querySelectorAll("[data-i18n]").forEach(function (el) { el.textContent = t(el.dataset.i18n); });
     document.querySelectorAll("[data-i18n-html]").forEach(function (el) { el.innerHTML = t(el.dataset.i18nHtml); });
     document.querySelectorAll(".toc-title").forEach(function (el) { el.textContent = t("toc"); });
-    const prose = document.querySelector(".prose");
-    if (prose && LANG !== "en" && t("note.english")) {
-      const note = document.createElement("p");
-      note.className = "lang-note";
-      note.textContent = t("note.english");
-      prose.prepend(note);
-    }
-    const lang = document.querySelector("[data-lang-toggle]");
-    if (lang) {
-      lang.addEventListener("click", function () {
-        try { localStorage.setItem("lang", LANG === "en" ? "vi" : "en"); } catch (e) { /* not kept */ }
-        location.reload();
-      });
-    }
-
 
     // code: highlight, then a copy button on each block
     if (window.hljs) window.hljs.highlightAll();

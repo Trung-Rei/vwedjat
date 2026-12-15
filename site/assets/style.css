@@ -145,6 +145,7 @@ a.card:hover { text-decoration: none; box-shadow: var(--shadow); transform: tran
 
 .figure-wide { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1.2rem; }
 .figure-wide img { display: block; margin: 0 auto; }
+.figure-wide img.only-dark { display: none; }   /* the site has no dark theme */
 
 /* tables */
 
@@ -230,10 +231,6 @@ pre:hover .copy-btn, .copy-btn:focus { opacity: 1; }
 .pager a:hover { border-color: var(--yellow); }
 .pager a.next { text-align: right; margin-left: auto; }
 .pager a span { font-size: 0.7rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
-
-/* shown on English-only pages when the reader picked Vietnamese */
-.lang-note { display: none; margin: 0 0 1.4rem; padding: 0.7rem 1rem; border-radius: 8px; background: var(--yellow-soft); font-size: 0.92rem; }
-:root[lang="vi"] .lang-note { display: block; }
 
 /* footer: black, as a closing band */
 
@@ -463,9 +460,3 @@ code { border-radius: 0; border: 0; background: var(--subtle); }
 
 /* the whole name in white */
 .brand .v { color: inherit; }
-
-/* Vietnamese stacks marks above and below capitals (Ẵ, Ỗ, Ệ): headings need more
-   room between lines than the tight English setting */
-:root[lang="vi"] h1, :root[lang="vi"] h2, :root[lang="vi"] h3, :root[lang="vi"] .block-title { line-height: 1.32; }
-:root[lang="vi"] .hero2 h1 { line-height: 1.24; }
-:root[lang="vi"] .nav-links, :root[lang="vi"] .eyebrow, :root[lang="vi"] .caption { line-height: 1.5; }

@@ -37,11 +37,19 @@ int launch_server(const ServerArgs & args) {
             m.runner->start();
             m.client = std::make_unique<Client>(*m.runner);
             m.admission = serve::Admission::create(args.max_running_requests, args.max_queued_requests);
+            m.chunking = m.runner->config().audio_chunking;
+            serve::validate_audio_chunking(m.chunking);
             std::printf("loaded %s (%s) from %s: %s\n", m.name.c_str(), m.model->arch(), path.c_str(),
                         m.model->describe().c_str());
             for (const StageConfig & s : m.runner->config().stages) {
                 std::printf("  stage %s [%s]%s\n", s.name.c_str(), stage_batch_policy(*m.model, s)->name(),
                             s.next.empty() ? "" : (" -> " + s.next).c_str());
+            }
+            if (m.chunking.enabled) {
+                std::printf("  long audio: chunks of up to %g s, %d at once; up to %s\n", m.chunking.max_audio_clip_s,
+                            m.chunking.max_concurrent_chunks,
+                            m.chunking.max_total_audio_s > 0
+                                ? (std::to_string(int64_t(m.chunking.max_total_audio_s)) + " s").c_str() : "any length");
             }
             models.push_back(std::move(m));
         }

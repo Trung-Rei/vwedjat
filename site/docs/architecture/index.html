@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Architecture · vwedjat</title>
-  <meta name="description" content="How a request flows through vwedjat.">
+  <meta name="description" content="How vwedjat runs a model: a pipeline of stages, each with its own thread, scheduler and batching.">
   <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -12,6 +12,17 @@
   <link rel="stylesheet" href="../../assets/style.css">
   <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
   <script src="../../assets/site.js"></script>
+  <style>
+    .diagram, figure.figure-wide { margin: 1.6rem 0; }
+    .diagram svg { display: block; width: 100%; max-width: 640px; height: auto; margin: 0 auto; color: var(--text); }
+    .diagram figcaption { margin-top: 0.8rem; font-size: 0.9rem; color: var(--muted); text-align: center; }
+    .diagram .box { fill: var(--surface); stroke: currentColor; stroke-width: 1.2; }
+    .diagram .stage { fill: var(--yellow-soft); }
+    .diagram text { fill: currentColor; font-family: var(--font-body, sans-serif); font-size: 13px; }
+    .diagram .title { font-weight: 700; font-size: 14px; }
+    .diagram .note { font-size: 12px; fill: var(--muted); }
+    .diagram .edge { stroke: currentColor; stroke-width: 1.2; fill: none; }
+  </style>
 </head>
 <body data-root="../../" data-doc="architecture">
 <header data-site-header></header>
@@ -20,19 +31,63 @@
     <aside class="docs-nav" data-docs-nav></aside>
     <article class="prose">
       <h1>Architecture</h1>
-      <p class="lead">The runtime follows <a href="https://github.com/sgl-project/sglang-omni">sglang-omni</a>'s roles, in one process with one thread per stage.</p>
-      <div class="figure-wide">
-        <img class="only-light" src="../../images/overview-light.svg" alt="vwedjat architecture: clients call vwedjat serve; for each model a Coordinator sends requests through its stages; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs.">
-        <img class="only-dark" src="../../images/overview-dark.svg" alt="vwedjat architecture: clients call vwedjat serve; for each model a Coordinator sends requests through its stages; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs.">
-      </div>
+      <p class="lead">A model in vwedjat is a pipeline of stages. Each stage has its own thread, its own scheduler and
+        its own batching, so every part of a model batches the way that suits it.</p>
+      <figure class="figure-wide">
+        <img src="../../images/overview-light.svg" alt="vwedjat architecture, with the offline Zipformer: clients call vwedjat serve; the model's Coordinator sends each request to the encoder stage, whose output goes to the decoder stage, one thread each; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs.">
+      </figure>
 
-      <h2>Roles</h2>
+      <h2>The idea</h2>
       <ul>
-        <li><strong><code>vwedjat serve</code></strong> takes the HTTP, SSE and WebSocket requests and picks the model by name.</li>
-        <li><strong>Coordinator</strong>, one per model: request ids and state, input to the first stage, output back to the server, aborts. It does not batch.</li>
-        <li><strong>Stages</strong>, one thread each: the <strong>Scheduler</strong> keeps the requests (slots, input, phases), the
-          <strong>BatchPolicy</strong> picks which run together, and the <strong>ModelRunner</strong> runs them as ggml graphs.</li>
+        <li><strong>Split a model into stages.</strong> An ASR model may be an encoder and a decoder; a TTS model a text
+          frontend, a language model and a vocoder. Each part becomes a stage.</li>
+        <li><strong>One thread per stage.</strong> Stages run at the same time: while one stage works on a batch, the
+          one before it already prepares the next. A stage hands its output straight to the next stage's inbox.</li>
+        <li><strong>Batching per stage.</strong> Each stage has a scheduler and a batch policy of its own. An encoder
+          batches whole utterances, a language model batches decode steps, a vocoder batches small chunks first for
+          latency.</li>
+        <li><strong>Requests, not models, are scheduled.</strong> A Coordinator per model tracks each request through
+          the stages; the server in front only admits requests and talks HTTP.</li>
       </ul>
+      <p>The roles and their names come from <a href="https://github.com/sgl-project/sglang-omni">sglang-omni</a>, which
+        runs stages as processes; vwedjat runs them as threads of one process.</p>
+
+      <h2>Stages overlap</h2>
+      <p>In the offline Zipformer above, the encoder runs on the GPU and the decoder runs the greedy search. On their
+        own threads, the decoder searches one batch while the encoder already runs the next:</p>
+      <figure class="diagram">
+        <svg viewBox="0 0 640 150" role="img" aria-label="Timeline: the encoder runs batches 1, 2 and 3 back to back; the decoder searches batch 1 while the encoder runs batch 2, and batch 2 while the encoder runs batch 3.">
+          <defs>
+            <marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+              <path d="M0 0 L10 5 L0 10 z" fill="currentColor"/>
+            </marker>
+          </defs>
+          <text class="title" x="90" y="46" text-anchor="end">encoder</text>
+          <text class="title" x="90" y="106" text-anchor="end">decoder</text>
+          <rect class="box stage" x="110" y="22" width="130" height="38"/><text x="175" y="46" text-anchor="middle">batch 1</text>
+          <rect class="box stage" x="240" y="22" width="130" height="38"/><text x="305" y="46" text-anchor="middle">batch 2</text>
+          <rect class="box stage" x="370" y="22" width="130" height="38"/><text x="435" y="46" text-anchor="middle">batch 3</text>
+          <rect class="box" x="240" y="82" width="90" height="38"/><text x="285" y="106" text-anchor="middle">batch 1</text>
+          <rect class="box" x="370" y="82" width="90" height="38"/><text x="415" y="106" text-anchor="middle">batch 2</text>
+          <rect class="box" x="500" y="82" width="90" height="38"/><text x="545" y="106" text-anchor="middle">batch 3</text>
+          <line class="edge" x1="110" y1="138" x2="630" y2="138" marker-end="url(#arrow2)"/>
+          <text class="note" x="630" y="132" text-anchor="end">time</text>
+        </svg>
+        <figcaption>Two stages overlap: the decoder searches batch 1 while the encoder runs batch 2.</figcaption>
+      </figure>
+
+      <h2>The parts</h2>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Part</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Server</strong></td><td>The OpenAI routes over HTTP, SSE and WebSocket; admission per model.</td></tr>
+          <tr><td><strong>Coordinator</strong></td><td>One per model: request ids and states, input to the first stage, output back to the server, aborts. It does not batch.</td></tr>
+          <tr><td><strong>Stage</strong></td><td>One thread with an inbox, a Scheduler, a BatchPolicy and a ModelRunner.</td></tr>
+          <tr><td><strong>Scheduler</strong></td><td>The requests of a stage: slots, input received, closed or not. The same for every model.</td></tr>
+          <tr><td><strong>BatchPolicy</strong></td><td>Which ready requests run together: a default per kind of stage, or the model's own.</td></tr>
+          <tr><td><strong>ModelRunner</strong></td><td>The model's code for the stage: <code>run_batch(batch, inputs)</code> as ggml graphs.</td></tr>
+        </tbody>
+      </table></div>
 
       <h2>The stage loop</h2>
       <pre><code class="language-cpp">while (running) {
@@ -40,7 +95,7 @@
     process_input_requests(messages)           // new requests, input chunks, aborts
     if (scheduler.next_batch(batch)) {         // asks the stage&#x27;s BatchPolicy
         outputs = model_runner.run_batch(batch, inputs)
-        route(outputs)                         // next stage&#x27;s inbox, or the Coordinator
+        route(outputs)                         // next stage, or the Coordinator
         scheduler.commit(batch)
     }
 }</code></pre>
@@ -49,14 +104,15 @@
       <div class="table-scroll"><table>
         <thead><tr><th>Kind</th><th>Used for</th><th>What it picks</th></tr></thead>
         <tbody>
-          <tr><td><code>Simple</code></td><td>Preprocessing, one-shot encoders</td><td>Whole closed requests, in arrival order</td></tr>
+          <tr><td><code>Simple</code></td><td>Whole utterances, preprocessing</td><td>Closed requests in arrival order</td></tr>
           <tr><td><code>Session</code></td><td>Streaming ASR</td><td>One fixed chunk per session per step, round-robin</td></tr>
           <tr><td><code>Omni</code></td><td>Autoregressive LLMs</td><td>Decode tokens first, then chunked prefill</td></tr>
-          <tr><td><code>StreamingVocoder</code></td><td>Tokens to audio</td><td>A small first chunk for low latency, bigger ones after</td></tr>
+          <tr><td><code>StreamingVocoder</code></td><td>Tokens to audio</td><td>A small first chunk for latency, bigger ones after</td></tr>
         </tbody>
       </table></div>
-      <p>A model can bring its own policy for a stage. The <a href="https://github.com/dotieuthien/vwedjat/blob/main/docs/development.md">developer guide</a>
-        has the code layout, the metrics, and how to add a model or a batch policy.</p>
+
+      <p>The <a href="https://github.com/dotieuthien/vwedjat/blob/main/docs/development.md">developer guide</a> has the
+        code layout and how to add a model or a batch policy.</p>
       <nav class="pager" data-docs-pager></nav>
     </article>
     <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>
