@@ -29,7 +29,7 @@ class Fake:
     """/v1/audio/transcriptions and /v1/realtime answering "sample number <i>" for s<i>."""
 
     def __init__(self, fail_every: int = 0):
-        self.fail_every, self.n = fail_every, 0
+        self.fail_every, self.n, self.sglang = fail_every, 0, False
         app = web.Application()
         app.router.add_post("/v1/audio/transcriptions", self.transcribe)
         app.router.add_get("/v1/realtime", self.realtime)
@@ -67,6 +67,8 @@ class Fake:
     async def realtime(self, request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
+        if self.sglang:
+            return await self.sglang_realtime(ws)
         await ws.send_json({"type": "transcription_session.created", "session": {"input_sample_rate": 16000}})
         n_bytes = 0
         async for msg in ws:
@@ -80,6 +82,33 @@ class Fake:
                 await ws.send_json({"type": "conversation.item.input_audio_transcription.delta", "delta": "NUMBER"})
                 await ws.send_json({"type": "conversation.item.input_audio_transcription.completed",
                                     "transcript": "SAMPLE NUMBER"})
+                break
+        await ws.close()
+        return ws
+
+
+    async def sglang_realtime(self, ws):
+        """SGLang-Omni's native session: no text before session.update, numbered appends."""
+        await ws.send_json({"type": "session.created"})
+        updated, seq, n_bytes = False, 0, 0
+        async for msg in ws:
+            event = json.loads(msg.data)
+            if event["type"] == "session.update":
+                updated = True
+                await ws.send_json({"type": "session.updated"})
+            elif not updated or (event["type"] == "input_audio_buffer.append" and event["sglang"]["seq"] != seq):
+                await ws.send_json({"type": "error", "error": {"message": f"unexpected {event['type']}"}})
+            elif event["type"] == "input_audio_buffer.append":
+                seq, n_bytes = seq + 1, n_bytes + len(event["audio"])
+                if n_bytes > 1000:
+                    await ws.send_json({"type": "response.output_text.delta", "delta": "SAMPLE "})
+                    n_bytes = -10**9
+            elif event["type"] == "sglang.input_audio.end":
+                await ws.send_json({"type": "response.output_text.delta", "delta": "NUMBER"})
+                await ws.send_json({"type": "response.output_text.done", "text": "SAMPLE NUMBER"})
+                await ws.send_json({"type": "sglang.input_audio.drained"})
+            elif event["type"] == "session.close":
+                await ws.send_json({"type": "session.closed"})
                 break
         await ws.close()
         return ws
@@ -176,6 +205,17 @@ class Modes(unittest.TestCase):
         rows = asyncio.run(Client(self.fake.url, "m", "en", 10).realtime(self.samples[:2], 2, 1, 0, 100, 0))
         self.assertTrue(all(r["ok"] and not r["violations"] and r["text"] == "SAMPLE NUMBER" for r in rows), rows)
         self.assertIsNotNone(rows[0]["first_text_s"])
+
+    def test_realtime_session_sglang_protocol(self):
+        self.fake.sglang = True
+        client = Client(self.fake.url, "m", "en", 10, realtime_protocol="sglang")
+        rows = asyncio.run(client.realtime(self.samples[:2], 2, 1, 0, 100, 0))
+        self.assertTrue(all(r["ok"] and not r["violations"] and r["text"] == "SAMPLE NUMBER" for r in rows), rows)
+        self.assertTrue(all(r["deltas_match"] and r["latency_s"] >= 0 for r in rows), rows)
+        self.assertIsNotNone(rows[0]["first_text_s"])
+        # the OpenAI client does not get through this server's first event
+        rows = asyncio.run(Client(self.fake.url, "m", "en", 10).realtime(self.samples[:1], 1, 1, 0, 100, 0))
+        self.assertIn("session.created", rows[0]["error"])
 
     def test_rejections_are_not_failures(self):
         self.fake.fail_every = 2

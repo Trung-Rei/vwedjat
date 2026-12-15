@@ -74,6 +74,8 @@ def main() -> int:
     load.add_argument("--stream", action="store_true", help="closed, burst, sustain: ask for server-sent events")
     load.add_argument("--chunk-ms", type=float, default=100.0, help="realtime: audio per packet")
     load.add_argument("--pace", type=float, default=1.0, help="realtime: speed of the audio, x real time (0: no pause)")
+    load.add_argument("--realtime-protocol", choices=["openai", "sglang"], default="openai",
+                      help="realtime: the OpenAI transcription session, or SGLang-Omni's native session")
     gate = ap.add_argument_group("pass")
     gate.add_argument("--sla", type=float, default=1.0, help="P90 latency / delay, seconds")
     gate.add_argument("--max-reject", type=float, default=0.01)
@@ -103,7 +105,7 @@ def main() -> int:
     secs = [s.seconds for s in samples]
     print(f"{a.dataset}: {len(samples)} samples, {min(secs):.1f}-{max(secs):.1f} s (mean {sum(secs) / len(secs):.1f} s); "
           f"{a.model} at {a.base_url}; mode {a.mode}", flush=True)
-    client = Client(a.base_url, a.model, language, a.timeout, a.stream)
+    client = Client(a.base_url, a.model, language, a.timeout, a.stream, a.realtime_protocol)
 
     results = dict(
         options=vars(a), dataset=dict(name=a.dataset, **vars(datasets.DATASETS[a.dataset]), samples=len(samples),

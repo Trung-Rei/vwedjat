@@ -22,6 +22,8 @@ Through the WebSocket /v1/realtime (streaming models):
             its audio in --chunk-ms packets at the pace of speech (x --pace), then commits.
             Latency = commit -> final transcript (end of speech to final text); also the
             first partial text and the gaps between partials.
+            --realtime-protocol sglang speaks SGLang-Omni's native session instead of the
+            OpenAI transcription session; the times are taken at the same points.
 """
 
 from __future__ import annotations
@@ -165,8 +167,93 @@ async def realtime_session(session: aiohttp.ClientSession, url: str, sample: Sam
     return row
 
 
+async def sglang_session(session: aiohttp.ClientSession, url: str, sample: Sample, t0: float,
+                         chunk_ms: float, pace: float) -> dict:
+    """realtime_session() over SGLang-Omni's native session: session.update after
+    session.created, numbered appends, sglang.input_audio.end in place of a commit, text in
+    response.output_text.delta / .done, and sglang.input_audio.drained once all is out."""
+    row = dict(id=sample.id, seconds=sample.seconds, ok=False, rejected=False, violations=[])
+    pcm = sample.pcm16()
+    per_chunk = max(2, int(sample.rate * chunk_ms / 1000) * 2)
+    start = time.perf_counter()
+    row["t_send"] = start - t0
+
+    async def expect(ws, kind):
+        while True:
+            msg = await ws.receive()
+            if msg.type != aiohttp.WSMsgType.TEXT:
+                raise ValueError(f"the session closed before {kind}")
+            event = json.loads(msg.data)
+            if event.get("type") == kind:
+                return event
+            if event.get("type") == "error":
+                raise ValueError(f"error before {kind}: {json.dumps(event.get('error', event))[:200]}")
+
+    try:
+        async with session.ws_connect(url) as ws:
+            await expect(ws, "session.created")
+            await ws.send_str(json.dumps({"event_id": "configure", "type": "session.update",
+                                          "session": {"output_modalities": ["text"]}}))
+            await expect(ws, "session.updated")
+
+            ended = asyncio.get_running_loop().create_future()
+
+            async def send():
+                audio0 = time.perf_counter()
+                for seq, i in enumerate(range(0, len(pcm), per_chunk)):
+                    chunk = pcm[i:i + per_chunk]
+                    if pace > 0:  # a packet leaves once its audio has been spoken
+                        due = audio0 + (i + len(chunk)) / 2 / sample.rate / pace
+                        await asyncio.sleep(max(0.0, due - time.perf_counter()))
+                    await ws.send_str(json.dumps({"event_id": f"audio-{seq}", "type": "input_audio_buffer.append",
+                                                  "audio": base64.b64encode(chunk).decode(), "sglang": {"seq": seq}}))
+                await ws.send_str(json.dumps({"event_id": "end", "type": "sglang.input_audio.end"}))
+                ended.set_result(time.perf_counter())
+
+            sender = asyncio.create_task(send())
+            deltas, times, transcript, end = [], [], None, None
+            try:
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        break
+                    event = json.loads(msg.data)
+                    kind = event.get("type", "")
+                    if kind == "response.output_text.delta":
+                        deltas.append(event.get("delta", ""))
+                        times.append(time.perf_counter() - start)
+                    elif kind == "response.output_text.done":
+                        transcript, end = event.get("text", ""), time.perf_counter()
+                    elif kind == "sglang.input_audio.drained":
+                        break
+                    elif kind == "error":
+                        row["violations"].append(f"error event: {json.dumps(event.get('error', event))[:200]}")
+                        break
+                if transcript is not None:
+                    await sender
+                    await ws.send_str(json.dumps({"event_id": "close", "type": "session.close"}))
+            finally:
+                if not sender.done():
+                    sender.cancel()
+        if transcript is None:
+            raise ValueError("the session ended without response.output_text.done"
+                             + (f" ({row['violations'][-1]})" if row["violations"] else ""))
+        row.update(ok=True, text=transcript, latency_s=end - ended.result(), first_text_s=times[0] if times else None,
+                   inter_chunk_s=[b - a for a, b in zip(times, times[1:])], rtf=(end - start) / sample.seconds,
+                   deltas_match="".join(deltas) == transcript)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+        row["error"] = f"{type(e).__name__}: {e}"
+    row["t_done"] = time.perf_counter() - t0
+    row.setdefault("latency_s", row["t_done"] - row["t_send"])
+    return row
+
+
+REALTIME_PROTOCOLS = {"openai": realtime_session, "sglang": sglang_session}
+
+
 class Client:
-    def __init__(self, base_url: str, model: str, language: str, timeout_s: float, stream: bool = False):
+    def __init__(self, base_url: str, model: str, language: str, timeout_s: float, stream: bool = False,
+                 realtime_protocol: str = "openai"):
+        self.realtime_session = REALTIME_PROTOCOLS[realtime_protocol]
         base = base_url.rstrip("/")
         self.url = base + "/v1/audio/transcriptions"
         self.ws_url = base.replace("http", "ws", 1) + "/v1/realtime?model=" + model
@@ -203,7 +290,7 @@ class Client:
     async def realtime(self, samples: list[Sample], n: int, repeats: int, warmup: int, chunk_ms: float,
                        pace: float) -> list[dict]:
         async def send(s, sample, t0):
-            return await realtime_session(s, self.ws_url, sample, t0, chunk_ms, pace)
+            return await self.realtime_session(s, self.ws_url, sample, t0, chunk_ms, pace)
 
         return await self._passes(samples, n, repeats, warmup, send)
 
