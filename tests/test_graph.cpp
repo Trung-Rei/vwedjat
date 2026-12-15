@@ -1,5 +1,7 @@
 // GraphRunner: graph memory per key, and computing an allocated graph again.
 
+#include <vwedjat/model.hpp>
+
 #include "core/graph.hpp"
 
 #include <cstdio>
@@ -42,6 +44,7 @@ static std::vector<float> run(GraphRunner & gr, const Square & g, const std::vec
 }
 
 int main() {
+    init_backends(); // a build with loadable backends has no device before this
     GraphRunner gr(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), 1);
 
     // an allocated graph computes again on new inputs, until the next begin()
