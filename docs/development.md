@@ -117,7 +117,8 @@ include/vwedjat/            public API
   serve.hpp                   ServerArgs, launch_server()
   metrics.hpp                 Prometheus counters / gauges / histograms, Span, Chrome trace
 src/
-  core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics
+  core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
+                              the CPU count for compute threads (affinity and cgroup quota)
   layers/                     blocks shared by models: mel filterbank
   scheduling/                 the Scheduler (request lifecycle), one file per default batch policy
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages

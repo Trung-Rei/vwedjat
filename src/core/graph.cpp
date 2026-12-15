@@ -1,8 +1,9 @@
 #include "core/graph.hpp"
 
+#include "core/cpu.hpp"
+
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 namespace vwedjat {
 
@@ -19,10 +20,7 @@ void set_threads(ggml_backend_t backend, int n_threads) {
 } // namespace
 
 GraphRunner::GraphRunner(ggml_backend_dev_t device, int n_threads) : device_(device) {
-    if (n_threads <= 0) {
-        n_threads = int(std::thread::hardware_concurrency());
-        if (n_threads <= 0) n_threads = 4;
-    }
+    if (n_threads <= 0) n_threads = effective_cpu_count();
     ggml_backend_t main = ggml_backend_dev_init(device, nullptr);
     if (!main) {
         throw std::runtime_error(std::string("cannot initialize device ") + ggml_backend_dev_name(device));

@@ -29,7 +29,7 @@ class GraphRunner {
 public:
     static constexpr size_t kMaxNodes = 16384;
 
-    // n_threads <= 0: every hardware thread, for the CPU backends
+    // n_threads <= 0: every CPU this process may use (effective_cpu_count()), for the CPU backends
     explicit GraphRunner(ggml_backend_dev_t device, int n_threads = 0);
     ~GraphRunner();
     GraphRunner(const GraphRunner &) = delete;
