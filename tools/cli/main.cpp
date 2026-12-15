@@ -39,6 +39,7 @@ using namespace vwedjat;
 static int usage(FILE * out, int code) {
     std::fprintf(out,
         "usage: vwedjat <command> [options]\n"
+        "       vwedjat --version\n"
         "\n"
         "commands:\n"
         "  serve                            OpenAI-compatible server\n"
@@ -218,6 +219,10 @@ static int transcribe(int argc, char ** argv) {
 
 int main(int argc, char ** argv) {
     const std::string cmd = argc > 1 ? argv[1] : "";
+    if (cmd == "--version" || cmd == "-v") {
+        std::printf("vwedjat %s (%s)\n", VWEDJAT_VERSION, VWEDJAT_COMMIT);
+        return 0;
+    }
     try {
         if (cmd == "devices" && argc == 2) return devices();
         if (cmd == "inspect") return inspect(argc, argv);

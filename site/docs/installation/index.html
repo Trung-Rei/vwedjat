@@ -20,16 +20,38 @@
     <aside class="docs-nav" data-docs-nav></aside>
     <article class="prose">
       <h1>Installation</h1>
-      <p class="lead">vwedjat builds from source with CMake. ggml and the other dependencies are fetched on the first configure.</p>
+      <p class="lead">Download a release and run it, or build from source with CMake.</p>
 
-      <h2>Requirements</h2>
+      <h2>Download a release</h2>
+      <p>Each <a href="https://github.com/dotieuthien/vwedjat/releases">release</a> has a package per platform. Unpack it
+        and run <code>vwedjat</code> from its folder: the libraries it needs are next to it.</p>
+      <pre><code class="language-bash">curl -fsSL https://github.com/dotieuthien/vwedjat/releases/latest/download/vwedjat-linux-x64.tar.gz | tar xz
+cd vwedjat-*-linux-x64
+./vwedjat --version
+./vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0</code></pre>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Package</th><th>For</th><th>Needs</th></tr></thead>
+        <tbody>
+          <tr><td><code>vwedjat-macos-arm64.tar.gz</code></td><td>Mac with Apple silicon, Metal</td><td>macOS 14 or newer</td></tr>
+          <tr><td><code>vwedjat-linux-x64.tar.gz</code></td><td>Linux on x86-64, CPU; it picks the build that suits the processor when it starts</td><td>glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later)</td></tr>
+          <tr><td><code>vwedjat-linux-x64-cuda12.tar.gz</code></td><td>Linux with an NVIDIA GPU, from T4 to H100; it carries the CUDA runtime and falls back to the CPU without a GPU</td><td>the NVIDIA driver (525 or newer) and glibc 2.35</td></tr>
+        </tbody>
+      </table></div>
+      <p><code>SHA256SUMS</code> in the release checks the downloads: <code>sha256sum -c SHA256SUMS --ignore-missing</code>.
+        On a Mac, a package downloaded with a browser is quarantined; <code>xattr -dr com.apple.quarantine vwedjat-*</code>
+        lets it run (<code>curl</code> does not quarantine).</p>
+
+      <h2>Build from source</h2>
+      <p>ggml and the other dependencies are fetched on the first configure.</p>
+
+      <h3>Requirements</h3>
       <ul>
         <li>CMake 3.21 or newer and a C++17 compiler (GCC, Clang or MSVC).</li>
         <li>For NVIDIA GPUs: the CUDA toolkit.</li>
         <li>For model downloads from Hugging Face: OpenSSL 3.</li>
       </ul>
 
-      <h2>Build</h2>
+      <h3>Build</h3>
       <pre><code class="language-bash">git clone https://github.com/dotieuthien/vwedjat &amp;&amp; cd vwedjat
 cmake --preset cpu-release &amp;&amp; cmake --build --preset cpu-release</code></pre>
       <p>Pick the preset for your device:</p>
