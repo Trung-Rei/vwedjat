@@ -1,16 +1,16 @@
 // vwedjat: command line (sglang_omni/cli/). Options are long only, named as in vLLM / sglang.
 //
-//   vwedjat serve --model M [--format F] [--quant Q] [--served-model-name N] [--model M ...]
-//                 [--device D] [--host H] [--port P] [--threads N] [--enable-metrics] [--no-webui]
-//                 [--trace FILE]
-//   vwedjat transcribe --model M [--format F] [--quant Q] [--device D] AUDIO.wav
-//   vwedjat bench --model M [--format F] [--quant Q] [--device D] [--streams N] [--rounds R]
+//   vwedjat serve --model M [--load-format F] [--served-model-name N] [--model M ...]
+//                 [--device D] [--host H] [--port P] [--max-running-requests N]
+//                 [--max-queued-requests N] [--enable-metrics]
+//   vwedjat transcribe --model M [--load-format F] [--device D] AUDIO.wav
+//   vwedjat bench --model M [--load-format F] [--device D] [--streams N] [--rounds R]
 //                 [--realtime] (AUDIO.wav | --text T)
-//   vwedjat inspect --model M [--format F] [--quant Q]
+//   vwedjat inspect --model M [--load-format F]
 //   vwedjat devices
 //
-// M is a local .gguf file or model folder, or a Hugging Face repo "user/name"; --format,
-// --quant, --revision and --download-dir apply to repos.
+// M is a local .gguf file or model folder, or a Hugging Face repo "user/name"; --load-format,
+// --revision and --download-dir apply to repos; user/name:QUANT picks a GGUF file.
 
 #include <vwedjat/vwedjat.hpp>
 
@@ -48,10 +48,10 @@ static int usage(FILE * out, int code) {
         "                                   (default: the first GPU, else the CPU)\n"
         "        --host HOST                address to listen on (default 127.0.0.1)\n"
         "        --port PORT                port (default 8080)\n"
-        "        --threads N                HTTP threads = concurrent requests (default 16)\n"
+        "        --max-running-requests N   requests of a model in its pipeline at once (default 256)\n"
+        "        --max-queued-requests N    requests of a model waiting for a place; past them,\n"
+        "                                   HTTP 503 at once (default 256)\n"
         "        --enable-metrics           Prometheus metrics at GET /metrics\n"
-        "        --no-webui                 no web page at GET / to try the models\n"
-        "        --trace FILE               Chrome trace of stage batches and model steps (ui.perfetto.dev)\n"
         "  transcribe --model M AUDIO.wav\n"
         "                                   stream a WAV file (at the model's rate) through an ASR model\n"
         "  bench --model M (AUDIO.wav | --text TEXT)\n"
@@ -65,15 +65,17 @@ static int usage(FILE * out, int code) {
         "  devices                          ggml devices of this build\n"
         "\n"
         "every command that loads a model also takes:\n"
-        "        --format F                 gguf or safetensors, when the repo has both\n"
-        "        --quant Q                  GGUF file of the repo (e.g. q8_0), when it has several\n"
+        "        --load-format F            auto, gguf or safetensors: which files of the repo, when it\n"
+        "                                   has both (default auto)\n"
         "        --revision REV             branch, tag or commit of a Hugging Face repo (default main)\n"
-        "        --download-dir DIR         where repos are downloaded (default ~/.cache/vwedjat)\n"
+        "        --download-dir DIR         where repos are downloaded (default: the Hugging Face cache,\n"
+        "                                   $HF_HUB_CACHE or ~/.cache/huggingface/hub)\n"
         "        --device NAME              (not inspect)\n"
         "\n"
         "M is a local .gguf file, a model folder (config.json + *.safetensors), or a Hugging Face\n"
-        "repo user/name. When the repo has more than one choice and --format / --quant does not\n"
-        "pick one, the error lists them. HF_TOKEN is used for private repos.\n");
+        "repo user/name; user/name:QUANT (e.g. :Q4_K_M) picks one of its GGUF files. When the repo\n"
+        "has more than one choice and neither --load-format nor the tag picks one, the error\n"
+        "lists them. HF_TOKEN is used for private repos.\n");
     return code;
 }
 
@@ -86,7 +88,7 @@ static int devices() {
 }
 
 static int inspect(int argc, char ** argv) {
-    std::string source, format, quant, revision = "main", download_dir;
+    std::string source, load_format, revision = "main", download_dir;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string {
@@ -94,18 +96,19 @@ static int inspect(int argc, char ** argv) {
             return argv[++i];
         };
         if (a == "--model")              source = value();
-        else if (a == "--format")        format = value();
-        else if (a == "--quant")         quant = value();
+        else if (a == "--load-format")   load_format = value();
         else if (a == "--revision")      revision = value();
         else if (a == "--download-dir")  download_dir = value();
         else throw std::invalid_argument("unknown option " + a);
     }
     if (source.empty()) throw std::invalid_argument("inspect needs --model");
 #ifdef VWEDJAT_HAS_SERVER
-    const std::string path = serve::resolve_model_path({source, format, quant}, revision, download_dir);
+    const std::string path = serve::resolve_model_path({source, load_format}, revision, download_dir);
 #else
     // Hugging Face downloads live in the server library
-    if (!format.empty() || !quant.empty()) throw std::invalid_argument("--format and --quant need the server build");
+    if (!load_format.empty() || source.find(':') != std::string::npos) {
+        throw std::invalid_argument("--load-format and repo:QUANT need the server build");
+    }
     const std::string & path = source;
 #endif
     LoadOptions opts;
@@ -132,24 +135,22 @@ static int serve(int argc, char ** argv) {
             if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
             return argv[++i];
         };
-        // --format, --quant and --served-model-name belong to the --model before them
+        // --load-format and --served-model-name belong to the --model before them
         auto last = [&]() -> ServerModel & {
             if (args.models.empty()) throw std::invalid_argument(a + " comes after its --model");
             return args.models.back();
         };
-        if (a == "--model")                   args.models.push_back({value(), "", "", ""});
-        else if (a == "--format")             last().format = value();
-        else if (a == "--quant")              last().quant = value();
+        if (a == "--model")                   args.models.push_back({value(), "", ""});
+        else if (a == "--load-format")        last().load_format = value();
         else if (a == "--served-model-name")  last().served_model_name = value();
         else if (a == "--revision")      args.revision = value();
         else if (a == "--download-dir")  args.download_dir = value();
         else if (a == "--device")        args.device = value();
         else if (a == "--host")          args.host = value();
         else if (a == "--port")          args.port = std::stoi(value());
-        else if (a == "--threads")       args.n_threads = std::stoi(value());
+        else if (a == "--max-running-requests") args.max_running_requests = std::stoi(value());
+        else if (a == "--max-queued-requests")  args.max_queued_requests = std::stoi(value());
         else if (a == "--enable-metrics") args.enable_metrics = true;
-        else if (a == "--no-webui")      args.webui = false;
-        else if (a == "--trace")         args.trace_path = value();
         else throw std::invalid_argument("unknown option " + a);
     }
     return launch_server(args);
@@ -166,8 +167,7 @@ static int transcribe(int argc, char ** argv) {
             return argv[++i];
         };
         if (a == "--model")              src.model = value();
-        else if (a == "--format")        src.format = value();
-        else if (a == "--quant")         src.quant = value();
+        else if (a == "--load-format")   src.load_format = value();
         else if (a == "--device")        device = value();
         else if (a == "--revision")      revision = value();
         else if (a == "--download-dir")  download_dir = value();
