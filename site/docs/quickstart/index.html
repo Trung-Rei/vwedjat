@@ -23,12 +23,12 @@
       <p class="lead">From a built binary to transcripts over HTTP in three commands.</p>
 
       <h2>Transcribe a file</h2>
-      <pre><code class="language-bash">vwedjat transcribe --model nvidia/nemotron-3.5-asr-streaming-0.6b --format gguf speech.wav</code></pre>
+      <pre><code class="language-bash">vwedjat transcribe --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf speech.wav</code></pre>
       <p><code>speech.wav</code> is a 16 kHz WAV file (16-bit PCM or float; stereo is mixed down). The model is
-        downloaded once to <code>~/.cache/vwedjat</code>.</p>
+        downloaded once to the Hugging Face cache (<code>~/.cache/huggingface/hub</code>).</p>
 
       <h2>Start the server</h2>
-      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --format gguf --port 8080</code></pre>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf --port 8080</code></pre>
       <p>Open <code>http://localhost:8080</code> to upload audio, or record and see the text as you speak.</p>
 
       <h2>Call it</h2>

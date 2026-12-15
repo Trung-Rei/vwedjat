@@ -17,13 +17,13 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 - Configure hangs at `GGML_MACHINE_SUPPORTS_...`: add `-DGGML_NATIVE=OFF`.
 - Offline: `-DVWEDJAT_GGML_SOURCE_DIR=<ggml checkout>`.
 - Checkpoints go in `models/` (git-ignored), or are downloaded by `--model user/name` to
-  `~/.cache/vwedjat`. The real-checkpoint tests load every weight of both formats and
-  compare them:
+  the Hugging Face cache (`~/.cache/huggingface/hub`). The real-checkpoint tests load every
+  weight of both formats and compare them:
 
   ```sh
-  vwedjat inspect --model nvidia/nemotron-3.5-asr-streaming-0.6b --format gguf          # downloads
-  vwedjat inspect --model nvidia/nemotron-3.5-asr-streaming-0.6b --format safetensors
-  D=~/.cache/vwedjat/nvidia/nemotron-3.5-asr-streaming-0.6b/main
+  vwedjat inspect --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf          # downloads
+  vwedjat inspect --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format safetensors
+  D=$(echo ~/.cache/huggingface/hub/models--nvidia--nemotron-3.5-asr-streaming-0.6b/snapshots/*)
   VWEDJAT_TEST_NEMOTRON=$D/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf \
   VWEDJAT_TEST_NEMOTRON_SAFETENSORS=$D VWEDJAT_TEST_NEMOTRON_WAV=speech.wav ctest --preset cpu-debug
   ```

@@ -1,4 +1,4 @@
-// GET /: the embedded web UI page, served by create_app unless turned off (--no-webui).
+// GET /: the embedded web UI page, served by create_app.
 
 #include "serve/openai_api.hpp"
 #include "serve/webui.hpp"
@@ -22,11 +22,11 @@ using namespace vwedjat::serve;
         }                                                                          \
     } while (0)
 
-// GET `path` from a server built by create_app(..., webui) on a free local port
-static httplib::Result get(bool webui, const std::string & path) {
+// GET `path` from a server built by create_app on a free local port
+static httplib::Result get(const std::string & path) {
     std::vector<ServedModel> none;
     httplib::Server app;
-    create_app(app, none, /*enable_metrics =*/ false, webui);
+    create_app(app, none);
     const int port = app.bind_to_any_port("127.0.0.1");
     CHECK(port > 0);
     std::thread server([&] { app.listen_after_bind(); });
@@ -45,13 +45,11 @@ int main() {
     CHECK(page.find("/v1/audio/speech") != std::string::npos);
     CHECK(page.find("://") == std::string::npos); // nothing from the internet: works offline
 
-    const auto on = get(true, "/");
+    const auto on = get("/");
     CHECK(on && on->status == 200);
     CHECK(on->get_header_value("Content-Type").rfind("text/html", 0) == 0);
     CHECK(on->body == page);
 
-    const auto off = get(false, "/");
-    CHECK(off && off->status == 404);
     std::printf("test_webui: ok (%zu bytes)\n", page.size());
     return 0;
 }
