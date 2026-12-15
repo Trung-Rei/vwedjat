@@ -132,7 +132,9 @@ ggml_tensor * feed_forward(ggml_context * ctx, ggml_tensor * x, ggml_tensor * up
 ggml_tensor * conv2d(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, bool depthwise,
                      int stride) {
     if (stride == 2) x = pad(ctx, x, 2, 1, 2, 1);
-    ggml_tensor * y = depthwise ? ggml_conv_2d_dw(ctx, w, x, stride, stride, 0, 0, 1, 1)
+    // The one-node depthwise conv: ggml_conv_2d_dw() multiplies the kernel with F16 columns,
+    // which CUDA only does for an F16 kernel; an F32 kernel would send that product to the CPU.
+    ggml_tensor * y = depthwise ? ggml_conv_2d_dw_direct(ctx, w, x, stride, stride, 0, 0, 1, 1)
                                 : ggml_conv_2d(ctx, w, x, stride, stride, 0, 0, 1, 1);
     return ggml_add(ctx, ggml_cont(ctx, y), ggml_reshape_4d(ctx, b, 1, 1, b->ne[0], 1));
 }
