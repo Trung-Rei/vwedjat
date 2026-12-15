@@ -204,13 +204,20 @@ private:
     std::vector<LayerState> state_;
 };
 
+// One slot's encoder frames for the decoder.
+struct DecoderInput {
+    int           slot = 0;
+    const float * enc  = nullptr; // joint-projected encoder frames, joint_dim each
+};
+
 // RNNT predictor + joint, greedy decode. Predictor state per slot, on the CPU.
 class Decoder {
 public:
     Decoder(const Shared & s, GraphRunner & gr, int max_slots);
 
-    // enc: n_frames joint-projected encoder frames. Returns the tokens to show.
-    std::vector<int32_t> greedy(int slot, const float * enc, int n_frames);
+    // n_frames encoder frames of each item, at most one item per slot. Returns, per item,
+    // the tokens to show.
+    std::vector<std::vector<int32_t>> greedy(const std::vector<DecoderInput> & items, int n_frames);
 
     // tokens -> text, SentencePiece style ("▁" starts a word); language tags dropped,
     // single spaces, none at the start or (so far) the end of the stream
@@ -230,8 +237,8 @@ private:
         bool    space       = false;       // a space is due before the next character
     };
 
-    void predict(Slot & st);
-    void joint_argmax(const float * enc, int n_frames, const float * pred, int32_t * ids);
+    void predict(const std::vector<Slot *> & slots);
+    void joint_argmax(const float * enc, const float * pred, int n, int32_t * ids);
     bool show(Slot & st, int32_t token) const;
 
     const Shared &    s_;

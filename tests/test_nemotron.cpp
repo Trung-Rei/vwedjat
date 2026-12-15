@@ -271,6 +271,7 @@ static std::string transcribe(const char * model_path, const char * wav) {
 
 // One encoder graph for several streams against a graph per stream, on the encoder's
 // output: what a wrong per-stream mask or cache row changes without changing a word.
+// Then the same for the decoder, on its tokens.
 // Streams start at different steps, so first and later chunks, and caches of different
 // depths, meet in one call.
 // The speech of `wav` decodes to tokens; without it the streams are tones, which decode
@@ -319,6 +320,7 @@ static void test_encoder_batches(const char * model_path, const char * wav) {
     const int T = int(p.chunk_enc()), joint = int(p.joint_dim);
     GraphRunner gr(device);
     Encoder batched(s, gr, 6), single(s, gr, 6);
+    Decoder dec_batched(s, gr, 6), dec_single(s, gr, 6); // both decode the single encoder's frames
     for (int k = 0; k < n_streams; ++k) {
         batched.reset_slot(slots[k]);
         single.reset_slot(slots[k]);
@@ -327,7 +329,8 @@ static void test_encoder_batches(const char * model_path, const char * wav) {
     const int prompt = it == s.prompt_ids.end() ? -1 : it->second;
 
     double worst = 0;
-    std::vector<float> got, want;
+    size_t n_tokens = 0, n_token_diffs = 0;
+    std::vector<float> got, want, frames;
     for (int step = 0; step < n_steps; ++step) {
         for (const bool first : {true, false}) {
             std::vector<EncoderInput> items;
@@ -341,8 +344,10 @@ static void test_encoder_batches(const char * model_path, const char * wav) {
             const int n_frames = int(first ? p.first_chunk_mel() : p.chunk_mel());
             batched.forward(items, n_frames, got);
             CHECK(got.size() == items.size() * size_t(T) * size_t(joint));
+            frames.assign(got.size(), 0.0f);
             for (size_t i = 0; i < items.size(); ++i) {
                 single.forward({items[i]}, n_frames, want);
+                std::copy(want.begin(), want.end(), frames.begin() + std::ptrdiff_t(i * want.size()));
                 double err = 0, norm = 0;
                 for (size_t j = 0; j < want.size(); ++j) {
                     const double diff = got[i * want.size() + j] - want[j];
@@ -353,6 +358,17 @@ static void test_encoder_batches(const char * model_path, const char * wav) {
                 worst = std::max(worst, std::sqrt(err / norm));
             }
 
+            // one decoding pass for the items against a pass per item
+            std::vector<DecoderInput> dec_items;
+            for (size_t i = 0; i < items.size(); ++i) dec_items.push_back({items[i].slot, frames.data() + i * size_t(T) * size_t(joint)});
+            const auto tokens = dec_batched.greedy(dec_items, T);
+            CHECK(tokens.size() == items.size());
+            for (size_t i = 0; i < items.size(); ++i) {
+                const auto alone = dec_single.greedy({dec_items[i]}, T);
+                CHECK(alone.size() == 1);
+                n_tokens += alone[0].size();
+                if (tokens[i] != alone[0]) ++n_token_diffs;
+            }
         }
     }
     // A batch of another size rounds differently: up to 6e-3 on Metal, 1.4e-2 (float
@@ -365,6 +381,10 @@ static void test_encoder_batches(const char * model_path, const char * wav) {
     std::printf("nemotron (%s): encoder batches against single streams, relative error up to %.1e%s\n", model_path, worst,
                 quantized_activations ? " (not checked: quantized activations)" : "");
     if (!quantized_activations) CHECK(worst < 0.2);
+    std::printf("nemotron (%s): decoder batches against single streams, %zu tokens, %zu chunk(s) differ%s\n", model_path, n_tokens,
+                n_token_diffs, quantized_activations ? " (not checked: quantized activations)" : "");
+    if (!speech.empty()) CHECK(n_tokens > 0);
+    if (!quantized_activations) CHECK(n_token_diffs == 0);
 }
 
 // words that differ between two texts (edit distance over words)

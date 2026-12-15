@@ -306,10 +306,12 @@ public:
                 encoder_->forward(group_, int(frames), enc_);
                 const int    T    = int(s_.p.chunk_enc());
                 const size_t step = size_t(T) * s_.p.joint_dim;
+                frames_.clear();
+                for (size_t g = 0; g < items_.size(); ++g) frames_.push_back({group_[g].slot, enc_.data() + g * step});
+                const auto shown = decoder_->greedy(frames_, T);
                 for (size_t g = 0; g < items_.size(); ++g) {
                     const size_t i = items_[g];
-                    const auto shown = decoder_->greedy(group_[g].slot, enc_.data() + g * step, T);
-                    tokens[i].insert(tokens[i].end(), shown.begin(), shown.end());
+                    tokens[i].insert(tokens[i].end(), shown[g].begin(), shown[g].end());
                     advance(*streams[i]);
                 }
                 ran = true;
@@ -413,6 +415,7 @@ private:
     std::vector<EncoderInput>    group_;  // the encoder batch being built
     std::vector<size_t>          items_;  // its batch items
     std::vector<float>           enc_;    // its encoder output
+    std::vector<DecoderInput>    frames_; // the same items for the decoder
     int                          prompt_ = -1;
 };
 
