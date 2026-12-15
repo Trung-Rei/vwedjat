@@ -6,9 +6,10 @@
 // Offline (non-causal) Zipformer2 transducer (icefall egs/librispeech/ASR/zipformer),
 // internals shared by the files of this folder:
 //   zipformer_asr_offline.cpp  hparams, weights, pipeline, stage runner
-//   fbank.cpp                  Kaldi filterbank (CPU)
-//   encoder.cpp                Conv2dSubsampling + Zipformer2 encoder over a whole utterance
-//   decoder.cpp                stateless decoder + joiner, greedy search (CPU)
+//   fbank.cpp                  Kaldi filterbank (CPU), and its matrices for the graph fbank
+//   encoder.cpp                Conv2dSubsampling + Zipformer2 encoder over whole utterances,
+//                              a batch padded to its longest; optionally the fbank in the graph
+//   decoder.cpp                stateless decoder + joiner, greedy search on the CPU or in graphs
 //
 // TODO: share the Zipformer2 blocks, the fbank and the decoder with
 // zipformer_asr_streaming in src/layers/.
