@@ -169,8 +169,9 @@ void ModelLoader::rename(Format format, const std::vector<NameRule> & rules) {
 
 namespace {
 
-// tensors the model computes (computed()), besides one descriptor per file tensor
-constexpr size_t kMaxComputed = 64;
+// tensors the model computes (computed()), besides one descriptor per file tensor; a
+// model may derive one from each of many file tensors (e.g. a bias adjusted at load)
+constexpr size_t kMaxComputed = 512;
 
 } // namespace
 

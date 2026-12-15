@@ -15,6 +15,7 @@
 #include <vwedjat/pipeline.hpp>
 
 #include "serve/admission.hpp"
+#include "serve/transcription_chunking.hpp"
 
 #include <memory>
 #include <vector>
@@ -31,6 +32,7 @@ struct ServedModel {
     std::unique_ptr<Model>          model;
     std::unique_ptr<PipelineRunner> runner;
     std::unique_ptr<Client>         client;
+    AudioChunking                   chunking; // long uploads to /v1/audio/transcriptions (the model's)
     std::shared_ptr<Admission>      admission; // --max-running-requests, --max-queued-requests; null = no limit
 };
 

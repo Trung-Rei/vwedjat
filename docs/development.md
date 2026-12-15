@@ -33,6 +33,7 @@ Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts
 | `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)` |
 | `Client` (`pipeline/client.cpp`) | `Client` | What the server (or an app) calls: `submit`, `open_session` / `append_session` / `close_session`, `recv`, `abort` |
 | `serve/openai_api`, `serve/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
+| `serve/transcription_chunking` | same | Long uploads to `/v1/audio/transcriptions`: split at quiet points into chunks, each a request of its own, texts joined; for models whose `PipelineConfig::audio_chunking` is enabled, with its limits |
 | `serve/admission` | `max_running_requests`, `max_queued_requests` | Per model: requests in the pipeline at once, how many more wait in arrival order, HTTP 503 past both |
 
 Each stage thread runs this loop:
@@ -56,7 +57,8 @@ variable and wakes within microseconds of a new message, so an idle server uses 
 
 Terms:
 - **Request:** one client request. It flows through every stage. Each stage's output is
-  a `StagePayload` (PCM, tokens or text), which becomes the next stage's input.
+  a `StagePayload` (PCM, tokens, text, or features: frames a model passes between two of
+  its own stages), which becomes the next stage's input.
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
   it sees `item.pos == 0`.
@@ -107,7 +109,7 @@ Checkpoints:
 ```
 include/vwedjat/            public API
   proto.hpp                   StagePayload, OmniRequest, RequestState, StreamItem
-  config.hpp                  PipelineConfig, StageConfig
+  config.hpp                  PipelineConfig, StageConfig, AudioChunking
   scheduler.hpp               Scheduler, Request, ScheduleBatch, SchedulerKind, SchedulerParams
   batch_policy.hpp            BatchPolicy, the default policies, stage_batch_policy()
   model_runner.hpp            ModelRunner, ModelRunnerOutput
@@ -131,6 +133,7 @@ src/
       <name>.hpp              Params + network classes, shared inside the folder
       <network>.cpp           one file per network
 tools/cli/                    the vwedjat command: serve, bench, inspect, devices
+tools/convert/                checkpoint converters (Python)
 benchmarks/                   accuracy and capacity of a running server over HTTP (Python):
                               datasets, WER, load modes, report; test_benchmarks.py
 tests/                        scheduler, pipeline (threaded), model loading, layers, WAV, metrics, downloads
@@ -199,7 +202,9 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
      - `matches()`;
      - one `ModelRunner` per stage;
      - the `Model` class, whose `pipeline_config()` lists the stages and their default batch policies and
-       whose `create_model_runner()` builds the runners;
+       whose `create_model_runner()` builds the runners. An ASR model that takes whole utterances enables
+       `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
+       them whole;
      - `load_<name>()` at the end.
    - One set of tensor names, the GGUF's when there is a GGUF. A safetensors checkpoint
      that names them otherwise is mapped with `ml.rename(Format::Safetensors, rules)`

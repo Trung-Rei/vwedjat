@@ -10,13 +10,15 @@
 namespace vwedjat {
 
 // Data flowing between stages. A stage uses one field; one unit = one element of it:
-// a PCM sample, a token, or a byte of text.
+// a PCM sample, a token, a byte of text, or a float of features.
 struct StagePayload {
-    std::vector<float>   pcm;    // mono samples in [-1, 1]
+    std::vector<float>   pcm;      // mono samples in [-1, 1]
     std::vector<int32_t> tokens;
-    std::string          text;   // UTF-8
+    std::string          text;     // UTF-8
+    std::vector<float>   features; // frames a model hands from one of its stages to the next
+                                   // (e.g. encoder output); their layout is the model's
 
-    int64_t n_units() const { return int64_t(pcm.size() + tokens.size() + text.size()); }
+    int64_t n_units() const { return int64_t(pcm.size() + tokens.size() + text.size() + features.size()); }
     bool    empty()   const { return n_units() == 0; }
 
     void append(const StagePayload & other);

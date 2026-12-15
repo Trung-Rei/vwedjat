@@ -15,6 +15,12 @@ if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcription
     target_link_libraries(test_nemotron PRIVATE vwedjat_serve)
     target_compile_definitions(test_nemotron PRIVATE VWEDJAT_TEST_HAS_WAV)
 endif()
+vwedjat_test(test_zipformer)
+target_include_directories(test_zipformer PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/zipformer_asr_offline
+if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcriptions
+    target_link_libraries(test_zipformer PRIVATE vwedjat_serve)
+    target_compile_definitions(test_zipformer PRIVATE VWEDJAT_TEST_HAS_WAV)
+endif()
 target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
 vwedjat_test(test_layers)
 target_include_directories(test_layers PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/
@@ -39,6 +45,11 @@ if (TARGET vwedjat_serve) # server-side code: WAV
     target_link_libraries(test_webui PRIVATE vwedjat_serve httplib::httplib)
     target_include_directories(test_webui PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME test_webui COMMAND test_webui)
+
+    add_executable(test_transcription_chunking test_transcription_chunking.cpp)
+    target_link_libraries(test_transcription_chunking PRIVATE vwedjat_serve httplib::httplib nlohmann_json::nlohmann_json)
+    target_include_directories(test_transcription_chunking PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_test(NAME test_transcription_chunking COMMAND test_transcription_chunking)
 
     add_executable(test_admission test_admission.cpp)
     target_link_libraries(test_admission PRIVATE vwedjat_serve httplib::httplib)
