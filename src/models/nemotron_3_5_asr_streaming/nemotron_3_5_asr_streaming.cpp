@@ -111,6 +111,14 @@ bool matches(const ModelLoader & ml) {
 
 // What the pipeline needs. The hparams that only shape the weights are optional
 // here (0 when absent) and checked by load_weights().
+// The key as the checkpoint's format spells it; `other` is the key of the format that names it differently
+std::string name(const ModelLoader & ml, const Key & key, const Key & other) {
+    const bool gguf = ml.format() == Format::GGUF;
+    const char * own = gguf ? key.gguf : key.hf, * alt = gguf ? other.gguf : other.hf;
+    return own ? own : alt ? alt : "?";
+}
+std::string name(const ModelLoader & ml, const Key & key) { return name(ml, key, key); }
+
 Params load_params(const ModelLoader & ml) {
     Params p;
     p.sample_rate   = ml.get_u32(kSampleRate);
@@ -157,10 +165,13 @@ Params load_params(const ModelLoader & ml) {
         : ml.get_str(kEncType, "") == "nemotron_asr_streaming_encoder";
 
     if (!streaming) {
-        throw std::runtime_error("nemotron-3.5-asr-streaming: expected a cache-aware (streaming) checkpoint");
+        throw std::runtime_error("nemotron-3.5-asr-streaming: " + ml.path() + ": " + name(ml, kCache, kEncType) +
+                                 " does not say a cache-aware (streaming) encoder");
     }
     if (p.sample_rate == 0 || p.n_mels == 0 || p.subsampling == 0 || p.hop_length == 0) {
-        throw std::runtime_error("nemotron-3.5-asr-streaming: invalid audio hparams");
+        throw std::runtime_error("nemotron-3.5-asr-streaming: " + ml.path() + ": sample rate " + std::to_string(p.sample_rate) +
+                                 ", " + std::to_string(p.n_mels) + " mel bins, subsampling " + std::to_string(p.subsampling) +
+                                 ", hop " + std::to_string(p.hop_length) + " samples: none may be 0");
     }
     return p;
 }
@@ -186,18 +197,26 @@ void check_supported(const ModelLoader & ml, const Params & p) {
     if (ml.get_str(kConvCtx, "causal") != "causal") refuse("only conv_context = causal is supported");
     if (p.subsampling == 0 || (p.subsampling & (p.subsampling - 1)) != 0) refuse("subsampling must be a power of 2");
 
-    const std::pair<const char *, uint32_t> needed[] = {
-        {"asr.preprocessor.n_fft", p.n_fft},          {"asr.encoder.n_heads", p.n_head},
-        {"asr.encoder.d_ff", p.n_ff},                 {"asr.encoder.conv_kernel_size", p.conv_kernel},
-        {"asr.encoder.subsampling_conv_channels", p.sub_channels},
-        {"asr.encoder.pos_emb_max_len", p.pos_emb_max}, {"asr.rnnt.pred_embed_dim", p.pred_embd},
-        {"asr.rnnt.pred_hidden", p.pred_hidden},      {"asr.rnnt.pred_num_layers", p.pred_layers},
-        {"asr.rnnt.joint_dim", p.joint_dim},
+    const std::pair<const Key *, uint32_t> needed[] = {
+        {&kFft, p.n_fft},               {&kHeads, p.n_head},           {&kFf, p.n_ff},
+        {&kConvKernel, p.conv_kernel},  {&kSubChannels, p.sub_channels}, {&kPosEmbMax, p.pos_emb_max},
+        {&kPredEmbd, p.pred_embd},      {&kPredHidden, p.pred_hidden}, {&kPredLayers, p.pred_layers},
+        {&kJointDim, p.joint_dim},
     };
     for (const auto & [key, value] : needed) {
-        if (value == 0) refuse(std::string("missing hparam ") + key);
+        if (value == 0) refuse("missing hparam " + name(ml, *key));
     }
-    if (p.n_embd % p.n_head != 0) refuse("d_model is not a multiple of n_heads");
+    if (p.n_embd % p.n_head != 0) {
+        refuse(name(ml, kEmbd) + " = " + std::to_string(p.n_embd) + " is not a multiple of " + name(ml, kHeads) + " = " +
+               std::to_string(p.n_head));
+    }
+    // the cache-aware encoder attends over a left context, with relative positions the table must hold
+    if (p.left_context == 0) refuse(name(ml, kLeftCtx, kWindow) + " gives no left context");
+    const uint64_t window = uint64_t(p.left_context) + uint64_t(p.chunk_enc());
+    if (window > p.pos_emb_max) {
+        refuse("attention window of " + std::to_string(window) + " frames, " + name(ml, kPosEmbMax) + " = " +
+               std::to_string(p.pos_emb_max));
+    }
 }
 
 // Everything the runners share: hparams, weights, filterbank, vocab, prompts.
@@ -209,7 +228,7 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s,
 
     s.vocab = ml.get_str_array(kTokVocab);
     if (s.vocab.size() + 1 != s.p.vocab_size || s.p.blank_id != s.vocab.size()) {
-        throw std::runtime_error("nemotron-3.5-asr-streaming: tokenizer has " + std::to_string(s.vocab.size()) +
+        throw std::runtime_error("nemotron-3.5-asr-streaming: " + ml.path() + ": tokenizer has " + std::to_string(s.vocab.size()) +
                                  " pieces, expected vocab_size - 1 = " + std::to_string(s.p.vocab_size - 1) +
                                  " with blank last");
     }
@@ -253,13 +272,14 @@ namespace {
 // by pre_encode_cache. Output: the text decoded from the item.
 class AsrModelRunner : public ModelRunner {
 public:
-    AsrModelRunner(const Shared & s, int max_slots) : s_(s), streams_(size_t(max_slots)) {
+    AsrModelRunner(const Shared & s, const SchedulerParams & params) : s_(s), streams_(size_t(params.max_slots)) {
+        const int max_slots = params.max_slots;
         if (!s.device) return; // loaded without weights: run_batch fails
         features_ = std::make_unique<Features>(s);
         // a runner each: a decoder graph in between would make the encoder build its graph again
         enc_gr_   = std::make_unique<GraphRunner>(s.device);
         dec_gr_   = std::make_unique<GraphRunner>(s.device);
-        encoder_  = std::make_unique<Encoder>(s, *enc_gr_, max_slots);
+        encoder_  = std::make_unique<Encoder>(s, *enc_gr_, max_slots, params.max_batch_seqs);
         decoder_  = std::make_unique<Decoder>(s, *dec_gr_, max_slots);
 
         // TODO: the language from the request ("language" param) once stages see request params
@@ -276,9 +296,8 @@ public:
         for (size_t i = 0; i < n; ++i) {
             const BatchItem & item = batch.items[i];
             Stream & st = streams_.at(size_t(item.slot));
-            if (st.id != item.id) { // a new stream in this slot
+            if (slots_.is_new(item.slot, item.id)) {
                 st = Stream{};
-                st.id = item.id;
                 encoder_->reset_slot(item.slot);
                 decoder_->reset_slot(item.slot);
             }
@@ -333,7 +352,6 @@ public:
 
 private:
     struct Stream {
-        RequestId          id = -1;
         std::vector<float> audio;            // samples the front end still needs
         int64_t            audio_base = 0;   // stream index of audio[0]
         int64_t            n_mel = 0;        // mel frames produced so far
@@ -410,6 +428,7 @@ private:
 
     const Shared &               s_;
     std::unique_ptr<Features>    features_;
+    SlotRequests                 slots_;
     std::unique_ptr<GraphRunner> enc_gr_, dec_gr_;
     std::unique_ptr<Encoder>     encoder_;
     std::unique_ptr<Decoder>     decoder_;
@@ -454,14 +473,13 @@ public:
     PipelineConfig pipeline_config() const override {
         SchedulerParams asr; // units: PCM samples in, text bytes out
         asr.chunk     = s_.p.chunk_samples(); // the runner regroups samples into the encoder's mel chunks
-        asr.max_slots = 16;                   // encoder caches: n_layer * left_context * n_embd * 12 bytes per slot
         return {{
             {"asr", SchedulerKind::Session, asr, ""},
         }};
     }
 
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
-        if (stage.name == "asr") return std::make_unique<AsrModelRunner>(s_, stage.params.max_slots);
+        if (stage.name == "asr") return std::make_unique<AsrModelRunner>(s_, stage.params);
         throw std::invalid_argument("nemotron-3.5-asr-streaming has no stage " + stage.name);
     }
 

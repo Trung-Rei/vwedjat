@@ -16,6 +16,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 
 - Configure hangs at `GGML_MACHINE_SUPPORTS_...`: add `-DGGML_NATIVE=OFF`.
 - Offline: `-DVWEDJAT_GGML_SOURCE_DIR=<ggml checkout>`.
+- CUDA builds replay recorded graphs (CUDA graphs). `-DGGML_CUDA_GRAPHS=OFF` at configure or
+  `GGML_CUDA_DISABLE_GRAPHS=1` at run time turns it off; `GGML_CUDA_GRAPH_DEBUG=1` logs what is recorded.
 - Checkpoints go in `models/` (git-ignored), or are downloaded by `--model user/name` to
   the Hugging Face cache (`~/.cache/huggingface/hub`). The real-checkpoint tests load every
   weight of both formats and compare them:
@@ -39,7 +41,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 - C++17; no warnings under `-Wall -Wextra -Wpedantic` (GCC, Clang), and it must also
   build with MSVC (CI covers Windows).
 - Errors: `std::runtime_error` for bad input and checkpoints, `std::logic_error` for code
-  not implemented yet. Messages name the file, the tensor or key, and both values.
+  not implemented yet and for a caller that breaks a contract (a bug, not bad data).
+  Messages name the file, the tensor or key, and both values.
 - Unfinished code is `// TODO: <what is missing>`.
 - Measure with the framework, not ad hoc timers: time model steps with `metrics::Span`
   (`<vwedjat/metrics.hpp>`), and report numbers from `vwedjat bench`. New runtime metrics

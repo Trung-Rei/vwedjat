@@ -318,9 +318,9 @@ static void test_encoder_batches(const char * model_path, const char * wav) {
     }
 
     const int T = int(p.chunk_enc()), joint = int(p.joint_dim);
-    GraphRunner gr(device);
-    Encoder batched(s, gr, 6), single(s, gr, 6);
-    Decoder dec_batched(s, gr, 6), dec_single(s, gr, 6); // both decode the single encoder's frames
+    GraphRunner gr_batched(device), gr_single(device), gr_dec_batched(device), gr_dec_single(device);
+    Encoder batched(s, gr_batched, 6, 6), single(s, gr_single, 6, 6);
+    Decoder dec_batched(s, gr_dec_batched, 6), dec_single(s, gr_dec_single, 6); // both decode the single encoder's frames
     for (int k = 0; k < n_streams; ++k) {
         batched.reset_slot(slots[k]);
         single.reset_slot(slots[k]);
@@ -456,8 +456,10 @@ static void test_batches(const char * model_path, const char * wav) {
     };
 
     // every stream with input left is in each step's batch
-    const auto run = [&](std::vector<Stream> streams) {
-        const auto runner = model->create_model_runner(stage);
+    // `keep`: the runner to use, with whatever its slots hold, in place of a new one
+    const auto run = [&](std::vector<Stream> streams, ModelRunner * keep = nullptr, RequestId first_id = 100) {
+        const auto own = keep ? nullptr : model->create_model_runner(stage);
+        ModelRunner * runner = keep ? keep : own.get();
         size_t largest = 0;
         for (size_t step = 0;; ++step) {
             ScheduleBatch batch;
@@ -465,7 +467,7 @@ static void test_batches(const char * model_path, const char * wav) {
             std::vector<Stream *> in_batch;
             for (Stream & st : streams) {
                 if (st.done || step < st.first_step) continue;
-                const RequestId id = 100 + st.slot;
+                const RequestId id = first_id + st.slot;
                 StagePayload input;
                 if (st.fed < st.pcm.size()) {
                     const size_t n = std::min(chunk, st.pcm.size() - st.fed);
@@ -493,6 +495,16 @@ static void test_batches(const char * model_path, const char * wav) {
     };
 
     const std::vector<Stream> together = run(make());
+
+    // a slot that held another request starts clean: other audio first, on the same runner
+    {
+        const auto runner = model->create_model_runner(stage);
+        std::vector<Stream> before = make();
+        for (Stream & st : before) std::reverse(st.pcm.begin(), st.pcm.end());
+        run(std::move(before), runner.get(), 100);
+        const std::vector<Stream> after = run(make(), runner.get(), 200);
+        for (size_t i = 0; i < after.size(); ++i) CHECK(after[i].text == together[i].text);
+    }
 
     // other audio (the same, backwards) in stream 0, then in the other streams
     for (const bool change_first : {true, false}) {

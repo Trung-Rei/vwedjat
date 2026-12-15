@@ -171,10 +171,11 @@ struct EncoderInput {
 };
 
 // Cache-aware FastConformer, one chunk of each of several streams per call. Keeps the
-// attention K/V and conv caches of `max_slots` streams on the device.
+// attention K/V and conv caches of `max_slots` streams on the device; a call takes up to
+// `max_batch` of them.
 class Encoder {
 public:
-    Encoder(const Shared & s, GraphRunner & gr, int max_slots);
+    Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batch);
     ~Encoder();
     Encoder(const Encoder &) = delete;
     Encoder & operator=(const Encoder &) = delete;
@@ -194,6 +195,7 @@ private:
     const Shared &        s_;
     GraphRunner &         gr_;
     int                   max_slots_;
+    int                   max_batch_;          // items in one forward()
     struct Graph {                             // the graph of the last call
         uint64_t      key        = 0;
         uint64_t      generation = 0;          // the runner's when it was allocated
@@ -206,7 +208,7 @@ private:
         ggml_tensor * k, * v;                  // [n_embd, left_context, max_slots] projected keys / values
         ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots] depthwise conv inputs
         ggml_tensor * pos;                     // [head_dim, rows, n_head] linear_pos(pos_emb window), chunk-invariant
-        ggml_tensor * dw;                      // [conv_kernel, 1, n_embd * max_slots] the depthwise kernel, once per slot
+        ggml_tensor * dw;                      // [conv_kernel, 1, n_embd * max_batch] the depthwise kernel, once per batch item
     };
     std::vector<LayerState> state_;
 };

@@ -104,6 +104,9 @@ bool is_language_tag(const std::string & piece) {
 
 } // namespace
 
+// GraphRunner keys: the predictor by its batch, the joint network by its frames
+constexpr uint64_t kPredictorKey = 0, kJointKey = uint64_t(1) << 32;
+
 Decoder::Decoder(const Shared & s, GraphRunner & gr, int max_slots) : s_(s), gr_(gr), slots_(size_t(max_slots)) {
     for (int i = 0; i < max_slots; ++i) reset_slot(i);
 }
@@ -123,7 +126,8 @@ void Decoder::predict(const std::vector<Slot *> & slots) {
     const DecoderWeights & w = s_.dec;
     const int64_t H = p.pred_hidden, B = int64_t(slots.size()), n_state = 2 * H * p.pred_layers;
 
-    ggml_context * ctx = gr_.begin();
+    // The batch changes from step to step: a key per size, so that a size keeps its CUDA graph
+    ggml_context * ctx = gr_.begin(kPredictorKey + uint64_t(B), 64 + 32 * size_t(p.pred_layers));
     ggml_tensor * tok   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
     ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_state, B);
     ggml_set_input(tok);
@@ -190,7 +194,7 @@ void Decoder::joint_argmax(const float * enc, const float * pred, int n, int32_t
     const Params & p = s_.p;
     const DecoderWeights & w = s_.dec;
 
-    ggml_context * ctx = gr_.begin();
+    ggml_context * ctx = gr_.begin(kJointKey + uint64_t(n), 64);
     ggml_tensor * e = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, n);
     ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, n);
     ggml_set_input(e);
@@ -242,11 +246,11 @@ std::vector<std::vector<int32_t>> Decoder::greedy(const std::vector<DecoderInput
     std::vector<bool> taken(slots_.size(), false);
     for (const DecoderInput & item : items) {
         if (item.slot < 0 || size_t(item.slot) >= slots_.size()) {
-            throw std::runtime_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " outside the decoder's " +
+            throw std::logic_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " outside the decoder's " +
                                      std::to_string(slots_.size()) + " slots");
         }
         if (taken[size_t(item.slot)]) {
-            throw std::runtime_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " is in the decoder batch twice");
+            throw std::logic_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " is in the decoder batch twice");
         }
         taken[size_t(item.slot)] = true;
         work.push_back({&slots_[size_t(item.slot)]});

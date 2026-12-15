@@ -17,7 +17,9 @@
 //
 // Tensors that already have a buffer (weights, persistent state) are used in place.
 //
-// A caller that runs a few graph shapes again and again gives each a key:
+// A caller that runs a few graph shapes again and again gives each a key. Keys are the
+// runner's, not a caller's: two callers on one runner must not use the same key, so a
+// caller that keys its graphs gets a runner of its own.
 //   - the graphs of a key are built in that key's own memory, at the same addresses every
 //     time. A backend that records graphs (CUDA graphs) identifies a graph by its address
 //     and replays it only while its shapes are the same, so shapes must not share memory.

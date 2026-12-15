@@ -59,7 +59,7 @@ Terms:
   a `StagePayload` (PCM, tokens or text), which becomes the next stage's input.
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
-  it sees `item.pos == 0`.
+  it sees a request id the slot did not hold before (`SlotRequests`).
 - **Units:** what schedulers and batch policies count. These are PCM samples, tokens or text bytes,
   depending on the stage.
 - **Errors:** if a model runner throws, only the requests in that batch fail. The
@@ -134,7 +134,7 @@ src/
 tools/cli/                    the vwedjat command: serve, bench, inspect, devices
 benchmarks/                   accuracy and capacity of a running server over HTTP (Python):
                               datasets, WER, load modes, report; test_benchmarks.py
-tests/                        scheduler, pipeline (threaded), model loading, layers, WAV, metrics, downloads
+tests/                        scheduler, pipeline (threaded), model loading, graphs, layers, CPU count, WAV, metrics, downloads
 examples/monitoring/          Prometheus + Grafana with the vwedjat dashboard
 examples/vkong/               build, benchmark and serve on a rented GPU
 cmake/                        ggml, nlohmann_json, cpp-httplib (+ OpenSSL), embed.cmake
@@ -198,7 +198,10 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
        path. A value in another JSON file of the folder is `"processor_config.json:feature_extractor.n_fft"`;
        a map (vocab, language ids) is `get_str_int_map()`;
      - `matches()`;
-     - one `ModelRunner` per stage;
+     - one `ModelRunner` per stage. It runs its graphs with a `GraphRunner` (`core/graph.hpp`).
+       A runner that repeats a few graph shapes gives each a key in `begin(key, max_nodes)`:
+       a key keeps its own graph memory, which a CUDA graph needs to be replayed, and a
+       graph can be computed again without building it while `generation()` is unchanged;
      - the `Model` class, whose `pipeline_config()` lists the stages and their default batch policies and
        whose `create_model_runner()` builds the runners;
      - `load_<name>()` at the end.
@@ -220,6 +223,12 @@ The pipeline, Client and server need no change for a new model.
 A model that batches differently from the defaults (waits a few milliseconds for a
 fuller batch, groups requests by shape, caps the batch at the sizes a graph was
 captured for) writes its own policy in its folder; the framework does not change.
+
+A policy sees a `Request`, not the runner's state. When the shape of an item depends
+on that state, the runner groups the batch itself in `run_batch()` and runs one graph
+per group: Nemotron's first chunk of a stream has fewer mel frames than the later
+ones, which only its runner knows. `vwedjat_stage_batch_size` then counts the
+scheduler's batch, which can be more than one graph.
 
 1. Derive from `BatchPolicy` (`<vwedjat/batch_policy.hpp>`) and implement `select()`:
    add items to `out` from `ready`, at most one per request. To wait for more input,
@@ -247,6 +256,6 @@ that the file was modified.
 - Follow sglang-omni's names for runtime concepts.
 - C++17. Build cleanly with `-Wall -Wextra -Wpedantic`.
 - Errors: throw `std::runtime_error` for bad input and checkpoints, and `std::logic_error`
-  for code that is not implemented yet.
+  for code that is not implemented yet and for a caller that breaks a contract.
 - Every change keeps `ctest` green. Add tests next to the feature.
 - Unfinished code is a `// TODO:` that says what is missing.

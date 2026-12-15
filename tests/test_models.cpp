@@ -70,6 +70,7 @@ static void check_nemotron(const Model & m) {
     ScheduleBatch batch;
     CHECK(s->next_batch(batch));
     CHECK(int(batch.items.size()) == asr.max_batch_seqs);
+    CHECK(asr.max_slots == SchedulerParams{}.max_slots); // the engine's limit: nothing in the model needs another
 
     PipelineRunner runner(m);                         // every stage gets a model runner
 }
