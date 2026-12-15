@@ -218,47 +218,18 @@ void Encoder::reset_slot(int slot) {
     }
 }
 
-void Encoder::forward(const std::vector<EncoderInput> & items, int n_frames, std::vector<float> & out) {
-    metrics::Span span("encoder");
+// The graph of a batch of B chunks of n_frames mel frames: built once per shape and kept
+// while the runner still holds it.
+void Encoder::build(int64_t B, int n_frames, bool fuse, uint64_t key) {
     const Params & p = s_.p;
     const EncoderWeights & w = s_.enc;
-    const int64_t d = p.n_embd, H = p.n_head, dk = d / H, L = p.left_context, T = p.chunk_enc();
-    const int64_t kv = L + T, K = p.conv_kernel, S = max_slots_, B = int64_t(items.size());
-
-    if (B < 1 || B > S) {
-        throw std::runtime_error("nemotron-3.5-asr-streaming: encoder batch of " + std::to_string(B) + " items, the encoder has " +
-                                 std::to_string(S) + " slots");
-    }
-    std::vector<bool> taken(size_t(S), false);
-    for (const EncoderInput & item : items) {
-        if (item.slot < 0 || item.slot >= S) {
-            throw std::runtime_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " outside the encoder's " +
-                                     std::to_string(S) + " slots");
-        }
-        if (taken[size_t(item.slot)]) {
-            throw std::runtime_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " is in the encoder batch twice");
-        }
-        taken[size_t(item.slot)] = true;
-    }
-    const bool first = n_frames == p.first_chunk_mel();
-    if (!first && n_frames != p.chunk_mel()) {
-        throw std::runtime_error("nemotron-3.5-asr-streaming: encoder chunk of " + std::to_string(n_frames) +
-                                 " mel frames, expected " + std::to_string(p.first_chunk_mel()) + " or " +
-                                 std::to_string(p.chunk_mel()));
-    }
     const DecoderWeights & dec = s_.dec;
-    const bool fuse = items[0].prompt >= 0 && dec.prompt_w[0];
-    for (const EncoderInput & item : items) {
-        if ((item.prompt >= 0) != (items[0].prompt >= 0)) {
-            throw std::logic_error("nemotron-3.5-asr-streaming: items with and without a language prompt in one encoder batch");
-        }
-        if (item.prompt >= int64_t(p.n_prompts)) {
-            throw std::runtime_error("nemotron-3.5-asr-streaming: language prompt " + std::to_string(item.prompt) + ", the model has " +
-                                     std::to_string(p.n_prompts));
-        }
-    }
+    const int64_t d = p.n_embd, H = p.n_head, dk = d / H, L = p.left_context, T = p.chunk_enc();
+    const int64_t kv = L + T, K = p.conv_kernel, S = max_slots_;
+    const bool first = n_frames == p.first_chunk_mel();
 
-    ggml_context * ctx = gr_.begin();
+    // per layer about 130 tensors; ggml aborts past the limit
+    ggml_context * ctx = gr_.begin(key, 512 + 192 * size_t(p.n_layer));
     std::vector<ggml_tensor *> stores; // cache write-backs, after every read of the cache
 
     ggml_tensor * mel_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, p.n_mels, n_frames, 1, B);
@@ -401,6 +372,53 @@ void Encoder::forward(const std::vector<EncoderInput> & items, int n_frames, std
     ggml_cgraph * gf = gr_.graph(proj);
     for (ggml_tensor * t : stores) ggml_build_forward_expand(gf, t);
     gr_.alloc(gf);
+    graph_ = {key, gr_.generation(), gf, mel_in, mask, slots, onehot, proj};
+}
+
+void Encoder::forward(const std::vector<EncoderInput> & items, int n_frames, std::vector<float> & out) {
+    metrics::Span span("encoder");
+    const Params & p = s_.p;
+    const int64_t L = p.left_context, T = p.chunk_enc(), kv = L + T, S = max_slots_, B = int64_t(items.size());
+
+    if (B < 1 || B > S) {
+        throw std::runtime_error("nemotron-3.5-asr-streaming: encoder batch of " + std::to_string(B) + " items, the encoder has " +
+                                 std::to_string(S) + " slots");
+    }
+    std::vector<bool> taken(size_t(S), false);
+    for (const EncoderInput & item : items) {
+        if (item.slot < 0 || item.slot >= S) {
+            throw std::runtime_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " outside the encoder's " +
+                                     std::to_string(S) + " slots");
+        }
+        if (taken[size_t(item.slot)]) {
+            throw std::runtime_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " is in the encoder batch twice");
+        }
+        taken[size_t(item.slot)] = true;
+    }
+    const bool first = n_frames == p.first_chunk_mel();
+    if (!first && n_frames != p.chunk_mel()) {
+        throw std::runtime_error("nemotron-3.5-asr-streaming: encoder chunk of " + std::to_string(n_frames) +
+                                 " mel frames, expected " + std::to_string(p.first_chunk_mel()) + " or " +
+                                 std::to_string(p.chunk_mel()));
+    }
+    const DecoderWeights & dec = s_.dec;
+    const bool fuse = items[0].prompt >= 0 && dec.prompt_w[0];
+    for (const EncoderInput & item : items) {
+        if ((item.prompt >= 0) != (items[0].prompt >= 0)) {
+            throw std::logic_error("nemotron-3.5-asr-streaming: items with and without a language prompt in one encoder batch");
+        }
+        if (item.prompt >= int64_t(p.n_prompts)) {
+            throw std::runtime_error("nemotron-3.5-asr-streaming: language prompt " + std::to_string(item.prompt) + ", the model has " +
+                                     std::to_string(p.n_prompts));
+        }
+    }
+
+    // one graph per shape; the same shape twice in a row runs the graph it still has
+    const uint64_t key = 1 + ((uint64_t(B) * 2 + (first ? 1 : 0)) * 2 + (fuse ? 1 : 0));
+    if (graph_.key != key || graph_.generation != gr_.generation()) build(B, n_frames, fuse, key);
+    ggml_cgraph * gf     = graph_.gf;
+    ggml_tensor * mel_in = graph_.mel_in, * mask = graph_.mask, * slots = graph_.slots;
+    ggml_tensor * onehot = graph_.onehot, * proj = graph_.proj;
 
     const size_t mel_bytes = size_t(p.n_mels) * size_t(n_frames) * sizeof(float);
     std::vector<float>   m(size_t(kv * B), 0.0f);

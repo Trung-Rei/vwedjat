@@ -256,9 +256,11 @@ public:
     AsrModelRunner(const Shared & s, int max_slots) : s_(s), streams_(size_t(max_slots)) {
         if (!s.device) return; // loaded without weights: run_batch fails
         features_ = std::make_unique<Features>(s);
-        gr_       = std::make_unique<GraphRunner>(s.device);
-        encoder_  = std::make_unique<Encoder>(s, *gr_, max_slots);
-        decoder_  = std::make_unique<Decoder>(s, *gr_, max_slots);
+        // a runner each: a decoder graph in between would make the encoder build its graph again
+        enc_gr_   = std::make_unique<GraphRunner>(s.device);
+        dec_gr_   = std::make_unique<GraphRunner>(s.device);
+        encoder_  = std::make_unique<Encoder>(s, *enc_gr_, max_slots);
+        decoder_  = std::make_unique<Decoder>(s, *dec_gr_, max_slots);
 
         // TODO: the language from the request ("language" param) once stages see request params
         const auto it = s.prompt_ids.find("auto");
@@ -408,7 +410,7 @@ private:
 
     const Shared &               s_;
     std::unique_ptr<Features>    features_;
-    std::unique_ptr<GraphRunner> gr_;
+    std::unique_ptr<GraphRunner> enc_gr_, dec_gr_;
     std::unique_ptr<Encoder>     encoder_;
     std::unique_ptr<Decoder>     decoder_;
     std::vector<Stream>          streams_;

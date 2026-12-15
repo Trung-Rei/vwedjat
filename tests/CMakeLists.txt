@@ -16,6 +16,8 @@ if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcription
     target_compile_definitions(test_nemotron PRIVATE VWEDJAT_TEST_HAS_WAV)
 endif()
 target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
+vwedjat_test(test_graph)
+target_include_directories(test_graph PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/graph.hpp
 vwedjat_test(test_layers)
 target_include_directories(test_layers PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/
 vwedjat_test(test_cpu "${CMAKE_CURRENT_BINARY_DIR}")

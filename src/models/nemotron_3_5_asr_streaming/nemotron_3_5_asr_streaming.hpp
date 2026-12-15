@@ -189,10 +189,17 @@ public:
 
 private:
     void precompute();
+    void build(int64_t B, int n_frames, bool fuse, uint64_t key);
 
     const Shared &        s_;
     GraphRunner &         gr_;
     int                   max_slots_;
+    struct Graph {                             // the graph of the last call
+        uint64_t      key        = 0;
+        uint64_t      generation = 0;          // the runner's when it was allocated
+        ggml_cgraph * gf         = nullptr;
+        ggml_tensor * mel_in = nullptr, * mask = nullptr, * slots = nullptr, * onehot = nullptr, * proj = nullptr;
+    } graph_;
     ggml_context *        ctx_ = nullptr;      // state tensors
     ggml_backend_buffer_t buf_ = nullptr;      // on the weights' device
     struct LayerState {

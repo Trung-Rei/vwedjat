@@ -38,25 +38,33 @@ GraphRunner::GraphRunner(ggml_backend_dev_t device, int n_threads) : device_(dev
 
     sched_ = ggml_backend_sched_new(backends_.data(), nullptr, int(backends_.size()), kMaxNodes,
                                     /*parallel =*/ false, /*op_offload =*/ true);
-    meta_.resize(ggml_tensor_overhead() * kMaxNodes + ggml_graph_overhead_custom(kMaxNodes, false));
 }
 
 GraphRunner::~GraphRunner() {
-    if (ctx_) ggml_free(ctx_);
+    for (auto & [key, meta] : metas_) {
+        if (meta.ctx) ggml_free(meta.ctx);
+    }
     if (sched_) ggml_backend_sched_free(sched_);
     for (ggml_backend_t b : backends_) ggml_backend_free(b);
 }
 
-ggml_context * GraphRunner::begin() {
-    if (ctx_) ggml_free(ctx_);
-    ggml_init_params params = {meta_.size(), meta_.data(), /*no_alloc =*/ true};
-    ctx_ = ggml_init(params);
+ggml_context * GraphRunner::begin(uint64_t key, size_t max_nodes) {
+    Meta & meta = metas_[key];
+    if (meta.ctx) ggml_free(meta.ctx);
+    if (meta.max_nodes != max_nodes) {
+        meta.max_nodes = max_nodes;
+        meta.buf.resize(ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false));
+    }
+    ggml_init_params params = {meta.buf.size(), meta.buf.data(), /*no_alloc =*/ true};
+    meta.ctx = ggml_init(params);
+    current_ = &meta;
+    ++generation_;
     ggml_backend_sched_reset(sched_);
-    return ctx_;
+    return meta.ctx;
 }
 
 ggml_cgraph * GraphRunner::graph(ggml_tensor * out) {
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx_, kMaxNodes, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(current_->ctx, current_->max_nodes, false);
     ggml_build_forward_expand(gf, out);
     return gf;
 }
