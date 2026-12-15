@@ -73,7 +73,7 @@ static void test_unit_limit_is_opt_in() {
     CHECK(batch.items.size() == 2);
 }
 
-// ASR: one chunk per stream per step, round-robin, same-length chunks only
+// ASR: one chunk per stream per step, round-robin, whatever the chunks' lengths
 static void test_session() {
     SchedulerParams p;
     p.chunk          = 4;
@@ -94,17 +94,20 @@ static void test_session() {
     CHECK(batch.items[1].id == b);
     s->commit(batch);
 
-    // c becomes ready once closed; it waited longest, and its 3 frames do not batch with a's 4
+    // c becomes ready once closed; it waited longest, and its 3 frames batch with a's 4
     s->push_input(c, 0, /*close=*/true);
     CHECK(s->next_batch(batch));
-    CHECK(batch.items.size() == 1 && batch.items[0].id == c && batch.items[0].n_units == 3);
+    CHECK(batch.items.size() == 2);
+    CHECK(batch.items[0].id == c && batch.items[0].n_units == 3);
+    CHECK(batch.items[1].id == a && batch.items[1].pos == 4 && batch.items[1].n_units == 4);
     s->commit(batch);
 
     // c's input is consumed: Decode items flush it until the runner finishes it
     CHECK(s->pop_done().empty());
+    s->push_input(a, 4);
     CHECK(s->next_batch(batch));
     CHECK(batch.items.size() == 2);
-    CHECK(batch.items[0].id == a && batch.items[0].pos == 4);
+    CHECK(batch.items[0].id == a && batch.items[0].pos == 8);
     CHECK(batch.items[1].id == c && batch.items[1].phase == Phase::Decode && batch.items[1].n_units == 1);
     s->finish(c);
     s->commit(batch);

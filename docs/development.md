@@ -75,7 +75,7 @@ requests and does not batch.
 | `SchedulerKind` | Default policy | Used for | What it picks |
 |---|---|---|---|
 | `Simple` | `SimplePolicy` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order |
-| `Session` | `SessionPolicy` | Streaming ASR (cache-aware encoder) | One fixed chunk per session per step, round-robin; only same-length chunks share a batch |
+| `Session` | `SessionPolicy` | Streaming ASR (cache-aware encoder) | One fixed chunk per session per step, round-robin; the runner groups the chunks it can run as one graph |
 | `Omni` | `OmniPolicy` | Autoregressive LLMs | One decode token per request first, then chunked prefill with the remaining budget |
 | `StreamingVocoder` | `StreamingVocoderPolicy` | Tokens → audio | A small first chunk for low latency, bigger chunks after, round-robin |
 

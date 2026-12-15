@@ -25,6 +25,8 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace vwedjat::nemotron_3_5_asr_streaming {
 
@@ -149,7 +151,7 @@ Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots) : s_(s), gr_
                                  " is longer than pos_emb_max_len " + std::to_string(p.pos_emb_max));
     }
 
-    ggml_init_params params = {ggml_tensor_overhead() * (4 * p.n_layer + 1), nullptr, /*no_alloc =*/ true};
+    ggml_init_params params = {ggml_tensor_overhead() * (5 * p.n_layer + 1), nullptr, /*no_alloc =*/ true};
     ctx_ = ggml_init(params);
     for (uint32_t l = 0; l < p.n_layer; ++l) {
         LayerState st;
@@ -157,6 +159,7 @@ Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots) : s_(s), gr_
         st.v    = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, d, L, max_slots);
         st.conv = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, d, p.conv_kernel - 1, max_slots);
         st.pos  = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, dk, rows, H);
+        st.dw   = ggml_new_tensor_3d(ctx_, s.enc.layers[l].dw->type, p.conv_kernel, 1, d * max_slots);
         state_.push_back(st);
     }
     buf_ = ggml_backend_alloc_ctx_tensors_from_buft(ctx_, ggml_backend_dev_buffer_type(gr.device()));
@@ -166,6 +169,14 @@ Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots) : s_(s), gr_
                                  ggml_backend_dev_name(gr.device()));
     }
     ggml_backend_buffer_clear(buf_, 0);
+    for (uint32_t l = 0; l < p.n_layer; ++l) {
+        ggml_tensor * dw = s.enc.layers[l].dw;
+        std::vector<uint8_t> kernel(ggml_nbytes(dw));
+        ggml_backend_tensor_get(dw, kernel.data(), 0, kernel.size());
+        for (int slot = 0; slot < max_slots; ++slot) {
+            ggml_backend_tensor_set(state_[l].dw, kernel.data(), size_t(slot) * kernel.size(), kernel.size());
+        }
+    }
     precompute();
 }
 
@@ -205,17 +216,27 @@ void Encoder::reset_slot(int slot) {
     }
 }
 
-void Encoder::forward(int slot, const float * mel, int n_frames, int cache_filled, int prompt,
-                      std::vector<float> & out) {
+void Encoder::forward(const std::vector<EncoderInput> & items, int n_frames, std::vector<float> & out) {
     metrics::Span span("encoder");
     const Params & p = s_.p;
     const EncoderWeights & w = s_.enc;
     const int64_t d = p.n_embd, H = p.n_head, dk = d / H, L = p.left_context, T = p.chunk_enc();
-    const int64_t kv = L + T, K = p.conv_kernel;
+    const int64_t kv = L + T, K = p.conv_kernel, S = max_slots_, B = int64_t(items.size());
 
-    if (slot < 0 || slot >= max_slots_) {
-        throw std::runtime_error("nemotron-3.5-asr-streaming: slot " + std::to_string(slot) + " outside the encoder's " +
-                                 std::to_string(max_slots_) + " slots");
+    if (B < 1 || B > S) {
+        throw std::runtime_error("nemotron-3.5-asr-streaming: encoder batch of " + std::to_string(B) + " items, the encoder has " +
+                                 std::to_string(S) + " slots");
+    }
+    std::vector<bool> taken(size_t(S), false);
+    for (const EncoderInput & item : items) {
+        if (item.slot < 0 || item.slot >= S) {
+            throw std::runtime_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " outside the encoder's " +
+                                     std::to_string(S) + " slots");
+        }
+        if (taken[size_t(item.slot)]) {
+            throw std::runtime_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " is in the encoder batch twice");
+        }
+        taken[size_t(item.slot)] = true;
     }
     const bool first = n_frames == p.first_chunk_mel();
     if (!first && n_frames != p.chunk_mel()) {
@@ -223,35 +244,58 @@ void Encoder::forward(int slot, const float * mel, int n_frames, int cache_fille
                                  " mel frames, expected " + std::to_string(p.first_chunk_mel()) + " or " +
                                  std::to_string(p.chunk_mel()));
     }
+    const DecoderWeights & dec = s_.dec;
+    const bool fuse = items[0].prompt >= 0 && dec.prompt_w[0];
+    for (const EncoderInput & item : items) {
+        if ((item.prompt >= 0) != (items[0].prompt >= 0)) {
+            throw std::logic_error("nemotron-3.5-asr-streaming: items with and without a language prompt in one encoder batch");
+        }
+        if (item.prompt >= int64_t(p.n_prompts)) {
+            throw std::runtime_error("nemotron-3.5-asr-streaming: language prompt " + std::to_string(item.prompt) + ", the model has " +
+                                     std::to_string(p.n_prompts));
+        }
+    }
 
     ggml_context * ctx = gr_.begin();
     std::vector<ggml_tensor *> stores; // cache write-backs, after every read of the cache
 
-    ggml_tensor * mel_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.n_mels, n_frames);
-    ggml_tensor * mask   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kv);
+    ggml_tensor * mel_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, p.n_mels, n_frames, 1, B);
+    ggml_tensor * mask   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kv, 1, 1, B);
+    ggml_tensor * slots  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
     ggml_set_input(mel_in);
     ggml_set_input(mask);
+    ggml_set_input(slots);
 
-    // subsampling; conv input is (W = mel bin, H = frame, C, N)
-    ggml_tensor * x = ggml_reshape_4d(ctx, mel_in, p.n_mels, n_frames, 1, 1);
+    // B is the batch. Activations are [d, T * B]: the frames of item b are columns b * T .. b * T + T - 1.
+    // A state tensor [.., .., max_slots] is read and written as rows of [n, max_slots].
+    auto state_rows = [&](ggml_tensor * state, int64_t n) { return ggml_reshape_2d(ctx, state, n, S); };
+    auto read_state = [&](ggml_tensor * state, int64_t n) { return ggml_get_rows(ctx, state_rows(state, n), slots); }; // [n, B]
+
+    // subsampling; conv input is (W = mel bin, H = frame, C, N = batch)
+    ggml_tensor * x = mel_in;
     x = ggml_relu(ctx, conv2d(ctx, x, w.sub_conv_w[0], w.sub_conv_b[0], false, 2));
     x = conv2d(ctx, x, w.sub_conv_w[1], w.sub_conv_b[1], true, 2);
     x = ggml_relu(ctx, conv2d(ctx, x, w.sub_conv_w[2], w.sub_conv_b[2], false, 1));
     x = conv2d(ctx, x, w.sub_conv_w[3], w.sub_conv_b[3], true, 2);
     x = ggml_relu(ctx, conv2d(ctx, x, w.sub_conv_w[4], w.sub_conv_b[4], false, 1));
-    // (bins, frames, channels) -> (bins * channels, frames): bins innermost, as NeMo's view(b, t, c * f)
+    // (bins, frames, channels, batch) -> (bins * channels, frames * batch): bins innermost, as NeMo's view(b, t, c * f)
     x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
-    x = ggml_reshape_2d(ctx, x, x->ne[0] * x->ne[1], x->ne[2]);
+    const int64_t frames = x->ne[2];
+    x = ggml_reshape_2d(ctx, x, x->ne[0] * x->ne[1], frames * B);
     x = ggml_add(ctx, ggml_mul_mat(ctx, w.sub_out_w, x), w.sub_out_b);
     if (p.xscaling) x = ggml_scale(ctx, x, std::sqrt(float(d)));
 
     // a subsequent chunk re-read pre_encode_cache mel frames: drop what they produced
     const int64_t drop = first ? 0 : p.drop_extra;
-    if (x->ne[1] - drop != T) {
-        throw std::runtime_error("nemotron-3.5-asr-streaming: subsampling gave " + std::to_string(x->ne[1]) +
+    if (frames - drop != T) {
+        throw std::runtime_error("nemotron-3.5-asr-streaming: subsampling gave " + std::to_string(frames) +
                                  " frames, expected " + std::to_string(T + drop));
     }
-    if (drop > 0) x = ggml_cont(ctx, ggml_view_2d(ctx, x, d, T, x->nb[1], size_t(drop) * x->nb[1]));
+    if (drop > 0) {
+        x = ggml_reshape_3d(ctx, x, d, frames, B);
+        x = ggml_cont(ctx, ggml_view_3d(ctx, x, d, T, B, x->nb[1], x->nb[2], size_t(drop) * x->nb[1]));
+        x = ggml_reshape_2d(ctx, x, d, T * B);
+    }
 
     const float scale = 1.0f / std::sqrt(float(dk));
     for (uint32_t l = 0; l < p.n_layer; ++l) {
@@ -268,61 +312,70 @@ void Encoder::forward(int slot, const float * mel, int n_frames, int cache_fille
         {
             ggml_tensor * xn = layer_norm(ctx, res, Lw.att_norm_w, Lw.att_norm_b);
             ggml_tensor * q  = ggml_mul_mat(ctx, Lw.q, xn);
-            ggml_tensor * k  = ggml_mul_mat(ctx, Lw.k, xn);
-            ggml_tensor * v  = ggml_mul_mat(ctx, Lw.v, xn);
+            ggml_tensor * k  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, Lw.k, xn), d, T, B);
+            ggml_tensor * v  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, Lw.v, xn), d, T, B);
 
-            ggml_tensor * kc = ggml_view_2d(ctx, st.k, d, L, st.k->nb[1], size_t(slot) * st.k->nb[2]);
-            ggml_tensor * vc = ggml_view_2d(ctx, st.v, d, L, st.v->nb[1], size_t(slot) * st.v->nb[2]);
-            ggml_tensor * k_full = ggml_concat(ctx, kc, k, 1); // [d, kv]
+            ggml_tensor * kc = ggml_reshape_3d(ctx, read_state(st.k, d * L), d, L, B);
+            ggml_tensor * vc = ggml_reshape_3d(ctx, read_state(st.v, d * L), d, L, B);
+            ggml_tensor * k_full = ggml_concat(ctx, kc, k, 1); // [d, kv, B]
             ggml_tensor * v_full = ggml_concat(ctx, vc, v, 1);
-            stores.push_back(ggml_cpy(ctx, ggml_view_2d(ctx, k_full, d, L, k_full->nb[1], size_t(T) * k_full->nb[1]), kc));
-            stores.push_back(ggml_cpy(ctx, ggml_view_2d(ctx, v_full, d, L, v_full->nb[1], size_t(T) * v_full->nb[1]), vc));
+            for (auto [full, state] : {std::pair{k_full, st.k}, std::pair{v_full, st.v}}) {
+                ggml_tensor * last = ggml_cont(ctx, ggml_view_3d(ctx, full, d, L, B, full->nb[1], full->nb[2], size_t(T) * full->nb[1]));
+                stores.push_back(ggml_set_rows(ctx, state_rows(state, d * L), ggml_reshape_2d(ctx, last, d * L, B), slots));
+            }
 
-            ggml_tensor * q_p = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, q, dk, H, T), 0, 2, 1, 3));       // [dk, T, H]
-            ggml_tensor * k_p = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, k_full, dk, H, kv), 0, 2, 1, 3)); // [dk, kv, H]
-            ggml_tensor * v_p = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, v_full, dk, H, kv), 0, 2, 1, 3));
+            ggml_tensor * q_p = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, q, dk, H, T, B), 0, 2, 1, 3));       // [dk, T, H, B]
+            ggml_tensor * k_p = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, k_full, dk, H, kv, B), 0, 2, 1, 3)); // [dk, kv, H, B]
+            ggml_tensor * v_p = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, v_full, dk, H, kv, B), 0, 2, 1, 3));
 
             ggml_tensor * qu = ggml_add(ctx, q_p, ggml_reshape_3d(ctx, Lw.pos_bias_u, dk, 1, H));
             ggml_tensor * qv = ggml_add(ctx, q_p, ggml_reshape_3d(ctx, Lw.pos_bias_v, dk, 1, H));
 
-            ggml_tensor * ac = ggml_mul_mat(ctx, k_p, qu);           // [kv, T, H] content
-            ggml_tensor * bd = ggml_mul_mat(ctx, st.pos, qv);        // [rows, T, H] position, before the shift
+            ggml_tensor * ac = ggml_mul_mat(ctx, k_p, qu);           // [kv, T, H, B] content
+            ggml_tensor * bd = ggml_mul_mat(ctx, st.pos, qv);        // [rows, T, H, B] position, before the shift
 
             // Transformer-XL relative shift (NeMo rel_shift: pad one in front, fold, drop
-            // the first row), then keep the kv columns that line up with the keys
+            // the first row), then keep the kv columns that line up with the keys.
+            // Heads and batch items shift alike: one axis for both.
             const int64_t P = bd->ne[0];
-            bd = pad(ctx, bd, 1, 0, 0, 0);                                                    // [P + 1, T, H]
-            bd = ggml_reshape_3d(ctx, bd, T, P + 1, H);
-            bd = ggml_cont(ctx, ggml_view_3d(ctx, bd, T, P, H, bd->nb[1], bd->nb[2], size_t(T) * ggml_element_size(bd)));
-            bd = ggml_reshape_3d(ctx, bd, P, T, H);
-            bd = ggml_cont(ctx, ggml_view_3d(ctx, bd, kv, T, H, bd->nb[1], bd->nb[2], 0));
+            bd = ggml_reshape_3d(ctx, bd, P, T, H * B);
+            bd = pad(ctx, bd, 1, 0, 0, 0);                                                    // [P + 1, T, H * B]
+            bd = ggml_reshape_3d(ctx, bd, T, P + 1, H * B);
+            bd = ggml_cont(ctx, ggml_view_3d(ctx, bd, T, P, H * B, bd->nb[1], bd->nb[2], size_t(T) * ggml_element_size(bd)));
+            bd = ggml_reshape_3d(ctx, bd, P, T, H * B);
+            bd = ggml_cont(ctx, ggml_view_3d(ctx, bd, kv, T, H * B, bd->nb[1], bd->nb[2], 0));
+            bd = ggml_reshape_4d(ctx, bd, kv, T, H, B);
 
             ggml_tensor * scores = ggml_scale(ctx, ggml_add(ctx, ac, bd), scale);
-            scores = ggml_add(ctx, scores, mask);                    // masks the cache rows not filled yet
+            scores = ggml_add(ctx, scores, mask);                    // masks each item's cache rows not filled yet
             ggml_tensor * attn = ggml_soft_max(ctx, scores);
 
-            ggml_tensor * v_t  = ggml_cont(ctx, ggml_permute(ctx, v_p, 1, 0, 2, 3)); // [kv, dk, H]
-            ggml_tensor * heads = ggml_mul_mat(ctx, v_t, attn);                     // [dk, T, H]
-            heads = ggml_cont(ctx, ggml_permute(ctx, heads, 0, 2, 1, 3));            // [dk, H, T]
-            res = ggml_add(ctx, res, ggml_mul_mat(ctx, Lw.out, ggml_reshape_2d(ctx, heads, d, T)));
+            ggml_tensor * v_t  = ggml_cont(ctx, ggml_permute(ctx, v_p, 1, 0, 2, 3)); // [kv, dk, H, B]
+            ggml_tensor * heads = ggml_mul_mat(ctx, v_t, attn);                     // [dk, T, H, B]
+            heads = ggml_cont(ctx, ggml_permute(ctx, heads, 0, 2, 1, 3));            // [dk, H, T, B]
+            res = ggml_add(ctx, res, ggml_mul_mat(ctx, Lw.out, ggml_reshape_2d(ctx, heads, d, T * B)));
         }
 
         // conv module: pointwise + GLU, causal depthwise over [conv cache | chunk], LN, SiLU, pointwise
         {
             ggml_tensor * xn = layer_norm(ctx, res, Lw.conv_norm_w, Lw.conv_norm_b);
-            ggml_tensor * y  = ggml_cont(ctx, ggml_transpose(ctx, ggml_mul_mat(ctx, Lw.pw1, xn)));   // [T, 2d]
-            ggml_tensor * a  = ggml_cont(ctx, ggml_view_2d(ctx, y, T, d, y->nb[1], 0));
-            ggml_tensor * g  = ggml_cont(ctx, ggml_view_2d(ctx, y, T, d, y->nb[1], size_t(d) * y->nb[1]));
-            ggml_tensor * glu = ggml_mul(ctx, a, ggml_sigmoid(ctx, g));                              // [T, d]
+            ggml_tensor * y  = ggml_mul_mat(ctx, Lw.pw1, xn);                                        // [2d, T * B]
+            ggml_tensor * a  = ggml_cont(ctx, ggml_view_2d(ctx, y, d, T * B, y->nb[1], 0));
+            ggml_tensor * g  = ggml_cont(ctx, ggml_view_2d(ctx, y, d, T * B, y->nb[1], size_t(d) * ggml_element_size(y)));
+            ggml_tensor * glu = ggml_mul(ctx, a, ggml_sigmoid(ctx, g));                              // [d, T * B]
+            glu = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, glu, d, T, B), 1, 0, 2, 3)); // [T, d, B]
 
-            ggml_tensor * cc = ggml_view_2d(ctx, st.conv, d, K - 1, st.conv->nb[1], size_t(slot) * st.conv->nb[2]);
-            ggml_tensor * u  = ggml_concat(ctx, ggml_cont(ctx, ggml_transpose(ctx, cc)), glu, 0);    // [K - 1 + T, d]
-            ggml_tensor * u_t = ggml_cont(ctx, ggml_transpose(ctx, u));                              // [d, K - 1 + T]
-            stores.push_back(ggml_cpy(ctx, ggml_view_2d(ctx, u_t, d, K - 1, u_t->nb[1], size_t(T) * u_t->nb[1]), cc));
+            ggml_tensor * cc = ggml_reshape_3d(ctx, read_state(st.conv, d * (K - 1)), d, K - 1, B);
+            ggml_tensor * u  = ggml_concat(ctx, ggml_cont(ctx, ggml_permute(ctx, cc, 1, 0, 2, 3)), glu, 0); // [K - 1 + T, d, B]
+            ggml_tensor * last = ggml_cont(ctx, ggml_view_3d(ctx, u, K - 1, d, B, u->nb[1], u->nb[2], size_t(T) * ggml_element_size(u)));
+            last = ggml_cont(ctx, ggml_permute(ctx, last, 1, 0, 2, 3));                              // [d, K - 1, B]
+            stores.push_back(ggml_set_rows(ctx, state_rows(st.conv, d * (K - 1)), ggml_reshape_2d(ctx, last, d * (K - 1), B), slots));
 
-            ggml_tensor * dw = ggml_conv_1d_dw(ctx, Lw.dw, u, 1, 0, 1);                              // [T, d, 1]
-            dw = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, dw, T, d)));                // [d, T]
-            dw = ggml_silu(ctx, layer_norm(ctx, dw, Lw.dw_norm_w, Lw.dw_norm_b));
+            // ggml's depthwise conv has no batch axis: the batch is folded into the channels, with the kernel repeated
+            ggml_tensor * kernel = B == 1 ? Lw.dw : B == S ? st.dw : ggml_view_3d(ctx, st.dw, K, 1, d * B, st.dw->nb[1], st.dw->nb[2], 0);
+            ggml_tensor * dw = ggml_conv_1d_dw(ctx, kernel, ggml_reshape_2d(ctx, u, K - 1 + T, d * B), 1, 0, 1); // [T, d * B, 1]
+            dw = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, dw, T, d, B), 1, 0, 2, 3));   // [d, T, B]
+            dw = ggml_silu(ctx, layer_norm(ctx, ggml_reshape_2d(ctx, dw, d, T * B), Lw.dw_norm_w, Lw.dw_norm_b));
             res = ggml_add(ctx, res, ggml_mul_mat(ctx, Lw.pw2, dw));
         }
 
@@ -333,35 +386,41 @@ void Encoder::forward(int slot, const float * mel, int n_frames, int cache_fille
     }
 
     // language prompt fusion: [frame ; one-hot prompt] -> MLP -> frame
-    const DecoderWeights & dec = s_.dec;
     ggml_tensor * onehot = nullptr;
-    if (prompt >= 0 && dec.prompt_w[0]) {
-        onehot = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.n_prompts, T);
+    if (fuse) {
+        onehot = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.n_prompts, T * B);
         ggml_set_input(onehot);
         ggml_tensor * hdn = ggml_relu(ctx, ggml_add(ctx, ggml_mul_mat(ctx, dec.prompt_w[0], ggml_concat(ctx, x, onehot, 0)), dec.prompt_b[0]));
         x = ggml_add(ctx, ggml_mul_mat(ctx, dec.prompt_w[1], hdn), dec.prompt_b[1]);
     }
-    ggml_tensor * proj = ggml_add(ctx, ggml_mul_mat(ctx, dec.joint_enc_w, x), dec.joint_enc_b); // [joint_dim, T]
+    ggml_tensor * proj = ggml_add(ctx, ggml_mul_mat(ctx, dec.joint_enc_w, x), dec.joint_enc_b); // [joint_dim, T * B]
     ggml_set_output(proj);
 
     ggml_cgraph * gf = gr_.graph(proj);
     for (ggml_tensor * t : stores) ggml_build_forward_expand(gf, t);
     gr_.alloc(gf);
 
-    ggml_backend_tensor_set(mel_in, mel, 0, ggml_nbytes(mel_in));
-    // NeMo's warm-up rule: the first left_context - cache_filled cache rows are not real frames yet
-    std::vector<float> m(size_t(kv), 0.0f);
-    const int64_t empty = std::max<int64_t>(0, L - cache_filled);
-    for (int64_t i = 0; i < empty; ++i) m[size_t(i)] = -1e9f;
-    ggml_backend_tensor_set(mask, m.data(), 0, ggml_nbytes(mask));
-    if (onehot) {
-        std::vector<float> oh(size_t(p.n_prompts) * T, 0.0f);
-        for (int64_t t = 0; t < T; ++t) oh[size_t(t) * p.n_prompts + size_t(prompt)] = 1.0f;
-        ggml_backend_tensor_set(onehot, oh.data(), 0, ggml_nbytes(onehot));
+    const size_t mel_bytes = size_t(p.n_mels) * size_t(n_frames) * sizeof(float);
+    std::vector<float>   m(size_t(kv * B), 0.0f);
+    std::vector<int32_t> ids(static_cast<size_t>(B));
+    std::vector<float>   oh(onehot ? size_t(p.n_prompts) * size_t(T * B) : 0, 0.0f);
+    for (int64_t b = 0; b < B; ++b) {
+        const EncoderInput & item = items[size_t(b)];
+        ggml_backend_tensor_set(mel_in, item.mel, size_t(b) * mel_bytes, mel_bytes);
+        // NeMo's warm-up rule: the first left_context - cache_filled cache rows are not real frames yet
+        const int64_t empty = std::max<int64_t>(0, L - item.cache_filled);
+        for (int64_t i = 0; i < empty; ++i) m[size_t(b * kv + i)] = -1e9f;
+        ids[size_t(b)] = item.slot;
+        if (onehot) {
+            for (int64_t t = 0; t < T; ++t) oh[size_t(b * T + t) * p.n_prompts + size_t(item.prompt)] = 1.0f;
+        }
     }
+    ggml_backend_tensor_set(mask, m.data(), 0, ggml_nbytes(mask));
+    ggml_backend_tensor_set(slots, ids.data(), 0, ggml_nbytes(slots));
+    if (onehot) ggml_backend_tensor_set(onehot, oh.data(), 0, ggml_nbytes(onehot));
     gr_.compute(gf);
 
-    out.resize(size_t(p.joint_dim) * T);
+    out.resize(size_t(p.joint_dim) * size_t(T * B));
     ggml_backend_tensor_get(proj, out.data(), 0, ggml_nbytes(proj));
 }
 

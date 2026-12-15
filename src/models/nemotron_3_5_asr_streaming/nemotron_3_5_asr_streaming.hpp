@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -135,6 +136,11 @@ struct Shared {
     std::map<std::string, int32_t> prompt_ids; // "en-US" -> prompt id; ids have aliases
 };
 
+// Fills `s` from a checkpoint: the hparams, and with a device the weights on it, the
+// filterbank, the vocab and the prompts. Refuses the variants the code does not
+// implement. `weights` owns the tensors.
+void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights);
+
 // Log-mel spectrogram on the CPU, as NeMo's FilterbankFeatures without normalization:
 // pre-emphasis, centered STFT (n_fft / 2 zeros each side), Hann window centered in
 // n_fft, power spectrum, mel filterbank, log(x + guard).
@@ -156,8 +162,16 @@ private:
     std::vector<int>                  fb_begin_, fb_end_; // nonzero span of each filter
 };
 
-// Cache-aware FastConformer, one chunk of one stream per call. Keeps the attention
-// K/V and conv caches of `max_slots` streams on the device.
+// One stream's chunk for the encoder.
+struct EncoderInput {
+    int           slot         = 0;
+    const float * mel          = nullptr; // the chunk's mel frames, n_mels each
+    int           cache_filled = 0;       // encoder frames already in this slot's cache
+    int           prompt       = -1;      // language prompt id, -1 for none
+};
+
+// Cache-aware FastConformer, one chunk of each of several streams per call. Keeps the
+// attention K/V and conv caches of `max_slots` streams on the device.
 class Encoder {
 public:
     Encoder(const Shared & s, GraphRunner & gr, int max_slots);
@@ -165,12 +179,11 @@ public:
     Encoder(const Encoder &) = delete;
     Encoder & operator=(const Encoder &) = delete;
 
-    // mel: n_frames frames of n_mels (first_chunk_mel() for the stream's first chunk,
-    // else chunk_mel()). cache_filled: encoder frames already in this slot's cache.
-    // prompt: language prompt id, -1 for none. out: chunk_enc() joint-projected
-    // frames of joint_dim floats.
-    void forward(int slot, const float * mel, int n_frames, int cache_filled, int prompt,
-                 std::vector<float> & out);
+    // One graph for the items' chunks, which all have n_frames mel frames
+    // (first_chunk_mel() for a stream's first chunk, else chunk_mel()); the streams can
+    // be at different points. At most one item per slot. out: for item i, chunk_enc()
+    // joint-projected frames of joint_dim floats from i * chunk_enc() * joint_dim.
+    void forward(const std::vector<EncoderInput> & items, int n_frames, std::vector<float> & out);
 
     void reset_slot(int slot); // a new stream starts in this slot
 
@@ -186,6 +199,7 @@ private:
         ggml_tensor * k, * v;                  // [n_embd, left_context, max_slots] projected keys / values
         ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots] depthwise conv inputs
         ggml_tensor * pos;                     // [head_dim, rows, n_head] linear_pos(pos_emb window), chunk-invariant
+        ggml_tensor * dw;                      // [conv_kernel, 1, n_embd * max_slots] the depthwise kernel, once per slot
     };
     std::vector<LayerState> state_;
 };

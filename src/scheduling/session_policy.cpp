@@ -20,7 +20,6 @@ Clock::duration SessionPolicy::select(const std::vector<const Request *> & candi
         return a->last_step < b->last_step;
     });
 
-    int64_t shape = -1;
     for (const Request * r : ready) {
         if (int(out.items.size()) >= params_.max_batch_seqs) {
             break;
@@ -29,12 +28,7 @@ Clock::duration SessionPolicy::select(const std::vector<const Request *> & candi
             out.items.push_back({r->id, r->slot, Phase::Decode, r->n_past, 1});
             continue;
         }
-        const int64_t n = std::min(chunk, r->n_pending);
-        if (shape >= 0 && n != shape) {
-            continue; // different length: next step
-        }
-        shape = n;
-        out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, n});
+        out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, std::min(chunk, r->n_pending)});
     }
     return {};
 }

@@ -234,6 +234,15 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s,
     s.device = device;
 }
 
+} // namespace
+
+void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights) {
+    s.p = load_params(ml);
+    if (device) load_weights(ml, device, s, weights);
+}
+
+namespace {
+
 //
 // stage runner
 //
@@ -259,9 +268,10 @@ public:
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         if (!encoder_) throw std::runtime_error("nemotron-3.5-asr-streaming: the model was loaded without weights");
 
-        // TODO: one encoder graph for the items whose chunks have the same shape
-        std::vector<ModelRunnerOutput> out;
-        for (size_t i = 0; i < batch.items.size(); ++i) {
+        const size_t n = batch.items.size();
+        std::vector<std::vector<int32_t>> tokens(n);
+        std::vector<Stream *> streams(n);
+        for (size_t i = 0; i < n; ++i) {
             const BatchItem & item = batch.items[i];
             Stream & st = streams_.at(size_t(item.slot));
             if (st.id != item.id) { // a new stream in this slot
@@ -270,19 +280,49 @@ public:
                 encoder_->reset_slot(item.slot);
                 decoder_->reset_slot(item.slot);
             }
-
-            std::vector<int32_t> tokens;
-            const bool flush = item.phase == Phase::Decode; // input closed and consumed
-            if (flush) {
-                finish(item.slot, st, tokens);
+            streams[i] = &st;
+            if (item.phase == Phase::Decode) { // input closed and consumed
+                pad_end(st);
             } else {
                 feed(st, inputs[i].pcm);
-                while (int64_t(st.mel.size() / s_.p.n_mels) >= next_chunk(st)) step(item.slot, st, tokens);
             }
+        }
 
+        // One encoder graph, then one decoding pass, per round for the streams whose next
+        // chunk has the same number of mel frames: first chunks together, later chunks
+        // together.
+        for (;;) {
+            bool ran = false;
+            for (const int64_t frames : {s_.p.first_chunk_mel(), s_.p.chunk_mel()}) {
+                group_.clear();
+                items_.clear();
+                for (size_t i = 0; i < n; ++i) {
+                    const Stream & st = *streams[i];
+                    if (next_chunk(st) != frames || int64_t(st.mel.size() / s_.p.n_mels) < frames) continue;
+                    group_.push_back({batch.items[i].slot, st.mel.data(), st.cache_filled, prompt_});
+                    items_.push_back(i);
+                }
+                if (group_.empty()) continue;
+                encoder_->forward(group_, int(frames), enc_);
+                const int    T    = int(s_.p.chunk_enc());
+                const size_t step = size_t(T) * s_.p.joint_dim;
+                for (size_t g = 0; g < items_.size(); ++g) {
+                    const size_t i = items_[g];
+                    const auto shown = decoder_->greedy(group_[g].slot, enc_.data() + g * step, T);
+                    tokens[i].insert(tokens[i].end(), shown.begin(), shown.end());
+                    advance(*streams[i]);
+                }
+                ran = true;
+            }
+            if (!ran) break;
+        }
+
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < n; ++i) {
+            const BatchItem & item = batch.items[i];
             StagePayload text;
-            text.text = decoder_->detokenize(item.slot, tokens);
-            out.push_back({item.id, std::move(text), flush});
+            text.text = decoder_->detokenize(item.slot, tokens[i]);
+            out.push_back({item.id, std::move(text), item.phase == Phase::Decode});
         }
         return out;
     }
@@ -336,15 +376,11 @@ private:
         }
     }
 
-    // one encoder chunk, then greedy decoding of its frames
-    void step(int slot, Stream & st, std::vector<int32_t> & tokens) {
+    // the stream moves past the chunk the encoder consumed
+    void advance(Stream & st) {
         const Params & p = s_.p;
         const int64_t n = next_chunk(st);
-        encoder_->forward(slot, st.mel.data(), int(n), st.cache_filled, prompt_, enc_);
-        const int T = int(p.chunk_enc());
-        st.cache_filled = std::min(st.cache_filled + T, int(p.left_context));
-        const auto shown = decoder_->greedy(slot, enc_.data(), T);
-        tokens.insert(tokens.end(), shown.begin(), shown.end());
+        st.cache_filled = std::min(st.cache_filled + int(p.chunk_enc()), int(p.left_context));
 
         // keep pre_encode_cache frames of overlap for the next chunk
         const int64_t overlap = p.pre_encode_cache;
@@ -362,11 +398,10 @@ private:
 
     // End of stream: zero mel frames let the last real frames see their full right
     // context, and give the predictor a silent frame to emit pending tokens.
-    void finish(int slot, Stream & st, std::vector<int32_t> & tokens) {
+    void pad_end(Stream & st) {
         const Params & p = s_.p;
         if (st.mel.empty()) return;
         st.mel.resize(st.mel.size() + size_t(p.chunk_mel() + p.chunk_frames()) * p.n_mels, 0.0f);
-        while (int64_t(st.mel.size() / p.n_mels) >= next_chunk(st)) step(slot, st, tokens);
     }
 
     const Shared &               s_;
@@ -375,7 +410,9 @@ private:
     std::unique_ptr<Encoder>     encoder_;
     std::unique_ptr<Decoder>     decoder_;
     std::vector<Stream>          streams_;
-    std::vector<float>           enc_;    // encoder output of the current chunk
+    std::vector<EncoderInput>    group_;  // the encoder batch being built
+    std::vector<size_t>          items_;  // its batch items
+    std::vector<float>           enc_;    // its encoder output
     int                          prompt_ = -1;
 };
 
@@ -386,10 +423,7 @@ private:
 class NemotronAsr : public Model {
 public:
     NemotronAsr(ModelLoader & ml, ggml_backend_dev_t device) : n_tensors_(ml.tensors().size()) {
-        s_.p = load_params(ml);
-        if (device) {
-            load_weights(ml, device, s_, weights_);
-        }
+        load(ml, device, s_, weights_);
     }
 
     const char * arch() const override { return "nemotron-3.5-asr-streaming"; }

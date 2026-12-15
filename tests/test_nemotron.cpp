@@ -4,14 +4,17 @@
 //   VWEDJAT_TEST_NEMOTRON_SAFETENSORS=<folder with model.safetensors, config.json,
 //                                      processor_config.json, tokenizer.json>
 //   VWEDJAT_TEST_NEMOTRON_WAV=<16 kHz mono WAV>
+//   VWEDJAT_TEST_NEMOTRON_DEVICE=<device of `vwedjat devices`> for the batch tests (default CPU)
 // a transcription through the pipeline for each checkpoint given: two streams at once
 // must agree, and with VWEDJAT_TEST_NEMOTRON_TEXT=<expected transcript> match it
-// exactly. With both checkpoints: the computed positional encoding and mel filterbank
+// exactly; streams that share encoder batches do not affect each other. For a checkpoint,
+// with or without a WAV: one encoder graph for several streams against a graph per stream. With both checkpoints: the computed positional encoding and mel filterbank
 // match the ones the GGUF stores, every weight matches across the formats, and so do
 // the transcripts.
 
 #include <vwedjat/vwedjat.hpp>
 
+#include "core/backend.hpp"
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
 #include "layers/mel.hpp"
@@ -26,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -265,6 +269,250 @@ static std::string transcribe(const char * model_path, const char * wav) {
 #endif
 }
 
+// One encoder graph for several streams against a graph per stream, on the encoder's
+// output: what a wrong per-stream mask or cache row changes without changing a word.
+// Streams start at different steps, so first and later chunks, and caches of different
+// depths, meet in one call.
+// The speech of `wav` decodes to tokens; without it the streams are tones, which decode
+// to nothing, and only the encoder is compared.
+static void test_encoder_batches(const char * model_path, const char * wav) {
+    const char * name = std::getenv("VWEDJAT_TEST_NEMOTRON_DEVICE");
+    init_backends();
+    const ggml_backend_dev_t device = find_device(name ? name : "CPU");
+    auto ml = ModelLoader::open(model_path);
+    Shared s;
+    std::unique_ptr<Weights> weights;
+    load(*ml, device, s, weights);
+    const Params & p = s.p;
+
+    // a mel signal per stream: the recording from a different point, or tones that drift
+    const int n_streams = 3, n_steps = 9;
+    const int slots[n_streams] = {5, 0, 3}, first_step[n_streams] = {0, 0, 3};
+    const size_t n_samples = size_t(n_steps + 2) * p.chunk_frames() * p.hop_length;
+    std::vector<float> speech;
+#ifdef VWEDJAT_TEST_HAS_WAV
+    if (wav) {
+        std::ifstream file(wav, std::ios::binary);
+        CHECK(file);
+        std::stringstream bytes;
+        bytes << file.rdbuf();
+        speech = decode_wav(bytes.str()).samples;
+        CHECK(speech.size() >= n_samples);
+    }
+#else
+    (void) wav;
+#endif
+    Features features(s);
+    std::vector<std::vector<float>> mel(n_streams);
+    for (int k = 0; k < n_streams; ++k) {
+        std::vector<float> pcm(n_samples);
+        const size_t shift = speech.empty() ? 0 : size_t(k) * (speech.size() - n_samples) / n_streams;
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            const double t = double(i) / p.sample_rate;
+            pcm[i] = !speech.empty() ? speech[shift + i]
+                                     : float(0.2 * std::sin(2 * kPi * (180.0 + 70.0 * k + 40.0 * t) * t) +
+                                             0.1 * std::sin(2 * kPi * (900.0 + 300.0 * k) * t + k) * std::sin(2 * kPi * (1.5 + k) * t));
+        }
+        features.compute(pcm.data(), pcm.size(), /*pad_left =*/ true, mel[size_t(k)]);
+    }
+
+    const int T = int(p.chunk_enc()), joint = int(p.joint_dim);
+    GraphRunner gr(device);
+    Encoder batched(s, gr, 6), single(s, gr, 6);
+    for (int k = 0; k < n_streams; ++k) {
+        batched.reset_slot(slots[k]);
+        single.reset_slot(slots[k]);
+    }
+    const auto it = s.prompt_ids.find("auto");
+    const int prompt = it == s.prompt_ids.end() ? -1 : it->second;
+
+    double worst = 0;
+    std::vector<float> got, want;
+    for (int step = 0; step < n_steps; ++step) {
+        for (const bool first : {true, false}) {
+            std::vector<EncoderInput> items;
+            for (int k = 0; k < n_streams; ++k) {
+                const int chunk = step - first_step[k]; // this stream's chunk number
+                if (chunk < 0 || (chunk == 0) != first) continue;
+                const float * frames = mel[size_t(k)].data() + size_t(chunk) * p.chunk_frames() * p.n_mels;
+                items.push_back({slots[k], frames, std::min(chunk * T, int(p.left_context)), prompt});
+            }
+            if (items.empty()) continue;
+            const int n_frames = int(first ? p.first_chunk_mel() : p.chunk_mel());
+            batched.forward(items, n_frames, got);
+            CHECK(got.size() == items.size() * size_t(T) * size_t(joint));
+            for (size_t i = 0; i < items.size(); ++i) {
+                single.forward({items[i]}, n_frames, want);
+                double err = 0, norm = 0;
+                for (size_t j = 0; j < want.size(); ++j) {
+                    const double diff = got[i * want.size() + j] - want[j];
+                    err  += diff * diff;
+                    norm += double(want[j]) * want[j];
+                }
+                CHECK(norm > 0);
+                worst = std::max(worst, std::sqrt(err / norm));
+            }
+
+        }
+    }
+    // A batch of another size rounds differently: up to 6e-3 on Metal, 1.4e-2 (float
+    // weights) and 5e-2 (Q8, computed in half precision) on CUDA. A wrong mask gives 3.5.
+    // With quantized weights the CPU quantizes the activations too: a last-bit difference
+    // can become one of 1 / 127 of a block, and no bound holds. There the transcripts of
+    // test_batches() are the check.
+    const bool quantized_activations = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                                       ggml_is_quantized(s.enc.layers.at(0).ff1_up->type);
+    std::printf("nemotron (%s): encoder batches against single streams, relative error up to %.1e%s\n", model_path, worst,
+                quantized_activations ? " (not checked: quantized activations)" : "");
+    if (!quantized_activations) CHECK(worst < 0.2);
+}
+
+// words that differ between two texts (edit distance over words)
+static size_t word_distance(const std::string & a, const std::string & b) {
+    const auto words = [](const std::string & text) {
+        std::vector<std::string> out;
+        std::istringstream in(text);
+        for (std::string word; in >> word;) out.push_back(word);
+        return out;
+    };
+    const std::vector<std::string> x = words(a), y = words(b);
+    std::vector<size_t> row(y.size() + 1);
+    for (size_t j = 0; j <= y.size(); ++j) row[j] = j;
+    for (size_t i = 1; i <= x.size(); ++i) {
+        size_t diag = row[0];
+        row[0] = i;
+        for (size_t j = 1; j <= y.size(); ++j) {
+            const size_t up = row[j];
+            row[j] = std::min({row[j] + 1, row[j - 1] + 1, diag + (x[i - 1] == y[j - 1] ? 0 : 1)});
+            diag = up;
+        }
+    }
+    return row[y.size()];
+}
+
+// Streams that share encoder batches. The runner is driven directly, so which streams
+// are in which batch is fixed: they start at different steps (first and later chunks in
+// one step, caches filled to different depths), hold different audio and sit in slots
+// that are not adjacent.
+//   - A stream's text does not depend on the audio of the streams in its batches: exact,
+//     the graphs have the same shapes in both runs.
+//   - It is the text the stream gets alone, up to a few words: a batch of another size
+//     rounds differently, and a backend that quantizes activations (the CPU with Q8
+//     weights) turns a last-bit difference into another word now and then.
+static void test_batches(const char * model_path, const char * wav) {
+#ifdef VWEDJAT_TEST_HAS_WAV
+    std::ifstream file(wav, std::ios::binary);
+    CHECK(file);
+    std::stringstream bytes;
+    bytes << file.rdbuf();
+    Audio audio = decode_wav(bytes.str());
+    audio.samples.resize(std::min(audio.samples.size(), size_t(audio.sample_rate) * 8));
+
+    LoadOptions opts;
+    const char * device = std::getenv("VWEDJAT_TEST_NEMOTRON_DEVICE");
+    opts.device = device ? device : "CPU";
+    const auto model = load_model(model_path, opts);
+    const StageConfig stage = model->pipeline_config().stages.at(0);
+    const size_t chunk = size_t(stage.params.chunk);
+    CHECK(stage.params.max_slots >= 6);
+
+    struct Stream {
+        int                slot;
+        size_t             first_step; // the step of its first chunk
+        std::vector<float> pcm;
+        size_t             fed = 0;
+        bool               done = false;
+        std::string        text;
+    };
+    const auto begin = audio.samples.begin();
+    const auto third = std::ptrdiff_t(audio.samples.size() / 3);
+    const auto make  = [&] {
+        return std::vector<Stream>{
+            {5, 0, {begin, audio.samples.end()}},
+            {0, 0, {begin, begin + 2 * third + 777}}, // ends on a partial chunk, before the others
+            {3, 4, {begin + third, audio.samples.end()}},
+            {2, 9, {begin, audio.samples.end()}},
+        };
+    };
+
+    // every stream with input left is in each step's batch
+    const auto run = [&](std::vector<Stream> streams) {
+        const auto runner = model->create_model_runner(stage);
+        size_t largest = 0;
+        for (size_t step = 0;; ++step) {
+            ScheduleBatch batch;
+            std::vector<StagePayload> inputs;
+            std::vector<Stream *> in_batch;
+            for (Stream & st : streams) {
+                if (st.done || step < st.first_step) continue;
+                const RequestId id = 100 + st.slot;
+                StagePayload input;
+                if (st.fed < st.pcm.size()) {
+                    const size_t n = std::min(chunk, st.pcm.size() - st.fed);
+                    input.pcm.assign(st.pcm.begin() + std::ptrdiff_t(st.fed), st.pcm.begin() + std::ptrdiff_t(st.fed + n));
+                    batch.items.push_back({id, st.slot, Phase::Prefill, int64_t(st.fed), int64_t(n)});
+                    st.fed += n;
+                } else {
+                    batch.items.push_back({id, st.slot, Phase::Decode, int64_t(st.fed), 1});
+                }
+                inputs.push_back(std::move(input));
+                in_batch.push_back(&st);
+            }
+            if (batch.items.empty()) break;
+            largest = std::max(largest, batch.items.size());
+            const auto out = runner->run_batch(batch, inputs);
+            CHECK(out.size() == batch.items.size());
+            for (size_t i = 0; i < out.size(); ++i) {
+                CHECK(out[i].id == batch.items[i].id);
+                in_batch[i]->text += out[i].data.text;
+                in_batch[i]->done = out[i].finished;
+            }
+        }
+        CHECK(largest == streams.size());
+        return streams;
+    };
+
+    const std::vector<Stream> together = run(make());
+
+    // other audio (the same, backwards) in stream 0, then in the other streams
+    for (const bool change_first : {true, false}) {
+        std::vector<Stream> changed = make();
+        for (size_t i = 0; i < changed.size(); ++i) {
+            if ((i == 0) == change_first) std::reverse(changed[i].pcm.begin(), changed[i].pcm.end());
+        }
+        changed = run(std::move(changed));
+        for (size_t i = 0; i < changed.size(); ++i) {
+            if ((i == 0) == change_first) {
+                CHECK(changed[i].text != together[i].text); // the audio does differ
+                continue;
+            }
+            if (changed[i].text != together[i].text) {
+                std::fprintf(stderr, "stream %zu\n  %s\n  with other audio next to it: %s\n", i, together[i].text.c_str(),
+                             changed[i].text.c_str());
+            }
+            CHECK(changed[i].text == together[i].text);
+        }
+    }
+
+    size_t differing = 0;
+    for (size_t i = 0; i < together.size(); ++i) {
+        Stream alone = make()[i];
+        alone.first_step = 0;
+        const std::string want = run({alone})[0].text;
+        const size_t n = word_distance(together[i].text, want);
+        if (n > 0) std::printf("stream %zu, %zu word(s) differ\n  batched: %s\n  alone:   %s\n", i, n, together[i].text.c_str(), want.c_str());
+        CHECK(!want.empty());
+        CHECK(n <= 2);
+        differing += n;
+    }
+    std::printf("nemotron (%s): %zu streams in shared batches, %zu word(s) differ from the streams alone\n", model_path,
+                together.size(), differing);
+#else
+    (void) model_path;
+    (void) wav;
+#endif
+}
+
 static void test_checkpoints() {
     const char * gguf = std::getenv("VWEDJAT_TEST_NEMOTRON");
     const char * st   = std::getenv("VWEDJAT_TEST_NEMOTRON_SAFETENSORS");
@@ -274,10 +522,12 @@ static void test_checkpoints() {
     } else {
         std::printf("skipped the format comparison (set VWEDJAT_TEST_NEMOTRON and VWEDJAT_TEST_NEMOTRON_SAFETENSORS)\n");
     }
+    if (gguf || st) test_encoder_batches(gguf ? gguf : st, wav);
     if (!wav || (!gguf && !st)) {
         std::printf("skipped the transcription (set VWEDJAT_TEST_NEMOTRON_WAV and a checkpoint)\n");
         return;
     }
+    test_batches(gguf ? gguf : st, wav);
     const std::string a = gguf ? transcribe(gguf, wav) : "";
     const std::string b = st ? transcribe(st, wav) : "";
     if (gguf && st) CHECK(a == b);
