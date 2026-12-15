@@ -23,7 +23,8 @@
                           "CMAKE_INSTALL_RPATH": "$ORIGIN" } },
     { "name": "release-linux-x64-cuda", "inherits": [ "release-linux-x64" ],
       "displayName": "Release package: Linux x64 with CUDA (Turing to Hopper)",
-      "cacheVariables": { "GGML_CUDA": "ON", "CMAKE_CUDA_ARCHITECTURES": "75;80;86;89;90-virtual" } },
+      "cacheVariables": { "GGML_CUDA": "ON", "CMAKE_CUDA_ARCHITECTURES": "75;80;86;89;90-virtual",
+                          "GGML_CUDA_NCCL": "OFF" } },
     { "name": "release-macos-arm64", "inherits": [ "package", "metal" ],
       "displayName": "Release package: macOS 14 or newer on Apple silicon, Metal",
       "cacheVariables": { "CMAKE_INSTALL_RPATH": "@loader_path", "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0" } }

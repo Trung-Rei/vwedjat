@@ -267,9 +267,11 @@ git tag v0.0.1 && git push origin v0.0.1
 
 `.github/workflows/release.yml` then builds the presets `release-macos-arm64`,
 `release-linux-x64` and `release-linux-x64-cuda`, runs the tests, packs each `build/<preset>/bin`
-(the binary and ggml's libraries, found next to it through the rpath; the CUDA package also
-carries the CUDA runtime), runs the unpacked binary away from the build tree, and publishes a
-GitHub release with the packages and `SHA256SUMS`. A tag that does not match the version stops
+(the binary and ggml's libraries, found next to it through the rpath; the CUDA runtime goes in
+a package of its own, `cudart-vwedjat-linux-x64-cuda12`, unpacked into the same folder), runs the
+unpacked binary away from the build tree and checks that every library it loads is in the package
+or the system's (glibc, libstdc++, libgcc, libgomp, the NVIDIA driver), and publishes a GitHub
+release with the packages and `SHA256SUMS`. A tag that does not match the version stops
 the workflow. A pull request that touches the build runs the same jobs without publishing.
 
 The CI machines have no GPU: before tagging, run the CUDA package of the pull request's run on a

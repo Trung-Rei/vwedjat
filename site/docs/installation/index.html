@@ -33,13 +33,24 @@ cd vwedjat-*-linux-x64
         <thead><tr><th>Package</th><th>For</th><th>Needs</th></tr></thead>
         <tbody>
           <tr><td><code>vwedjat-macos-arm64.tar.gz</code></td><td>Mac with Apple silicon, Metal</td><td>macOS 14 or newer</td></tr>
-          <tr><td><code>vwedjat-linux-x64.tar.gz</code></td><td>Linux on x86-64, CPU; it picks the build that suits the processor when it starts</td><td>glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later)</td></tr>
-          <tr><td><code>vwedjat-linux-x64-cuda12.tar.gz</code></td><td>Linux with an NVIDIA GPU, from T4 to H100; it carries the CUDA runtime and falls back to the CPU without a GPU</td><td>the NVIDIA driver (525 or newer) and glibc 2.35</td></tr>
+          <tr><td><code>vwedjat-linux-x64.tar.gz</code></td><td>Linux on x86-64, CPU; it picks the build that suits the processor when it starts</td><td>glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later) and OpenMP (<code>libgomp1</code>)</td></tr>
+          <tr><td><code>vwedjat-linux-x64-cuda12.tar.gz</code></td><td>Linux with an NVIDIA GPU, from T4 to H100; it falls back to the CPU without a GPU</td><td>the NVIDIA driver (525 or newer), the CUDA 12 runtime, glibc 2.35 and <code>libgomp1</code></td></tr>
+          <tr><td><code>cudart-vwedjat-linux-x64-cuda12.tar.gz</code></td><td>the CUDA 12 runtime (cudart, cuBLAS) for the CUDA package, unpacked into the same folder; not needed with the CUDA toolkit installed</td><td></td></tr>
         </tbody>
       </table></div>
+      <p>With an NVIDIA GPU, without the CUDA toolkit:</p>
+      <pre><code class="language-bash">for p in vwedjat cudart-vwedjat; do
+  curl -fsSL https://github.com/dotieuthien/vwedjat/releases/latest/download/$p-linux-x64-cuda12.tar.gz | tar xz
+done
+cd vwedjat-*-linux-x64-cuda12
+./vwedjat devices</code></pre>
+      <p>With the CUDA 12 toolkit installed, the main package is enough: it loads the system's CUDA runtime
+        (when it is not found, <code>export LD_LIBRARY_PATH=/usr/local/cuda/lib64</code>). Without any CUDA
+        runtime the package runs on the CPU.</p>
       <p><code>SHA256SUMS</code> in the release checks the downloads: <code>sha256sum -c SHA256SUMS --ignore-missing</code>.
         On a Mac, a package downloaded with a browser is quarantined; <code>xattr -dr com.apple.quarantine vwedjat-*</code>
-        lets it run (<code>curl</code> does not quarantine).</p>
+        lets it run (<code>curl</code> does not quarantine). A minimal Linux image (a container) may lack
+        OpenMP: <code>apt-get install libgomp1</code>.</p>
 
       <h2>Build from source</h2>
       <p>ggml and the other dependencies are fetched on the first configure.</p>

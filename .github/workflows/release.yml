@@ -82,12 +82,16 @@ jobs:
           cp -R licenses "$dir/"
           shopt -s nullglob
           for lib in "$bin"/*.so* "$bin"/*.dylib; do cp -P "$lib" "$dir/"; done
-          if [[ -n "${{ matrix.container }}" ]]; then
-            # the CUDA runtime goes along, so that a machine needs only the NVIDIA driver
-            for lib in libcudart.so.12 libcublas.so.12 libcublasLt.so.12; do cp -L "/usr/local/cuda/lib64/$lib" "$dir/"; done
-          fi
           tar czf "vwedjat-${{ matrix.name }}.tar.gz" "$dir"
-          ls -l "$dir" "vwedjat-${{ matrix.name }}.tar.gz"
+          if [[ -n "${{ matrix.container }}" ]]; then
+            # The CUDA runtime, in a package of its own under the same folder: unpacked over
+            # the main one, a machine needs only the NVIDIA driver; a machine with the CUDA
+            # toolkit skips it.
+            mkdir cudart && mkdir "cudart/$dir"
+            for lib in libcudart.so.12 libcublas.so.12 libcublasLt.so.12; do cp -L "/usr/local/cuda/lib64/$lib" "cudart/$dir/"; done
+            tar czf "cudart-vwedjat-${{ matrix.name }}.tar.gz" -C cudart "$dir"
+          fi
+          ls -l "$dir" *.tar.gz
 
       # From the archive, away from the build tree: the binary finds its libraries next to
       # it, and needs no OpenSSL from the system.
@@ -97,22 +101,34 @@ jobs:
           cd "$RUNNER_TEMP/check"/vwedjat-*
           ./vwedjat --version | tee /dev/stderr | grep -q "vwedjat $VERSION"
           ./vwedjat devices
+          if [[ -f "$GITHUB_WORKSPACE/cudart-vwedjat-${{ matrix.name }}.tar.gz" ]]; then
+            # without the CUDA runtime it ran on the CPU above; now as a user unpacks both
+            tar xzf "$GITHUB_WORKSPACE/cudart-vwedjat-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP/check"
+            ./vwedjat devices
+          fi
           if [[ "$RUNNER_OS" == macOS ]]; then
             otool -L vwedjat
             ! otool -L vwedjat | grep -qi -e openssl -e libssl -e libcrypto
           else
-            ldd vwedjat
-            ! ldd vwedjat | grep -q -e libssl -e libcrypto -e "not found"
-          fi
-          if [[ -f libggml-cuda.so ]]; then
-            ldd libggml-cuda.so
-            for lib in libcudart libcublas libcublasLt; do ldd libggml-cuda.so | grep "$lib.so" | grep -q "$PWD/"; done
+            # Every library the binary and the backends need is in the package, or is one
+            # of the system's: glibc, libstdc++, libgcc, OpenMP (libgomp1) and the NVIDIA
+            # driver. The build machine has more (NCCL) than a user's machine.
+            base='^(linux-vdso|/lib64/ld-linux-x86-64|libc|libm|libdl|libpthread|librt|libstdc\+\+|libgcc_s|libgomp|libcuda)\.so'
+            bad=0
+            for f in vwedjat *.so; do
+              while read -r name _ path _; do
+                [[ "$name" =~ $base ]] && continue
+                [[ "$path" == "$PWD/"* ]] && continue
+                echo "::error::$f needs $name from ${path:-nowhere}, outside the package"; bad=1
+              done < <(ldd "$f" | sed 's/^\s*//')
+            done
+            exit $bad
           fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: vwedjat-${{ matrix.name }}
-          path: vwedjat-${{ matrix.name }}.tar.gz
+          path: '*vwedjat-${{ matrix.name }}.tar.gz'
           if-no-files-found: error
 
   publish:
