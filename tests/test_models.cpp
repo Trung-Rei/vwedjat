@@ -118,6 +118,7 @@ int main(int argc, char ** argv) {
     CHECK(streaming.stages.size() == 1);
     CHECK(streaming.stages[0].name == "asr" && streaming.stages[0].scheduler == SchedulerKind::Session);
     CHECK(streaming.stages[0].params.chunk == 32 * 160); // 2 * chunk_size fbank frames of 160 samples
+    CHECK(!streaming.audio_chunking.enabled); // a stream takes its audio as it comes
     const auto offline = load_model(write_safetensors_dir(dir / "zipformer_offline", zipformer_config(false)), header_only);
     const PipelineConfig offline_config = check_zipformer(*offline, "zipformer-asr-offline");
     // the encoder on one thread, the greedy search on another
@@ -126,6 +127,7 @@ int main(int argc, char ** argv) {
     CHECK(offline_config.stages[1].name == "decoder" && offline_config.stages[1].next.empty());
     CHECK(offline_config.stages[0].scheduler == SchedulerKind::Simple && offline_config.stages[1].scheduler == SchedulerKind::Simple);
     CHECK(std::string(stage_batch_policy(*offline, offline_config.stages[1])->name()) == "simple");
+    CHECK(offline_config.audio_chunking.enabled); // the server splits long uploads into utterances
     const SchedulerParams params = offline_config.stages[0].params;
     {
         // the offline stage batches whole requests while the batch padded to its longest fits

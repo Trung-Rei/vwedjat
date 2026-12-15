@@ -55,19 +55,29 @@ ServedModel * pick_model(std::vector<ServedModel> & models, Task task, const std
     return first;
 }
 
-Client * pick(std::vector<ServedModel> & models, Task task, const std::string & name) {
-    ServedModel * m = pick_model(models, task, name);
-    return m ? m->client.get() : nullptr;
+// A place among the model's running requests (Admission), waiting for one while the
+// queue has room; null, with HTTP 503 sent, when it is full.
+std::string busy_message(const ServedModel & m) {
+    return "the server is busy: " + std::to_string(m.admission->max_running()) + " requests of " + m.name +
+           " running and " + std::to_string(m.admission->max_queued()) + " waiting; retry later";
+}
+
+std::shared_ptr<void> admit(ServedModel & m, httplib::Response * res) {
+    if (!m.admission) return std::make_shared<int>(0);
+    std::shared_ptr<void> place = m.admission->enter();
+    if (!place && res) send_error(*res, busy_message(m), 503);
+    return place;
 }
 
 // Output of a request read on a streaming response. The first item is read before
 // the response starts, so that a failure still gets a proper status code.
 struct OpenStream {
-    Client *    client;
-    std::string request_id;
-    StreamItem  first;
-    bool        first_pending = true;
-    std::string text; // transcription so far
+    Client *              client;
+    std::string           request_id;
+    StreamItem            first;
+    bool                  first_pending = true;
+    std::string           text;  // transcription so far
+    std::shared_ptr<void> place; // among the model's running requests, while the response lasts
 
     StreamItem next() {
         if (first_pending) {
@@ -90,6 +100,7 @@ struct ChunkedTranscription {
     size_t                                      next_submit = 0, next_read = 0;
     std::deque<std::pair<size_t, std::string>>  in_flight; // span index, request id
     std::string                                 text;      // transcript so far
+    std::shared_ptr<void>                       place;     // among the model's running requests
 
     bool done() const { return next_read == spans.size(); }
 
@@ -223,16 +234,13 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
         if (needs_chunking(duration, m->chunking)) {
             check_total_duration(duration, m->chunking);
             spans = plan_audio_chunks(audio.samples, audio.sample_rate, m->chunking);
-        } else if (m->chunking.max_native_clip_s > 0 && duration > m->chunking.max_native_clip_s) {
-            char msg[128];
-            std::snprintf(msg, sizeof msg, "%s accepts audio up to %g seconds, got %.3f seconds", m->name.c_str(),
-                          m->chunking.max_native_clip_s, duration);
-            throw ProtocolError(msg);
         }
     } catch (const std::exception & e) {
         return send_error(res, e.what(), 400);
     }
 
+    std::shared_ptr<void> place = admit(*m, &res);
+    if (!place) return;
     if (!spans.empty()) {
         auto st           = std::make_shared<ChunkedTranscription>();
         st->client        = client;
@@ -241,13 +249,14 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
         st->spans         = std::move(spans);
         st->language      = form.language;
         st->max_in_flight = m->chunking.max_concurrent_chunks;
+        st->place         = std::move(place);
         return transcribe_chunks(st, form.stream, form.response_format, res);
     }
 
     OmniRequest request;
     request.inputs.pcm = std::move(audio.samples);
     if (!form.language.empty()) request.params["language"] = form.language;
-    auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(request), {}, true, ""});
+    auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(request), {}, true, "", std::move(place)});
     st->first = client->recv(st->request_id);
     if (!st->first.error.empty()) {
         return send_failure(res, st->first.error);
@@ -291,19 +300,22 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
 
 void speech(std::vector<ServedModel> & models, const httplib::Request & req, httplib::Response & res) {
     CreateSpeechRequest body;
-    Client * client = nullptr;
+    ServedModel * m = nullptr;
     try {
-        body   = CreateSpeechRequest::from_json(req.body);
-        client = pick(models, Task::TTS, body.model);
-        if (!client) throw ProtocolError("no TTS model is loaded");
+        body = CreateSpeechRequest::from_json(req.body);
+        m    = pick_model(models, Task::TTS, body.model);
+        if (!m) throw ProtocolError("no TTS model is loaded");
     } catch (const std::exception & e) {
         return send_error(res, e.what(), 400);
     }
+    Client * client = m->client.get();
+    std::shared_ptr<void> place = admit(*m, &res);
+    if (!place) return;
 
     OmniRequest request;
     request.inputs.text = body.input;
     if (!body.voice.empty()) request.params["voice"] = body.voice;
-    auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(request), {}, true, ""});
+    auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(request), {}, true, "", std::move(place)});
     st->first = client->recv(st->request_id);
     if (!st->first.error.empty()) {
         return send_failure(res, st->first.error);
@@ -361,6 +373,12 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
     ServedModel * m = pick_model(models, Task::ASR, req.get_param_value("model"));
     if (!m) {
         send(error("no ASR model is loaded"));
+        ws.close();
+        return;
+    }
+    const std::shared_ptr<void> place = admit(*m, nullptr);
+    if (!place) {
+        send(error(busy_message(*m)));
         ws.close();
         return;
     }
@@ -426,7 +444,7 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
     ws.close();
 }
 
-void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics, bool webui) {
+void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics) {
     app.set_exception_handler([](const httplib::Request &, httplib::Response & res, std::exception_ptr ep) {
         try {
             std::rethrow_exception(ep);
@@ -465,12 +483,10 @@ void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool e
     app.WebSocket("/v1/realtime", [&models](const httplib::Request & req, httplib::ws::WebSocket & ws) {
         realtime(models, req, ws);
     });
-    if (webui) {
-        app.Get("/", [](const httplib::Request &, httplib::Response & res) {
-            const std::string_view page = webui_page();
-            res.set_content(page.data(), page.size(), "text/html; charset=utf-8");
-        });
-    }
+    app.Get("/", [](const httplib::Request &, httplib::Response & res) {
+        const std::string_view page = webui_page();
+        res.set_content(page.data(), page.size(), "text/html; charset=utf-8");
+    });
     if (enable_metrics) {
         app.Get("/metrics", [](const httplib::Request &, httplib::Response & res) {
             res.set_content(metrics::render(), "text/plain; version=0.0.4; charset=utf-8");

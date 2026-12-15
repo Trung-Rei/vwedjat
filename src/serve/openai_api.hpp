@@ -14,6 +14,7 @@
 #include <vwedjat/model.hpp>
 #include <vwedjat/pipeline.hpp>
 
+#include "serve/admission.hpp"
 #include "serve/transcription_chunking.hpp"
 
 #include <memory>
@@ -31,11 +32,11 @@ struct ServedModel {
     std::unique_ptr<Model>          model;
     std::unique_ptr<PipelineRunner> runner;
     std::unique_ptr<Client>         client;
-    ResolvedAudioChunking           chunking; // long uploads to /v1/audio/transcriptions
+    AudioChunking                   chunking; // long uploads to /v1/audio/transcriptions (the model's)
+    std::shared_ptr<Admission>      admission; // --max-running-requests, --max-queued-requests; null = no limit
 };
 
-// The routes. `webui`: GET / serves a page to try the models from a browser.
-void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics = false,
-                bool webui = true);
+// The routes, and GET / a page to try the models from a browser.
+void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics = false);
 
 } // namespace vwedjat::serve

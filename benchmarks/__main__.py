@@ -4,7 +4,7 @@
 """ASR accuracy and capacity of a running server, through /v1/audio/transcriptions or
 the realtime WebSocket.
 
-    vwedjat serve --model models/zipformer-en --threads 64 --enable-metrics
+    vwedjat serve --model models/zipformer-en --enable-metrics
     python -m benchmarks --dataset librispeech-clean --concurrency 1,8,32
     python -m benchmarks --dataset librispeech-clean --min-seconds 9.75 --max-seconds 10.25 \\
         --mode sustain --concurrency 32,64,128,256

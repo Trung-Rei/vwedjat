@@ -59,8 +59,8 @@ static void test_split() {
     // within one chunk: one span, and no plan at all
     const std::vector<float> short_audio = tone(10);
     CHECK(split_at_quiet_points(short_audio, kRate, 30 * kRate).size() == 1);
-    ResolvedAudioChunking config;
-    config.allow_audio_chunking = true;
+    AudioChunking config;
+    config.enabled = true;
     CHECK(plan_audio_chunks(short_audio, kRate, config).empty());
 
     // the cut falls in the silence within 2 s before each boundary
@@ -104,45 +104,43 @@ static void test_join() {
 }
 
 static void test_limits() {
-    PipelineConfig model;
-    AudioChunkingConfig policy;
-    CHECK(!resolve_audio_chunking(model, policy).allow_audio_chunking);
-    CHECK(!needs_chunking(100, resolve_audio_chunking(model, policy))); // the model did not opt in
-    model.allow_audio_chunking = true;
-    const ResolvedAudioChunking r = resolve_audio_chunking(model, policy);
-    CHECK(!needs_chunking(30, r) && needs_chunking(30.1, r));
-    check_total_duration(3600, r);
+    AudioChunking c;
+    validate_audio_chunking(c);
+    CHECK(!needs_chunking(100, c)); // the model did not turn it on
+    c.enabled = true;
+    CHECK(!needs_chunking(30, c) && needs_chunking(30.1, c));
+    check_total_duration(3600, c);
     bool refused = false;
     try {
-        check_total_duration(3600.5, r);
+        check_total_duration(3600.5, c);
     } catch (const ProtocolError &) {
         refused = true;
     }
     CHECK(refused);
+    AudioChunking unlimited = c;
+    unlimited.max_total_audio_s = 0;
+    check_total_duration(1e6, unlimited);
 
-    auto bad = [](const PipelineConfig & m, const AudioChunkingConfig & p) {
+    auto bad = [](const AudioChunking & v) {
         try {
-            resolve_audio_chunking(m, p);
+            validate_audio_chunking(v);
         } catch (const std::invalid_argument &) {
             return true;
         }
         return false;
     };
-    AudioChunkingConfig p = policy;
-    p.max_audio_clip_s = 0;
-    CHECK(bad(model, p));
-    p = policy;
-    p.max_total_audio_s = 10; // shorter than a chunk
-    CHECK(bad(model, p));
-    p = policy;
-    p.max_concurrent_chunks = 0;
-    CHECK(bad(model, p));
-    PipelineConfig native = model;
-    native.max_native_clip_s = 20; // the model takes less than a chunk
-    CHECK(bad(native, policy));
-    p = policy;
-    p.max_total_audio_s = 0; // no limit
-    check_total_duration(1e6, resolve_audio_chunking(model, p));
+    AudioChunking v = c;
+    v.max_audio_clip_s = 0;
+    CHECK(bad(v));
+    v = c;
+    v.max_total_audio_s = 10; // shorter than a chunk
+    CHECK(bad(v));
+    v = c;
+    v.max_concurrent_chunks = 0;
+    CHECK(bad(v));
+    v = c;
+    v.min_tail_s = 31; // longer than a chunk
+    CHECK(bad(v));
 }
 
 //
@@ -166,14 +164,14 @@ struct LengthRunner : ModelRunner {
 };
 
 struct LengthAsr : Model {
-    bool chunking = true;
+    AudioChunking chunking;
     const char * arch() const override { return "length-asr"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return kRate; }
     std::string  describe() const override { return ""; }
     PipelineConfig pipeline_config() const override {
         PipelineConfig config{{{"asr", SchedulerKind::Simple, SchedulerParams{}, ""}}};
-        config.allow_audio_chunking = chunking;
+        config.audio_chunking = chunking;
         return config;
     }
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
@@ -181,7 +179,7 @@ struct LengthAsr : Model {
     }
 };
 
-static ServedModel serve_model(bool chunking, const AudioChunkingConfig & policy) {
+static ServedModel serve_model(const AudioChunking & chunking) {
     ServedModel m;
     m.name  = "length-asr";
     auto model = std::make_unique<LengthAsr>();
@@ -190,7 +188,8 @@ static ServedModel serve_model(bool chunking, const AudioChunkingConfig & policy
     m.runner = std::make_unique<PipelineRunner>(*m.model);
     m.runner->start();
     m.client   = std::make_unique<Client>(*m.runner);
-    m.chunking = resolve_audio_chunking(m.runner->config(), policy);
+    m.chunking = m.runner->config().audio_chunking;
+    validate_audio_chunking(m.chunking);
     return m;
 }
 
@@ -230,13 +229,14 @@ static int64_t sum_of(const std::string & text, size_t & count) {
 }
 
 static void test_server() {
-    AudioChunkingConfig policy;
-    policy.max_audio_clip_s      = 5;
-    policy.max_total_audio_s     = 20;
-    policy.max_concurrent_chunks = 2;
+    AudioChunking chunking;
+    chunking.enabled               = true;
+    chunking.max_audio_clip_s      = 5;
+    chunking.max_total_audio_s     = 20;
+    chunking.max_concurrent_chunks = 2;
     std::vector<ServedModel> models;
-    models.push_back(serve_model(true, policy));
-    with_server(models, [](int port) {
+    models.push_back(serve_model(chunking));
+    with_server(models, [&](int port) {
         // 17 s in chunks of up to 5 s, one silent: the other chunks add up to the rest
         const std::vector<float> audio = tone(17, 5.5, 11.5);
         g_requests = 0;
@@ -245,12 +245,7 @@ static void test_server() {
         const std::string text = json::parse(r->body)["text"];
         size_t count = 0;
         const int64_t sum = sum_of(text, count);
-        const std::vector<ChunkSpan> spans = plan_audio_chunks(audio, kRate, [] {
-            ResolvedAudioChunking c;
-            c.allow_audio_chunking = true;
-            c.max_audio_clip_s     = 5;
-            return c;
-        }());
+        const std::vector<ChunkSpan> spans = plan_audio_chunks(audio, kRate, chunking);
         int64_t speech = 0;
         size_t  n_speech = 0;
         for (const ChunkSpan & s : spans) {
@@ -289,7 +284,9 @@ static void test_server() {
 
     // a model that did not opt in takes long audio whole
     std::vector<ServedModel> whole;
-    whole.push_back(serve_model(false, policy));
+    AudioChunking off = chunking;
+    off.enabled = false;
+    whole.push_back(serve_model(off));
     with_server(whole, [](int port) {
         const std::vector<float> audio = tone(25);
         httplib::Result r = post(port, audio, false);

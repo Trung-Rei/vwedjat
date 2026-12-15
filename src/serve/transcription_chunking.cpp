@@ -93,44 +93,29 @@ std::string strip(const std::string & s) {
 
 } // namespace
 
-int64_t ResolvedAudioChunking::chunk_samples(int sample_rate) const {
-    return std::max<int64_t>(int64_t(max_audio_clip_s * sample_rate), 1);
+void validate_audio_chunking(const AudioChunking & c) {
+    if (!(c.max_audio_clip_s > 0)) {
+        throw std::invalid_argument("audio_chunking.max_audio_clip_s must be > 0, got " + seconds(c.max_audio_clip_s));
+    }
+    if (c.max_total_audio_s < 0 || (c.max_total_audio_s > 0 && c.max_total_audio_s < c.max_audio_clip_s)) {
+        throw std::invalid_argument("audio_chunking.max_total_audio_s=" + seconds(c.max_total_audio_s) +
+                                    " must be 0 (no limit) or at least max_audio_clip_s=" + seconds(c.max_audio_clip_s));
+    }
+    if (c.max_concurrent_chunks < 1) {
+        throw std::invalid_argument("audio_chunking.max_concurrent_chunks must be >= 1, got " +
+                                    std::to_string(c.max_concurrent_chunks));
+    }
+    if (c.min_tail_s < 0 || c.min_tail_s > c.max_audio_clip_s) {
+        throw std::invalid_argument("audio_chunking.min_tail_s=" + seconds(c.min_tail_s) + " must be within 0 .. " +
+                                    seconds(c.max_audio_clip_s));
+    }
 }
 
-ResolvedAudioChunking resolve_audio_chunking(const PipelineConfig & model, const AudioChunkingConfig & policy) {
-    if (!(policy.max_audio_clip_s > 0)) {
-        throw std::invalid_argument("max_audio_clip_s must be > 0, got " + seconds(policy.max_audio_clip_s));
-    }
-    if (policy.max_total_audio_s < 0) {
-        throw std::invalid_argument("max_total_audio_s must be >= 0, got " + seconds(policy.max_total_audio_s));
-    }
-    if (policy.max_total_audio_s > 0 && policy.max_total_audio_s < policy.max_audio_clip_s) {
-        throw std::invalid_argument("max_total_audio_s=" + seconds(policy.max_total_audio_s) +
-                                    " must be at least max_audio_clip_s=" + seconds(policy.max_audio_clip_s));
-    }
-    if (policy.max_concurrent_chunks < 1) {
-        throw std::invalid_argument("max_concurrent_chunks must be >= 1, got " +
-                                    std::to_string(policy.max_concurrent_chunks));
-    }
-    if (model.allow_audio_chunking && model.max_native_clip_s > 0 && policy.max_audio_clip_s > model.max_native_clip_s) {
-        throw std::invalid_argument("max_audio_clip_s=" + seconds(policy.max_audio_clip_s) +
-                                    " is longer than the model takes, " + seconds(model.max_native_clip_s) + " s");
-    }
-    ResolvedAudioChunking r;
-    r.allow_audio_chunking  = model.allow_audio_chunking;
-    r.max_audio_clip_s      = policy.max_audio_clip_s;
-    r.max_native_clip_s     = model.max_native_clip_s;
-    r.max_total_audio_s     = policy.max_total_audio_s;
-    r.min_tail_s            = model.min_tail_s;
-    r.max_concurrent_chunks = policy.max_concurrent_chunks;
-    return r;
+bool needs_chunking(double duration_s, const AudioChunking & config) {
+    return config.enabled && duration_s > config.max_audio_clip_s;
 }
 
-bool needs_chunking(double duration_s, const ResolvedAudioChunking & config) {
-    return config.allow_audio_chunking && duration_s > config.max_audio_clip_s;
-}
-
-void check_total_duration(double duration_s, const ResolvedAudioChunking & config) {
+void check_total_duration(double duration_s, const AudioChunking & config) {
     if (config.max_total_audio_s <= 0 || duration_s <= config.max_total_audio_s) return;
     char buf[128];
     std::snprintf(buf, sizeof buf, "transcription accepts audio up to %g seconds, got %.3f seconds",
@@ -171,8 +156,8 @@ std::vector<ChunkSpan> split_at_quiet_points(const std::vector<float> & waveform
 }
 
 std::vector<ChunkSpan> plan_audio_chunks(const std::vector<float> & waveform, int sample_rate,
-                                         const ResolvedAudioChunking & config) {
-    const int64_t chunk = config.chunk_samples(sample_rate);
+                                         const AudioChunking & config) {
+    const int64_t chunk = std::max<int64_t>(int64_t(config.max_audio_clip_s * sample_rate), 1);
     if (int64_t(waveform.size()) <= chunk) return {};
     std::vector<ChunkSpan> spans = split_at_quiet_points(waveform, sample_rate, chunk, config.min_tail_s);
     for (ChunkSpan & s : spans) {

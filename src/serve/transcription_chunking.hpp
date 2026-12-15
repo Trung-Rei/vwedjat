@@ -3,7 +3,7 @@
 // Modified for vwedjat.
 //
 // Long-audio chunking for POST /v1/audio/transcriptions (sglang_omni/serve/transcription_chunking.py).
-// Chunking is opt-in per model (PipelineConfig::allow_audio_chunking). Audio longer than
+// Chunking is opt-in per model (PipelineConfig::audio_chunking). Audio longer than
 // max_audio_clip_s is split into non-overlapping chunks, cut at the quietest point
 // near each nominal boundary; each chunk is a request of its own, so the engine batches
 // them with other requests, and their texts are joined.
@@ -18,26 +18,13 @@
 
 namespace vwedjat::serve {
 
-// The model's and the operator's sides merged, as the handler uses them.
-struct ResolvedAudioChunking {
-    bool   allow_audio_chunking  = false;
-    double max_audio_clip_s      = 30;
-    double max_native_clip_s     = 0;    // 0 = no limit
-    double max_total_audio_s     = 3600; // 0 = no limit
-    double min_tail_s            = 0.5;
-    int    max_concurrent_chunks = 8;
+// Throws std::invalid_argument on a value out of range.
+void validate_audio_chunking(const AudioChunking & config);
 
-    int64_t chunk_samples(int sample_rate) const; // at least one sample
-};
-
-// Throws std::invalid_argument on a setting out of range, or a chunk longer than the
-// model takes.
-ResolvedAudioChunking resolve_audio_chunking(const PipelineConfig & model, const AudioChunkingConfig & policy);
-
-bool needs_chunking(double duration_s, const ResolvedAudioChunking & config);
+bool needs_chunking(double duration_s, const AudioChunking & config);
 
 // Throws ProtocolError (HTTP 400) past max_total_audio_s.
-void check_total_duration(double duration_s, const ResolvedAudioChunking & config);
+void check_total_duration(double duration_s, const AudioChunking & config);
 
 // [start, end) samples of one chunk
 struct ChunkSpan {
@@ -54,7 +41,7 @@ std::vector<ChunkSpan> split_at_quiet_points(const std::vector<float> & waveform
 
 // The chunks of an upload, or none when it fits one.
 std::vector<ChunkSpan> plan_audio_chunks(const std::vector<float> & waveform, int sample_rate,
-                                         const ResolvedAudioChunking & config);
+                                         const AudioChunking & config);
 
 // Appends one chunk's text to the transcript so far; returns what was appended. Each part
 // is stripped, empty parts are skipped, and a space goes in only between two scripts that

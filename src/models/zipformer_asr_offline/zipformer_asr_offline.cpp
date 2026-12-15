@@ -187,7 +187,7 @@ public:
         if (!encoder_) throw std::runtime_error("zipformer-asr-offline: the model was loaded without weights");
         const size_t n = batch.items.size();
         // The attention is quadratic in the length: the server splits long uploads into chunks
-        // (allow_audio_chunking), so a request is at most --max-audio-clip-s long from there.
+        // (pipeline_config().audio_chunking), so a request is at most max_audio_clip_s long.
         if (in_graph_) {
             std::vector<const std::vector<float> *> pcm;
             for (const StagePayload & in : inputs) pcm.push_back(&in.pcm);
@@ -359,7 +359,9 @@ public:
             {"encoder", SchedulerKind::Simple, enc, "decoder"},
             {"decoder", SchedulerKind::Simple, dec, ""},
         }};
-        config.allow_audio_chunking = true; // whole utterances: a chunk is one more utterance
+        // Long uploads in chunks of up to 30 s (the default), cut at quiet points: a chunk is
+        // one more utterance.
+        config.audio_chunking.enabled = true;
         return config;
     }
 
