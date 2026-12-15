@@ -12,18 +12,39 @@
     { "name": "cpu-debug",      "inherits": [ "base", "cpu", "debug" ] },
     { "name": "cpu-release",    "inherits": [ "base", "cpu", "release" ] },
     { "name": "cuda-release",   "inherits": [ "base", "cuda", "release" ] },
-    { "name": "metal-release",  "inherits": [ "base", "metal", "release" ] }
+    { "name": "metal-release",  "inherits": [ "base", "metal", "release" ] },
+
+    { "name": "package", "hidden": true, "inherits": [ "base", "release" ],
+      "cacheVariables": { "OPENSSL_USE_STATIC_LIBS": "ON", "VWEDJAT_FATAL_WARNINGS": "ON",
+                          "CMAKE_BUILD_WITH_INSTALL_RPATH": "ON" } },
+    { "name": "release-linux-x64", "inherits": [ "package" ],
+      "displayName": "Release package: Linux x64, the CPU backend picked at run time",
+      "cacheVariables": { "GGML_NATIVE": "OFF", "GGML_BACKEND_DL": "ON", "GGML_CPU_ALL_VARIANTS": "ON",
+                          "CMAKE_INSTALL_RPATH": "$ORIGIN" } },
+    { "name": "release-linux-x64-cuda", "inherits": [ "release-linux-x64" ],
+      "displayName": "Release package: Linux x64 with CUDA (Turing to Hopper)",
+      "cacheVariables": { "GGML_CUDA": "ON", "CMAKE_CUDA_ARCHITECTURES": "75;80;86;89;90-virtual",
+                          "GGML_CUDA_NCCL": "OFF" } },
+    { "name": "release-macos-arm64", "inherits": [ "package", "metal" ],
+      "displayName": "Release package: macOS 14 or newer on Apple silicon, Metal",
+      "cacheVariables": { "CMAKE_INSTALL_RPATH": "@loader_path", "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0" } }
   ],
   "buildPresets": [
     { "name": "cpu-debug",      "configurePreset": "cpu-debug",      "configuration": "Debug" },
     { "name": "cpu-release",    "configurePreset": "cpu-release",    "configuration": "Release" },
     { "name": "cuda-release",   "configurePreset": "cuda-release",   "configuration": "Release" },
-    { "name": "metal-release",  "configurePreset": "metal-release",  "configuration": "Release" }
+    { "name": "metal-release",  "configurePreset": "metal-release",  "configuration": "Release" },
+    { "name": "release-linux-x64",      "configurePreset": "release-linux-x64",      "configuration": "Release" },
+    { "name": "release-linux-x64-cuda", "configurePreset": "release-linux-x64-cuda", "configuration": "Release" },
+    { "name": "release-macos-arm64",    "configurePreset": "release-macos-arm64",    "configuration": "Release" }
   ],
   "testPresets": [
     { "name": "cpu-debug",      "configurePreset": "cpu-debug",      "configuration": "Debug",   "output": { "outputOnFailure": true } },
     { "name": "cpu-release",    "configurePreset": "cpu-release",    "configuration": "Release", "output": { "outputOnFailure": true } },
     { "name": "cuda-release",   "configurePreset": "cuda-release",   "configuration": "Release", "output": { "outputOnFailure": true } },
-    { "name": "metal-release",  "configurePreset": "metal-release",  "configuration": "Release", "output": { "outputOnFailure": true } }
+    { "name": "metal-release",  "configurePreset": "metal-release",  "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "release-linux-x64",      "configurePreset": "release-linux-x64",      "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "release-linux-x64-cuda", "configurePreset": "release-linux-x64-cuda", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "release-macos-arm64",    "configurePreset": "release-macos-arm64",    "configuration": "Release", "output": { "outputOnFailure": true } }
   ]
 }

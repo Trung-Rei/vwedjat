@@ -206,6 +206,27 @@ namespace {
 
 const char * kHost = "https://huggingface.co";
 
+// The certificates to trust. A release binary carries an OpenSSL built on one Linux
+// distribution, whose default path may not exist on another: the bundle is looked up
+// where the common distributions keep it, unless SSL_CERT_FILE names one.
+const char * ca_bundle() {
+#ifdef __linux__
+    if (std::getenv("SSL_CERT_FILE")) return nullptr;
+    static const char * const paths[] = {
+        "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Arch, Alpine
+        "/etc/pki/tls/certs/ca-bundle.crt",                  // Fedora, RHEL
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // RHEL, CentOS
+        "/etc/ssl/ca-bundle.pem",                            // openSUSE
+        "/etc/ssl/cert.pem",                                 // Alpine
+    };
+    std::error_code ec;
+    for (const char * p : paths) {
+        if (fs::exists(p, ec)) return p;
+    }
+#endif
+    return nullptr;
+}
+
 // GET `url` (absolute, or a path on huggingface.co), following redirects here rather
 // than in httplib: the file storage URLs are signed, and httplib re-encodes the URL it
 // is redirected to, which breaks the signature (HTTP 403). HF_TOKEN goes to
@@ -221,6 +242,7 @@ httplib::Result get(std::string url, const httplib::ContentReceiver & receive,
             url  = m[2].matched ? m[2].str() : "/";
         }
         httplib::Client cli(base);
+        if (const char * ca = ca_bundle()) cli.set_ca_cert_path(ca);
         cli.set_path_encode(false); // send the URL exactly as given
         cli.set_read_timeout(60, 0);
         httplib::Headers headers{{"User-Agent", "vwedjat"}};

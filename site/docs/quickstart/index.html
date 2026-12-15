@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Quick start · vwedjat</title>
-  <meta name="description" content="Transcribe a file, start the server and call it.">
+  <meta name="description" content="Start the server and call it from curl or any OpenAI client.">
   <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -20,20 +20,17 @@
     <aside class="docs-nav" data-docs-nav></aside>
     <article class="prose">
       <h1>Quick start</h1>
-      <p class="lead">From a built binary to transcripts over HTTP in three commands.</p>
-
-      <h2>Transcribe a file</h2>
-      <pre><code class="language-bash">vwedjat transcribe --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf speech.wav</code></pre>
-      <p><code>speech.wav</code> is a 16 kHz WAV file (16-bit PCM or float; stereo is mixed down). The model is
-        downloaded once to the Hugging Face cache (<code>~/.cache/huggingface/hub</code>).</p>
+      <p class="lead">Start the server, then send it audio.</p>
 
       <h2>Start the server</h2>
       <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf --port 8080</code></pre>
-      <p>Open <code>http://localhost:8080</code> to upload audio, or record and see the text as you speak.</p>
+      <p>The model is downloaded once, to the Hugging Face cache (<code>~/.cache/huggingface/hub</code>). Open
+        <code>http://localhost:8080</code> to upload audio, or record and see the text as you speak.</p>
 
       <h2>Call it</h2>
       <pre><code class="language-bash">curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav
 curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  # SSE deltas</code></pre>
+      <p><code>speech.wav</code> is a 16 kHz WAV file (16-bit PCM or float; stereo is mixed down).</p>
       <p>Any OpenAI client works:</p>
       <pre><code class="language-python">from openai import OpenAI
 

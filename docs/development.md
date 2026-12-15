@@ -254,3 +254,37 @@ that the file was modified.
   for code that is not implemented yet.
 - Every change keeps `ctest` green. Add tests next to the feature.
 - Unfinished code is a `// TODO:` that says what is missing.
+
+## Release
+
+A release is a tag `v<version>` on `main`, where `<version>` is the one in
+`CMakeLists.txt` (`project(vwedjat VERSION ...)`):
+
+```sh
+git checkout main && git pull
+git tag v0.0.1 && git push origin v0.0.1
+```
+
+`.github/workflows/release.yml` then builds the presets `release-macos-arm64`,
+`release-linux-x64` and `release-linux-x64-cuda`, runs the tests, packs each `build/<preset>/bin`
+(the binary and ggml's libraries, found next to it through the rpath; the CUDA runtime goes in
+a package of its own, `cudart-vwedjat-linux-x64-cuda12`, unpacked into the same folder), runs the
+unpacked binary away from the build tree and checks that every library it loads is in the package
+or the system's (glibc, libstdc++, libgcc, libgomp, the NVIDIA driver), and publishes a GitHub
+release with the packages and `SHA256SUMS`. A tag that does not match the version stops
+the workflow. A pull request that touches the build runs the same jobs without publishing.
+
+The CI machines have no GPU: before releasing, run the CUDA package of the pull request's run on a
+GPU (`vwedjat devices`, one transcription). To release again, raise the version in a pull
+request, merge it, and tag.
+
+To publish the packages a run already built instead of building them again (the CUDA package
+takes an hour), run `.github/workflows/publish.yml` on `main` with that run's id; it creates the
+tag and the release:
+
+```sh
+gh workflow run publish.yml --ref main -f run_id=<Release run id> -f tag=v0.0.1
+```
+
+Its packages report the commit the run built (for a pull request, its merge commit), not the
+tag's.

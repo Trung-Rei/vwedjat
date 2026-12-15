@@ -43,12 +43,21 @@ app, or behind an OpenAI-compatible server for a service with many users.
 
 ## Getting Started
 
+Download a [release](https://github.com/dotieuthien/vwedjat/releases) (macOS on Apple silicon,
+Linux x64, Linux x64 with CUDA) and run it:
+
+```sh
+curl -fsSL https://github.com/dotieuthien/vwedjat/releases/latest/download/vwedjat-linux-x64.tar.gz | tar xz
+cd vwedjat-*-linux-x64
+./vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0
+curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav
+```
+
+Or build from source:
+
 ```sh
 git clone https://github.com/dotieuthien/vwedjat && cd vwedjat
 cmake --preset cpu-release && cmake --build --preset cpu-release   # or cuda-release, metal-release
-
-build/cpu-release/bin/vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf
-curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav
 ```
 
 Open http://localhost:8080 to upload audio, or record and see the text as you speak. See

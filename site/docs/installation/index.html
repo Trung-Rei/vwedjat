@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Installation · vwedjat</title>
-  <meta name="description" content="Build vwedjat for CPU, CUDA or Metal.">
+  <meta name="description" content="Download vwedjat for macOS, Linux or Linux with an NVIDIA GPU, or build it from source.">
   <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -19,17 +19,93 @@
   <div class="docs">
     <aside class="docs-nav" data-docs-nav></aside>
     <article class="prose">
-      <h1>Installation</h1>
-      <p class="lead">vwedjat builds from source with CMake. ggml and the other dependencies are fetched on the first configure.</p>
 
-      <h2>Requirements</h2>
+      <h1>Installation</h1>
+      <p class="lead">Download a release, unpack it and run it. Or build from source with CMake.</p>
+
+      <h2 id="download">Download a release</h2>
+      <p>Each <a href="https://github.com/dotieuthien/vwedjat/releases">release</a> has a package per platform.
+        Everything <code>vwedjat</code> needs is in its folder, next to the binary: nothing is installed system-wide,
+        and deleting the folder removes it.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Your machine</th><th>Package</th><th>Needs</th></tr></thead>
+        <tbody>
+          <tr><td>Mac with Apple silicon (Metal)</td><td><code>vwedjat-macos-arm64.tar.gz</code></td><td>macOS 14 or newer</td></tr>
+          <tr><td>Linux x86-64, CPU</td><td><code>vwedjat-linux-x64.tar.gz</code></td><td>glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later), <code>libgomp1</code></td></tr>
+          <tr><td>Linux x86-64, NVIDIA GPU</td><td><code>vwedjat-linux-x64-cuda12.tar.gz</code><br>and <code>cudart-vwedjat-linux-x64-cuda12.tar.gz</code></td><td>the NVIDIA driver (525 or newer), glibc 2.35, <code>libgomp1</code></td></tr>
+        </tbody>
+      </table></div>
+
+      <h3>Mac</h3>
+      <pre><code class="language-bash">curl -fsSL https://github.com/dotieuthien/vwedjat/releases/latest/download/vwedjat-macos-arm64.tar.gz | tar xz
+cd vwedjat-*-macos-arm64
+./vwedjat devices    # MTL0 (gpu), CPU</code></pre>
+      <p>A package downloaded with a browser is quarantined by macOS; <code>xattr -dr com.apple.quarantine vwedjat-*</code>
+        lets it run (<code>curl</code> does not quarantine).</p>
+
+      <h3>Linux, CPU</h3>
+      <pre><code class="language-bash">curl -fsSL https://github.com/dotieuthien/vwedjat/releases/latest/download/vwedjat-linux-x64.tar.gz | tar xz
+cd vwedjat-*-linux-x64
+./vwedjat devices    # CPU</code></pre>
+      <p>The package holds a CPU backend per processor generation (Haswell, Zen 4, Sapphire Rapids, ...) and loads the
+        fastest one your processor supports when it starts.</p>
+
+      <h3>Linux, NVIDIA GPU</h3>
+      <p>The NVIDIA package comes in two parts that unpack into the same folder: <code>vwedjat</code> itself, and the
+        CUDA 12 runtime (cudart and cuBLAS, about 820 MB). With both, the machine needs only the NVIDIA driver, not the
+        CUDA toolkit.</p>
+      <pre><code class="language-bash">for p in vwedjat cudart-vwedjat; do
+  curl -fsSL https://github.com/dotieuthien/vwedjat/releases/latest/download/$p-linux-x64-cuda12.tar.gz | tar xz
+done
+cd vwedjat-*-linux-x64-cuda12
+./vwedjat devices    # CUDA0 (gpu): NVIDIA GeForce RTX 4090, CPU</code></pre>
       <ul>
-        <li>CMake 3.21 or newer and a C++17 compiler (GCC, Clang or MSVC).</li>
+        <li>The CUDA 12 toolkit already installed: the first package is enough, <code>vwedjat</code> loads the system's
+          runtime. If <code>devices</code> shows no <code>CUDA0</code>, point it there:
+          <code>export LD_LIBRARY_PATH=/usr/local/cuda/lib64</code>.</li>
+        <li>No GPU, or no CUDA runtime found: it runs on the CPU.</li>
+        <li>Built for compute capability 7.5 to 9.0: T4, RTX 20, 30 and 40 series, A100, L4, H100.</li>
+      </ul>
+
+      <h3 id="tested">Tested on</h3>
+      <p>The CUDA package of each release is run on rented GPUs with only the NVIDIA driver installed: the text on the
+        GPU must match the CPU's, word for word, for the offline and the streaming Zipformer, and the server must answer
+        from <code>CUDA0</code>.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>GPU</th><th>Compute capability</th><th>Driver</th><th>Release</th></tr></thead>
+        <tbody>
+          <tr><td>NVIDIA GeForce RTX 4090 24 GB</td><td>8.9</td><td>595.99</td><td>v0.0.1</td></tr>
+          <tr><td>NVIDIA GeForce RTX 3060 12 GB</td><td>8.6</td><td>620.73</td><td>v0.0.1</td></tr>
+        </tbody>
+      </table></div>
+
+      <h3>Check the download</h3>
+      <p><code>SHA256SUMS</code> in the release lists the checksum of every package:</p>
+      <pre><code class="language-bash">curl -fsSLO https://github.com/dotieuthien/vwedjat/releases/latest/download/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing    # on a Mac: shasum -a 256 -c SHA256SUMS --ignore-missing</code></pre>
+
+      <h3>First run</h3>
+      <pre><code class="language-bash">export PATH="$PWD:$PATH"     # or call ./vwedjat from the folder
+vwedjat --version
+vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0</code></pre>
+      <p>Models are downloaded once, to the Hugging Face cache (<code>~/.cache/huggingface/hub</code>). The
+        <a href="../quickstart/">quick start</a> goes on from here.</p>
+
+      <h3>Update or remove</h3>
+      <p>To update, download the new release the same way; to remove vwedjat, delete its folder. Downloaded models
+        stay in <code>~/.cache/huggingface/hub</code> until you delete them.</p>
+
+      <h2 id="build">Build from source</h2>
+      <p>ggml and the other dependencies are fetched on the first configure.</p>
+
+      <h3>Requirements</h3>
+      <ul>
+        <li>CMake 3.24 or newer and a C++17 compiler (GCC, Clang or MSVC).</li>
         <li>For NVIDIA GPUs: the CUDA toolkit.</li>
         <li>For model downloads from Hugging Face: OpenSSL 3.</li>
       </ul>
 
-      <h2>Build</h2>
+      <h3>Build</h3>
       <pre><code class="language-bash">git clone https://github.com/dotieuthien/vwedjat &amp;&amp; cd vwedjat
 cmake --preset cpu-release &amp;&amp; cmake --build --preset cpu-release</code></pre>
       <p>Pick the preset for your device:</p>
@@ -48,18 +124,24 @@ ctest --preset cuda-release</code></pre>
       <p>Binaries go to <code>build/&lt;preset&gt;/bin/</code>. Check which devices the build sees:</p>
       <pre><code class="language-bash">build/cuda-release/bin/vwedjat devices  # CPU, CUDA0, Metal, ...</code></pre>
 
-      <h2>On a rented GPU</h2>
+      <h2 id="rented-gpu">On a rented GPU</h2>
       <p>With <a href="https://vkong.tli-tech.com/docs">VKong</a>, one command rents a GPU, builds vwedjat and runs the
         benchmark or the server:</p>
       <pre><code class="language-bash">cd examples/vkong/bench &amp;&amp; vkong run     # build, test, benchmark on an RTX 4090
 cd examples/vkong/serve &amp;&amp; vkong deploy  # the server at a public URL</code></pre>
 
-      <h2>Troubleshooting</h2>
+      <h2 id="troubleshooting">Troubleshooting</h2>
       <ul>
+        <li><code>error while loading shared libraries: libgomp.so.1</code> (a minimal system or a container):
+          <code>sudo apt-get install libgomp1</code>.</li>
+        <li><code>vwedjat devices</code> shows no <code>CUDA0</code>: check that <code>nvidia-smi</code> sees the GPU,
+          then unpack the <code>cudart-vwedjat</code> package into the same folder, or set
+          <code>LD_LIBRARY_PATH</code> to your CUDA 12 toolkit.</li>
         <li>Configure hangs at <code>Performing Test GGML_MACHINE_SUPPORTS_...</code>: add <code>-DGGML_NATIVE=OFF</code>.</li>
         <li>Offline or behind a proxy: clone ggml once and pass <code>-DVWEDJAT_GGML_SOURCE_DIR=&lt;path&gt;</code>.</li>
         <li>Private Hugging Face repos: set <code>HF_TOKEN</code>.</li>
       </ul>
+
       <nav class="pager" data-docs-pager></nav>
     </article>
     <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>
