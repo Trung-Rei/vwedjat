@@ -83,6 +83,27 @@ static void test_session() {
     CHECK(s->pop_done().size() == 1);
 }
 
+// Sessions: a chunk larger than max_batch_units does not keep streams out of a batch
+static void test_session_ignores_unit_budget() {
+    SchedulerParams p;
+    p.chunk           = 8;
+    p.max_batch_units = 4;
+    auto s = make_scheduler(SchedulerKind::Session, p);
+
+    const RequestId a = s->submit();
+    const RequestId b = s->submit();
+    const RequestId c = s->submit();
+    s->push_input(a, 8);
+    s->push_input(b, 8);
+    s->push_input(c, 8);
+
+    ScheduleBatch batch;
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 3);
+    CHECK(batch.items[0].id == a && batch.items[1].id == b && batch.items[2].id == c);
+    CHECK(batch.items[0].n_units == 8 && batch.n_units() == 24);
+}
+
 // TTS LLM: decode one token each first, then chunked prefill
 static void test_omni() {
     SchedulerParams p;
@@ -246,6 +267,7 @@ static void test_broken_policy() {
 int main() {
     test_simple();
     test_session();
+    test_session_ignores_unit_budget();
     test_omni();
     test_streaming_vocoder();
     test_slots();

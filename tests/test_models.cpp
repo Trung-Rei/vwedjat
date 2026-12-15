@@ -62,6 +62,15 @@ static void check_nemotron(const Model & m) {
     CHECK(config.stages.size() == 1);
     CHECK(config.stages[0].name == "asr" && config.stages[0].scheduler == SchedulerKind::Session);
     CHECK(config.stages[0].params.chunk == 16 * 160); // (1 + 1) * 8 mel frames of 160 samples
+
+    // streams with a chunk each share a batch, up to max_batch_seqs
+    const SchedulerParams & asr = config.stages[0].params;
+    auto s = make_scheduler(SchedulerKind::Session, asr);
+    for (int i = 0; i < asr.max_batch_seqs + 1; ++i) s->push_input(s->submit(), asr.chunk);
+    ScheduleBatch batch;
+    CHECK(s->next_batch(batch));
+    CHECK(int(batch.items.size()) == asr.max_batch_seqs);
+
     PipelineRunner runner(m);                         // every stage gets a model runner
 }
 
