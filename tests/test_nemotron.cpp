@@ -410,7 +410,60 @@ static size_t word_distance(const std::string & a, const std::string & b) {
     return row[y.size()];
 }
 
-// Streams that share encoder batches. The runner is driven directly, so which streams
+// The model's three stages as one runner: what the features stage emits for an item goes
+// to the encoder in the same call, and the encoder's frames to the decoder, so a test
+// fixes which streams share each batch.
+class Chain : public ModelRunner {
+public:
+    explicit Chain(const Model & model) {
+        const PipelineConfig config = model.pipeline_config();
+        CHECK(config.stages.size() == 3);
+        for (const StageConfig & stage : config.stages) runners_.push_back(model.create_model_runner(stage));
+    }
+
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        std::vector<ModelRunnerOutput> out;
+        for (const BatchItem & item : batch.items) out.push_back({item.id, {}, false});
+
+        // the items of `from` that carry data (Prefill) or end their stream (Decode), through `runner`
+        const auto pass = [&](ModelRunner & runner, std::vector<ModelRunnerOutput> from, bool flush) {
+            ScheduleBatch next;
+            std::vector<StagePayload> data;
+            std::vector<size_t> index;
+            for (size_t i = 0; i < from.size(); ++i) {
+                const bool decode = flush && from[i].finished;
+                if (!decode && from[i].data.empty()) continue;
+                next.items.push_back({batch.items[i].id, batch.items[i].slot, decode ? Phase::Decode : Phase::Prefill, 0,
+                                      decode ? 1 : from[i].data.n_units()});
+                data.push_back(decode ? StagePayload{} : std::move(from[i].data));
+                index.push_back(i);
+            }
+            std::vector<ModelRunnerOutput> to;
+            for (const BatchItem & item : batch.items) to.push_back({item.id, {}, false});
+            if (next.items.empty()) return to;
+            std::vector<ModelRunnerOutput> got = runner.run_batch(next, data);
+            CHECK(got.size() == next.items.size());
+            for (size_t k = 0; k < got.size(); ++k) to[index[k]] = std::move(got[k]);
+            return to;
+        };
+
+        const auto mel = runners_[0]->run_batch(batch, inputs);
+        // the encoder flushes in the step its input ends; the decoder gets the flushed frames, then ends
+        const auto enc  = pass(*runners_[1], mel, /*flush =*/ true);
+        const auto text = pass(*runners_[2], enc, /*flush =*/ false);
+        const auto end  = pass(*runners_[2], enc, /*flush =*/ true);
+        for (size_t i = 0; i < out.size(); ++i) {
+            out[i].data.text = text[i].data.text + (enc[i].finished ? end[i].data.text : std::string());
+            out[i].finished  = enc[i].finished;
+        }
+        return out;
+    }
+
+private:
+    std::vector<std::unique_ptr<ModelRunner>> runners_;
+};
+
+// Streams that share encoder batches. The runners are driven directly, so which streams
 // are in which batch is fixed: they start at different steps (first and later chunks in
 // one step, caches filled to different depths), hold different audio and sit in slots
 // that are not adjacent.
@@ -435,6 +488,7 @@ static void test_batches(const char * model_path, const char * wav) {
     const StageConfig stage = model->pipeline_config().stages.at(0);
     const size_t chunk = size_t(stage.params.chunk);
     CHECK(stage.params.max_slots >= 6);
+    const auto make_runner = [&] { return std::make_unique<Chain>(*model); };
 
     struct Stream {
         int                slot;
@@ -458,7 +512,7 @@ static void test_batches(const char * model_path, const char * wav) {
     // every stream with input left is in each step's batch
     // `keep`: the runner to use, with whatever its slots hold, in place of a new one
     const auto run = [&](std::vector<Stream> streams, ModelRunner * keep = nullptr, RequestId first_id = 100) {
-        const auto own = keep ? nullptr : model->create_model_runner(stage);
+        const auto own = keep ? nullptr : make_runner();
         ModelRunner * runner = keep ? keep : own.get();
         size_t largest = 0;
         for (size_t step = 0;; ++step) {
@@ -498,7 +552,7 @@ static void test_batches(const char * model_path, const char * wav) {
 
     // a slot that held another request starts clean: other audio first, on the same runner
     {
-        const auto runner = model->create_model_runner(stage);
+        const auto runner = make_runner();
         std::vector<Stream> before = make();
         for (Stream & st : before) std::reverse(st.pcm.begin(), st.pcm.end());
         run(std::move(before), runner.get(), 100);

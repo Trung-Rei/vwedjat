@@ -1,6 +1,7 @@
 // Nemotron 3.5 ASR Streaming 0.6B: cache-aware FastConformer encoder + RNNT head.
 //
-// Pipeline:  asr [session]  PCM chunk -> Encoder (cache per slot) -> Decoder (RNNT greedy) -> text
+// Pipeline:  features [session] -> encoder [nemotron_frames] -> decoder [session]
+//            PCM chunk -> mel frames -> Encoder (cache per slot) -> Decoder (RNNT greedy) -> text
 //
 // Checkpoints, both in https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b:
 //   - GGUF: nemotron-3.5-asr-streaming-0.6b.q8_0.gguf, tensors named after the NeMo modules
@@ -12,6 +13,7 @@
 
 #include "models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.hpp"
 
+#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/metrics.hpp>
 #include <vwedjat/model.hpp>
 
@@ -263,108 +265,79 @@ void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_p
 namespace {
 
 //
-// stage runner
+// stage runners
 //
+// features -> encoder -> decoder, a thread each: the mel front end and the token search
+// run on a CPU while the encoder's next batch is on the device. item.slot picks a
+// stream's state in each of them.
 
-// Each item is one PCM chunk of one stream; item.slot picks that stream's state.
-// The encoder consumes mel frames in NeMo's cache-aware geometry: a first chunk of
-// first_chunk_mel() frames, then chunk_mel() frames that overlap the previous chunk
-// by pre_encode_cache. Output: the text decoded from the item.
-class AsrModelRunner : public ModelRunner {
+// A stream runs as soon as it has input, at most `chunk` units a step: the front end
+// emits the frames it can, and waiting for a round number of them would delay a live
+// stream by up to a chunk. Once the input is consumed, one Decode item flushes the stream.
+class FramesPolicy : public BatchPolicy {
 public:
-    AsrModelRunner(const Shared & s, const SchedulerParams & params) : s_(s), streams_(size_t(params.max_slots)) {
-        const int max_slots = params.max_slots;
+    explicit FramesPolicy(const SchedulerParams & params) : params_(params) {}
+
+    const char * name() const override { return "nemotron_frames"; }
+    bool decodes() const override { return true; }
+
+    Clock::duration select(const std::vector<const Request *> & candidates, Clock::time_point,
+                           ScheduleBatch & out) override {
+        std::vector<const Request *> ready;
+        for (const Request * r : candidates) {
+            if (r->phase == Phase::Decode || r->n_pending > 0) ready.push_back(r);
+        }
+        // longest wait first; never-run streams have last_step = -1
+        std::stable_sort(ready.begin(), ready.end(), [](const Request * a, const Request * b) {
+            return a->last_step < b->last_step;
+        });
+        for (const Request * r : ready) {
+            if (int(out.items.size()) >= params_.max_batch_seqs) break;
+            if (r->phase == Phase::Decode) {
+                out.items.push_back({r->id, r->slot, Phase::Decode, r->n_past, 1});
+            } else {
+                out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, std::min(params_.chunk, r->n_pending)});
+            }
+        }
+        return {};
+    }
+
+private:
+    const SchedulerParams params_;
+};
+
+// PCM in, mel frames out: only the frames whose window lies on real samples. The first
+// frames see n_fft / 2 zeros in front, as torch.stft(center=True).
+class FeaturesModelRunner : public ModelRunner {
+public:
+    FeaturesModelRunner(const Shared & s, const SchedulerParams & params)
+        : s_(s), streams_(size_t(params.max_slots)) {
         if (!s.device) return; // loaded without weights: run_batch fails
         features_ = std::make_unique<Features>(s);
-        // a runner each: a decoder graph in between would make the encoder build its graph again
-        enc_gr_   = std::make_unique<GraphRunner>(s.device);
-        dec_gr_   = std::make_unique<GraphRunner>(s.device);
-        encoder_  = std::make_unique<Encoder>(s, *enc_gr_, max_slots, params.max_batch_seqs);
-        decoder_  = std::make_unique<Decoder>(s, *dec_gr_, max_slots);
-
-        // TODO: the language from the request ("language" param) once stages see request params
-        const auto it = s.prompt_ids.find("auto");
-        prompt_ = it == s.prompt_ids.end() ? -1 : it->second;
     }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
-        if (!encoder_) throw std::runtime_error("nemotron-3.5-asr-streaming: the model was loaded without weights");
-
-        const size_t n = batch.items.size();
-        std::vector<std::vector<int32_t>> tokens(n);
-        std::vector<Stream *> streams(n);
-        for (size_t i = 0; i < n; ++i) {
+        if (!features_) throw std::runtime_error("nemotron-3.5-asr-streaming: the model was loaded without weights");
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < batch.items.size(); ++i) {
             const BatchItem & item = batch.items[i];
             Stream & st = streams_.at(size_t(item.slot));
-            if (slots_.is_new(item.slot, item.id)) {
-                st = Stream{};
-                encoder_->reset_slot(item.slot);
-                decoder_->reset_slot(item.slot);
-            }
-            streams[i] = &st;
-            if (item.phase == Phase::Decode) { // input closed and consumed
-                pad_end(st);
-            } else {
-                feed(st, inputs[i].pcm);
-            }
-        }
-
-        // One encoder graph, then one decoding pass, per round for the streams whose next
-        // chunk has the same number of mel frames: first chunks together, later chunks
-        // together.
-        for (;;) {
-            bool ran = false;
-            for (const int64_t frames : {s_.p.first_chunk_mel(), s_.p.chunk_mel()}) {
-                group_.clear();
-                items_.clear();
-                for (size_t i = 0; i < n; ++i) {
-                    const Stream & st = *streams[i];
-                    if (next_chunk(st) != frames || int64_t(st.mel.size() / s_.p.n_mels) < frames) continue;
-                    group_.push_back({batch.items[i].slot, st.mel.data(), st.cache_filled, prompt_});
-                    items_.push_back(i);
-                }
-                if (group_.empty()) continue;
-                encoder_->forward(group_, int(frames), enc_);
-                const int    T    = int(s_.p.chunk_enc());
-                const size_t step = size_t(T) * s_.p.joint_dim;
-                frames_.clear();
-                for (size_t g = 0; g < items_.size(); ++g) frames_.push_back({group_[g].slot, enc_.data() + g * step});
-                const auto shown = decoder_->greedy(frames_, T);
-                for (size_t g = 0; g < items_.size(); ++g) {
-                    const size_t i = items_[g];
-                    tokens[i].insert(tokens[i].end(), shown[g].begin(), shown[g].end());
-                    advance(*streams[i]);
-                }
-                ran = true;
-            }
-            if (!ran) break;
-        }
-
-        std::vector<ModelRunnerOutput> out;
-        for (size_t i = 0; i < n; ++i) {
-            const BatchItem & item = batch.items[i];
-            StagePayload text;
-            text.text = decoder_->detokenize(item.slot, tokens[i]);
-            out.push_back({item.id, std::move(text), item.phase == Phase::Decode});
+            if (slots_.is_new(item.slot, item.id)) st = Stream{};
+            StagePayload mel;
+            if (item.phase == Phase::Prefill) feed(st, inputs[i].pcm, mel.features);
+            out.push_back({item.id, std::move(mel), item.phase == Phase::Decode});
         }
         return out;
     }
 
 private:
     struct Stream {
-        std::vector<float> audio;            // samples the front end still needs
-        int64_t            audio_base = 0;   // stream index of audio[0]
-        int64_t            n_mel = 0;        // mel frames produced so far
-        std::vector<float> mel;              // mel frames not consumed yet, n_mels each
-        bool               first = true;     // the next chunk is the stream's first
-        int                cache_filled = 0; // encoder frames in the attention cache
+        std::vector<float> audio;          // samples the front end still needs
+        int64_t            audio_base = 0; // stream index of audio[0]
+        int64_t            n_mel = 0;      // mel frames produced so far
     };
 
-    int64_t next_chunk(const Stream & st) const { return st.first ? s_.p.first_chunk_mel() : s_.p.chunk_mel(); }
-
-    // New mel frames: only those whose window lies on real samples. The first
-    // frames see n_fft / 2 zeros in front, as torch.stft(center=True).
-    void feed(Stream & st, const std::vector<float> & pcm) {
+    void feed(Stream & st, const std::vector<float> & pcm, std::vector<float> & mel) {
         const Params & p = s_.p;
         const int64_t half = p.n_fft / 2, hop = p.hop_length;
         st.audio.insert(st.audio.end(), pcm.begin(), pcm.end());
@@ -385,7 +358,7 @@ private:
             const int64_t skip = st.n_mel - first_frame;
             const int64_t take = std::min<int64_t>(int64_t(frames.size() / p.n_mels) - skip, i_max - st.n_mel);
             if (take > 0) {
-                st.mel.insert(st.mel.end(), frames.begin() + skip * p.n_mels, frames.begin() + (skip + take) * p.n_mels);
+                mel.insert(mel.end(), frames.begin() + skip * p.n_mels, frames.begin() + (skip + take) * p.n_mels);
                 st.n_mel += take;
             }
         }
@@ -397,6 +370,86 @@ private:
             st.audio_base = keep;
         }
     }
+
+    const Shared &            s_;
+    std::unique_ptr<Features> features_;
+    SlotRequests              slots_;
+    std::vector<Stream>       streams_;
+};
+
+// Mel frames in, joint-projected encoder frames out. The encoder consumes mel frames in
+// NeMo's cache-aware geometry: a first chunk of first_chunk_mel() frames, then
+// chunk_mel() frames that overlap the previous chunk by pre_encode_cache.
+class EncoderModelRunner : public ModelRunner {
+public:
+    EncoderModelRunner(const Shared & s, const SchedulerParams & params) : s_(s), streams_(size_t(params.max_slots)) {
+        if (!s.device) return; // loaded without weights: run_batch fails
+        gr_      = std::make_unique<GraphRunner>(s.device);
+        encoder_ = std::make_unique<Encoder>(s, *gr_, params.max_slots, params.max_batch_seqs);
+
+        // TODO: the language from the request ("language" param) once stages see request params
+        const auto it = s.prompt_ids.find("auto");
+        prompt_ = it == s.prompt_ids.end() ? -1 : it->second;
+    }
+
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        if (!encoder_) throw std::runtime_error("nemotron-3.5-asr-streaming: the model was loaded without weights");
+
+        const size_t n = batch.items.size();
+        std::vector<Stream *> streams(n);
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < n; ++i) {
+            const BatchItem & item = batch.items[i];
+            Stream & st = streams_.at(size_t(item.slot));
+            if (slots_.is_new(item.slot, item.id)) {
+                st = Stream{};
+                encoder_->reset_slot(item.slot);
+            }
+            streams[i] = &st;
+            if (item.phase == Phase::Decode) { // input closed and consumed
+                pad_end(st);
+            } else {
+                st.mel.insert(st.mel.end(), inputs[i].features.begin(), inputs[i].features.end());
+            }
+            out.push_back({item.id, {}, item.phase == Phase::Decode});
+        }
+
+        // One encoder graph per round for the streams whose next chunk has the same
+        // number of mel frames: first chunks together, later chunks together.
+        const size_t step = size_t(s_.p.chunk_enc()) * s_.p.joint_dim;
+        for (;;) {
+            bool ran = false;
+            for (const int64_t frames : {s_.p.first_chunk_mel(), s_.p.chunk_mel()}) {
+                group_.clear();
+                items_.clear();
+                for (size_t i = 0; i < n; ++i) {
+                    const Stream & st = *streams[i];
+                    if (next_chunk(st) != frames || int64_t(st.mel.size() / s_.p.n_mels) < frames) continue;
+                    group_.push_back({batch.items[i].slot, st.mel.data(), st.cache_filled, prompt_});
+                    items_.push_back(i);
+                }
+                if (group_.empty()) continue;
+                encoder_->forward(group_, int(frames), enc_);
+                for (size_t g = 0; g < items_.size(); ++g) {
+                    std::vector<float> & dst = out[items_[g]].data.features;
+                    dst.insert(dst.end(), enc_.begin() + std::ptrdiff_t(g * step), enc_.begin() + std::ptrdiff_t((g + 1) * step));
+                    advance(*streams[items_[g]]);
+                }
+                ran = true;
+            }
+            if (!ran) break;
+        }
+        return out;
+    }
+
+private:
+    struct Stream {
+        std::vector<float> mel;              // mel frames not consumed yet, n_mels each
+        bool               first = true;     // the next chunk is the stream's first
+        int                cache_filled = 0; // encoder frames in the attention cache
+    };
+
+    int64_t next_chunk(const Stream & st) const { return st.first ? s_.p.first_chunk_mel() : s_.p.chunk_mel(); }
 
     // the stream moves past the chunk the encoder consumed
     void advance(Stream & st) {
@@ -427,17 +480,75 @@ private:
     }
 
     const Shared &               s_;
-    std::unique_ptr<Features>    features_;
     SlotRequests                 slots_;
-    std::unique_ptr<GraphRunner> enc_gr_, dec_gr_;
+    std::unique_ptr<GraphRunner> gr_;
     std::unique_ptr<Encoder>     encoder_;
-    std::unique_ptr<Decoder>     decoder_;
     std::vector<Stream>          streams_;
-    std::vector<EncoderInput>    group_;  // the encoder batch being built
-    std::vector<size_t>          items_;  // its batch items
-    std::vector<float>           enc_;    // its encoder output
-    std::vector<DecoderInput>    frames_; // the same items for the decoder
+    std::vector<EncoderInput>    group_; // the encoder batch being built
+    std::vector<size_t>          items_; // its batch items
+    std::vector<float>           enc_;   // its encoder output
     int                          prompt_ = -1;
+};
+
+// Encoder frames in, text out: chunk_enc() frames of every stream per decoding pass.
+class DecoderModelRunner : public ModelRunner {
+public:
+    DecoderModelRunner(const Shared & s, const SchedulerParams & params) : s_(s) {
+        if (!s.device) return; // loaded without weights: run_batch fails
+        // one thread: the graphs are a few small products, and a second full pool would
+        // take the CPUs from the encoder's while both stages run
+        gr_      = std::make_unique<GraphRunner>(s.device, 1);
+        decoder_ = std::make_unique<Decoder>(s, *gr_, params.max_slots);
+    }
+
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        if (!decoder_) throw std::runtime_error("nemotron-3.5-asr-streaming: the model was loaded without weights");
+
+        const size_t n    = batch.items.size();
+        const int    T    = int(s_.p.chunk_enc());
+        const size_t step = size_t(T) * s_.p.joint_dim;
+        std::vector<std::vector<int32_t>> tokens(n);
+        size_t rounds = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const BatchItem & item = batch.items[i];
+            if (slots_.is_new(item.slot, item.id)) decoder_->reset_slot(item.slot);
+            if (inputs[i].features.size() % step != 0) {
+                throw std::logic_error("nemotron-3.5-asr-streaming: the decoder got " + std::to_string(inputs[i].features.size()) +
+                                       " floats, not whole chunks of " + std::to_string(step));
+            }
+            rounds = std::max(rounds, inputs[i].features.size() / step);
+        }
+        for (size_t r = 0; r < rounds; ++r) {
+            frames_.clear();
+            items_.clear();
+            for (size_t i = 0; i < n; ++i) {
+                if (inputs[i].features.size() / step <= r) continue;
+                frames_.push_back({batch.items[i].slot, inputs[i].features.data() + r * step});
+                items_.push_back(i);
+            }
+            const auto shown = decoder_->greedy(frames_, T);
+            for (size_t g = 0; g < items_.size(); ++g) {
+                tokens[items_[g]].insert(tokens[items_[g]].end(), shown[g].begin(), shown[g].end());
+            }
+        }
+
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < n; ++i) {
+            const BatchItem & item = batch.items[i];
+            StagePayload text;
+            text.text = decoder_->detokenize(item.slot, tokens[i]);
+            out.push_back({item.id, std::move(text), item.phase == Phase::Decode});
+        }
+        return out;
+    }
+
+private:
+    const Shared &               s_;
+    SlotRequests                 slots_;
+    std::unique_ptr<GraphRunner> gr_;
+    std::unique_ptr<Decoder>     decoder_;
+    std::vector<DecoderInput>    frames_; // the decoding pass being built
+    std::vector<size_t>          items_;  // its batch items
 };
 
 //
@@ -471,15 +582,27 @@ public:
     }
 
     PipelineConfig pipeline_config() const override {
-        SchedulerParams asr; // units: PCM samples in, text bytes out
-        asr.chunk     = s_.p.chunk_samples(); // the runner regroups samples into the encoder's mel chunks
+        const Params & p = s_.p;
+        SchedulerParams features, encoder, decoder; // units: PCM samples, floats of mel frames, floats of encoder frames
+        features.chunk = p.chunk_samples();
+        encoder.chunk  = p.chunk_frames() * p.n_mels;  // the runner regroups frames into the encoder's chunks
+        decoder.chunk  = p.chunk_enc() * p.joint_dim;
         return {{
-            {"asr", SchedulerKind::Session, asr, ""},
+            {"features", SchedulerKind::Session, features, "encoder"},
+            {"encoder",  SchedulerKind::Session, encoder,  "decoder"},
+            {"decoder",  SchedulerKind::Session, decoder,  ""},
         }};
     }
 
+    std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig & stage) const override {
+        if (stage.name == "encoder") return std::make_unique<FramesPolicy>(stage.params);
+        return nullptr;
+    }
+
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
-        if (stage.name == "asr") return std::make_unique<AsrModelRunner>(s_, stage.params);
+        if (stage.name == "features") return std::make_unique<FeaturesModelRunner>(s_, stage.params);
+        if (stage.name == "encoder")  return std::make_unique<EncoderModelRunner>(s_, stage.params);
+        if (stage.name == "decoder")  return std::make_unique<DecoderModelRunner>(s_, stage.params);
         throw std::invalid_argument("nemotron-3.5-asr-streaming has no stage " + stage.name);
     }
 

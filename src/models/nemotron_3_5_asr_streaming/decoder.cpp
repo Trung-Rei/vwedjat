@@ -126,44 +126,53 @@ void Decoder::predict(const std::vector<Slot *> & slots) {
     const DecoderWeights & w = s_.dec;
     const int64_t H = p.pred_hidden, B = int64_t(slots.size()), n_state = 2 * H * p.pred_layers;
 
-    // The batch changes from step to step: a key per size, so that a size keeps its CUDA graph
-    ggml_context * ctx = gr_.begin(kPredictorKey + uint64_t(B), 64 + 32 * size_t(p.pred_layers));
-    ggml_tensor * tok   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
-    ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_state, B);
-    ggml_set_input(tok);
-    ggml_set_input(state);
-
+    // The batch changes from step to step: a graph per size, built and allocated once
+    const uint64_t key = kPredictorKey + uint64_t(B);
     const size_t es = sizeof(float);
-    // H rows of each column, from row `first`
-    auto rows = [&](ggml_tensor * t, int64_t first) {
-        return ggml_cont(ctx, ggml_view_2d(ctx, t, H, B, t->nb[1], size_t(first) * es));
-    };
-    ggml_tensor * x = ggml_get_rows(ctx, w.embed, tok); // [pred_embd, B]
-    std::vector<ggml_tensor *> outs;
-    for (uint32_t l = 0; l < p.pred_layers; ++l) {
-        ggml_tensor * h_prev = rows(state, int64_t(2 * l) * H);
-        ggml_tensor * c_prev = rows(state, int64_t(2 * l + 1) * H);
-        ggml_tensor * ih = ggml_add(ctx, ggml_mul_mat(ctx, w.lstm[l].w_ih, x), w.lstm[l].b_ih);
-        ggml_tensor * hh = ggml_add(ctx, ggml_mul_mat(ctx, w.lstm[l].w_hh, h_prev), w.lstm[l].b_hh);
-        ggml_tensor * gates = ggml_add(ctx, ih, hh); // [4H, B]: i, f, g, o
-        ggml_tensor * ig = ggml_sigmoid(ctx, rows(gates, 0));
-        ggml_tensor * fg = ggml_sigmoid(ctx, rows(gates, H));
-        ggml_tensor * gg = ggml_tanh(ctx, rows(gates, 2 * H));
-        ggml_tensor * og = ggml_sigmoid(ctx, rows(gates, 3 * H));
-        ggml_tensor * c  = ggml_add(ctx, ggml_mul(ctx, fg, c_prev), ggml_mul(ctx, ig, gg));
-        ggml_tensor * h  = ggml_mul(ctx, og, ggml_tanh(ctx, c));
-        ggml_set_output(h);
-        ggml_set_output(c);
-        outs.push_back(h);
-        outs.push_back(c);
-        x = h;
-    }
-    ggml_tensor * pred = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_pred_w, x), w.joint_pred_b); // [joint_dim, B]
-    ggml_set_output(pred);
+    PredictorGraph & graph = predictor_graphs_[B];
+    if (!graph.gf || graph.generation != gr_.generation(key)) {
+        ggml_context * ctx = gr_.begin(key, 64 + 32 * size_t(p.pred_layers));
+        ggml_tensor * tok   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
+        ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_state, B);
+        ggml_set_input(tok);
+        ggml_set_input(state);
 
-    ggml_cgraph * gf = gr_.graph(pred);
-    for (ggml_tensor * t : outs) ggml_build_forward_expand(gf, t);
-    gr_.alloc(gf);
+        // H rows of each column, from row `first`
+        auto rows = [&](ggml_tensor * t, int64_t first) {
+            return ggml_cont(ctx, ggml_view_2d(ctx, t, H, B, t->nb[1], size_t(first) * es));
+        };
+        ggml_tensor * x = ggml_get_rows(ctx, w.embed, tok); // [pred_embd, B]
+        std::vector<ggml_tensor *> outs;
+        for (uint32_t l = 0; l < p.pred_layers; ++l) {
+            ggml_tensor * h_prev = rows(state, int64_t(2 * l) * H);
+            ggml_tensor * c_prev = rows(state, int64_t(2 * l + 1) * H);
+            ggml_tensor * ih = ggml_add(ctx, ggml_mul_mat(ctx, w.lstm[l].w_ih, x), w.lstm[l].b_ih);
+            ggml_tensor * hh = ggml_add(ctx, ggml_mul_mat(ctx, w.lstm[l].w_hh, h_prev), w.lstm[l].b_hh);
+            ggml_tensor * gates = ggml_add(ctx, ih, hh); // [4H, B]: i, f, g, o
+            ggml_tensor * ig = ggml_sigmoid(ctx, rows(gates, 0));
+            ggml_tensor * fg = ggml_sigmoid(ctx, rows(gates, H));
+            ggml_tensor * gg = ggml_tanh(ctx, rows(gates, 2 * H));
+            ggml_tensor * og = ggml_sigmoid(ctx, rows(gates, 3 * H));
+            ggml_tensor * c  = ggml_add(ctx, ggml_mul(ctx, fg, c_prev), ggml_mul(ctx, ig, gg));
+            ggml_tensor * h  = ggml_mul(ctx, og, ggml_tanh(ctx, c));
+            ggml_set_output(h);
+            ggml_set_output(c);
+            outs.push_back(h);
+            outs.push_back(c);
+            x = h;
+        }
+        ggml_tensor * pred = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_pred_w, x), w.joint_pred_b); // [joint_dim, B]
+        ggml_set_output(pred);
+
+        ggml_cgraph * gf = gr_.graph(pred);
+        for (ggml_tensor * t : outs) ggml_build_forward_expand(gf, t);
+        gr_.alloc(gf);
+        graph = {gr_.generation(key), gf, tok, state, pred, outs};
+    }
+    ggml_cgraph * gf = graph.gf;
+    ggml_tensor * tok = graph.tok, * state = graph.state, * pred = graph.pred;
+    const std::vector<ggml_tensor *> & outs = graph.outs;
+
     std::vector<int32_t> toks(static_cast<size_t>(B));
     for (int64_t b = 0; b < B; ++b) {
         const Slot & st = *slots[size_t(b)];
@@ -194,18 +203,24 @@ void Decoder::joint_argmax(const float * enc, const float * pred, int n, int32_t
     const Params & p = s_.p;
     const DecoderWeights & w = s_.dec;
 
-    ggml_context * ctx = gr_.begin(kJointKey + uint64_t(n), 64);
-    ggml_tensor * e = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, n);
-    ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, n);
-    ggml_set_input(e);
-    ggml_set_input(g);
-    ggml_tensor * act    = ggml_relu(ctx, ggml_add(ctx, e, g));
-    ggml_tensor * logits = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_out_w, act), w.joint_out_b); // [vocab, n]
-    ggml_tensor * best   = ggml_argmax(ctx, logits);
-    ggml_set_output(best);
-
-    ggml_cgraph * gf = gr_.graph(best);
-    gr_.alloc(gf);
+    const uint64_t key = kJointKey + uint64_t(n);
+    JointGraph & graph = joint_graphs_[n];
+    if (!graph.gf || graph.generation != gr_.generation(key)) {
+        ggml_context * ctx = gr_.begin(key, 64);
+        ggml_tensor * e = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, n);
+        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, n);
+        ggml_set_input(e);
+        ggml_set_input(g);
+        ggml_tensor * act    = ggml_relu(ctx, ggml_add(ctx, e, g));
+        ggml_tensor * logits = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_out_w, act), w.joint_out_b); // [vocab, n]
+        ggml_tensor * best   = ggml_argmax(ctx, logits);
+        ggml_set_output(best);
+        ggml_cgraph * gf = gr_.graph(best);
+        gr_.alloc(gf);
+        graph = {gr_.generation(key), gf, e, g, best};
+    }
+    ggml_cgraph * gf = graph.gf;
+    ggml_tensor * e = graph.e, * g = graph.g, * best = graph.best;
     ggml_backend_tensor_set(e, enc, 0, ggml_nbytes(e));
     ggml_backend_tensor_set(g, pred, 0, ggml_nbytes(g));
     gr_.compute(gf);

@@ -37,7 +37,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 ## Conventions
 
 - Runtime concepts use sglang-omni's names (`Coordinator`, `Stage`, `ModelRunner`,
-  `StagePayload`, `Scheduler`, `BatchPolicy`). Stage names match the sglang-omni model.
+  `StagePayload`, `Scheduler`, `BatchPolicy`). Stage names match the sglang-omni model,
+  unless a model is split into more stages than there (Nemotron: `features`, `encoder`, `decoder`).
 - C++17; no warnings under `-Wall -Wextra -Wpedantic` (GCC, Clang), and it must also
   build with MSVC (CI covers Windows).
 - Errors: `std::runtime_error` for bad input and checkpoints, `std::logic_error` for code

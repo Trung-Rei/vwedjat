@@ -87,10 +87,12 @@ None of the defaults waits: a batch runs as soon as something is ready.
 
 | Model | Pipeline | Network files |
 |---|---|---|
-| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `asr` [session] | `encoder.cpp`, `decoder.cpp` |
+| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [nemotron_frames] → `decoder` [session] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
-The stage names are the same as in sglang-omni's `nemotron3_5_asr` and `fun_cosyvoice3`.
+CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
+Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
+the CPU work of the first and the last does not hold back the encoder's thread.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -203,8 +205,9 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
      - `matches()`;
      - one `ModelRunner` per stage. It runs its graphs with a `GraphRunner` (`core/graph.hpp`).
        A runner that repeats a few graph shapes gives each a key in `begin(key, max_nodes)`:
-       a key keeps its own graph memory, which a CUDA graph needs to be replayed, and a
-       graph can be computed again without building it while `generation()` is unchanged;
+       a key keeps its own graph memory, which a CUDA graph needs to be replayed, and its
+       graph stays allocated: while `generation(key)` is unchanged it is computed again
+       without building it. The memory adds up over the keys (`bytes()`, `release()`);
      - the `Model` class, whose `pipeline_config()` lists the stages and their default batch policies and
        whose `create_model_runner()` builds the runners. An ASR model that takes whole utterances enables
        `audio_chunking` (and sets its limits), so the server splits long uploads instead of running

@@ -196,12 +196,15 @@ private:
     GraphRunner &         gr_;
     int                   max_slots_;
     int                   max_batch_;          // items in one forward()
-    struct Graph {                             // the graph of the last call
+    struct Graph {                             // the allocated graph of a shape
         uint64_t      key        = 0;
-        uint64_t      generation = 0;          // the runner's when it was allocated
+        uint64_t      generation = 0;          // the runner's, for the key, when it was allocated
+        uint64_t      used       = 0;          // the call that last ran it
         ggml_cgraph * gf         = nullptr;
         ggml_tensor * mel_in = nullptr, * mask = nullptr, * slots = nullptr, * onehot = nullptr, * proj = nullptr;
-    } graph_;
+    };
+    std::map<uint64_t, Graph> graphs_;
+    uint64_t                  calls_ = 0;
     ggml_context *        ctx_ = nullptr;      // state tensors
     ggml_backend_buffer_t buf_ = nullptr;      // on the weights' device
     struct LayerState {
@@ -250,9 +253,23 @@ private:
     void joint_argmax(const float * enc, const float * pred, int n, int32_t * ids);
     bool show(Slot & st, int32_t token) const;
 
+    struct PredictorGraph {
+        uint64_t                   generation = 0;
+        ggml_cgraph *              gf = nullptr;
+        ggml_tensor *              tok = nullptr, * state = nullptr, * pred = nullptr;
+        std::vector<ggml_tensor *> outs;
+    };
+    struct JointGraph {
+        uint64_t      generation = 0;
+        ggml_cgraph * gf = nullptr;
+        ggml_tensor * e = nullptr, * g = nullptr, * best = nullptr;
+    };
+
     const Shared &    s_;
     GraphRunner &     gr_;
     std::vector<Slot> slots_;
+    std::map<int64_t, PredictorGraph> predictor_graphs_; // by batch size
+    std::map<int, JointGraph>         joint_graphs_;     // by number of frames
 };
 
 } // namespace nemotron_3_5_asr_streaming

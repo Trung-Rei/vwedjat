@@ -1,4 +1,4 @@
-// GraphRunner: graph memory per key, and computing an allocated graph again.
+// GraphRunner: a graph per key, each allocated until its key is begun again or released.
 
 #include <vwedjat/model.hpp>
 
@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <vector>
 
 using namespace vwedjat;
@@ -47,24 +48,43 @@ int main() {
     init_backends(); // a build with loadable backends has no device before this
     GraphRunner gr(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), 1);
 
-    // an allocated graph computes again on new inputs, until the next begin()
+    // an allocated graph computes again on new inputs
     const Square a = build(gr, 1, 3);
-    const uint64_t generation = gr.generation();
+    const uint64_t generation = gr.generation(1);
     CHECK(run(gr, a, {1, 2, 3}) == (std::vector<float>{1, 4, 9}));
     CHECK(run(gr, a, {4, 5, 6}) == (std::vector<float>{16, 25, 36}));
-    CHECK(gr.generation() == generation);
 
-    // another key: other memory, and the first graph is no longer allocated
+    // another key: other memory, and the first graph is still allocated
     const Square b = build(gr, 2, 2);
-    CHECK(gr.generation() != generation);
     CHECK(b.x != a.x);
     CHECK(run(gr, b, {3, 4}) == (std::vector<float>{9, 16}));
+    CHECK(gr.generation(1) == generation);
+    CHECK(run(gr, a, {7, 8, 9}) == (std::vector<float>{49, 64, 81}));
+    CHECK(run(gr, b, {5, 6}) == (std::vector<float>{25, 36}));
+    CHECK(gr.bytes(1) > 0 && gr.bytes(2) > 0 && gr.bytes(3) == 0);
 
-    // the same key again: the same addresses, whatever ran in between
+    // the same key again: the same addresses, whatever ran in between, and a new generation
     const ggml_tensor * x1 = a.x, * y1 = a.y;
     const Square c = build(gr, 1, 3);
+    CHECK(gr.generation(1) != generation);
     CHECK(c.x == x1 && c.y == y1);
     CHECK(run(gr, c, {2, 2, 2}) == (std::vector<float>{4, 4, 4}));
+
+    // a released key holds nothing, its graph is gone, and it builds again at the same addresses
+    const uint64_t before = gr.generation(1);
+    gr.release(1);
+    CHECK(gr.bytes(1) == 0 && gr.generation(1) != before);
+    bool refused = false;
+    try {
+        gr.compute(c.gf);
+    } catch (const std::logic_error &) {
+        refused = true;
+    }
+    CHECK(refused);
+    CHECK(run(gr, b, {1, 2}) == (std::vector<float>{1, 4}));
+    const Square d = build(gr, 1, 3);
+    CHECK(d.x == x1);
+    CHECK(run(gr, d, {3, 3, 3}) == (std::vector<float>{9, 9, 9}));
 
     std::printf("test_graph: ok\n");
     return 0;

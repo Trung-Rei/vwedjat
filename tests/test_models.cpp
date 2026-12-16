@@ -6,6 +6,7 @@
 
 #include <gguf.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -50,6 +51,7 @@ static std::string write_nemotron_gguf(const fs::path & dir) {
     gguf_set_val_bool(g, "asr.encoder.cache_supported", true);
     gguf_set_val_u32 (g, "asr.encoder.train_right_ctx", 1);
     gguf_set_val_u32 (g, "asr.rnnt.vocab_size", 1024);
+    gguf_set_val_u32 (g, "asr.rnnt.joint_dim", 640);
     const std::string path = (dir / "nemotron.gguf").string();
     CHECK(gguf_write_to_file(g, path.c_str(), true));
     gguf_free(g);
@@ -61,18 +63,47 @@ static void check_nemotron(const Model & m) {
     CHECK(m.task() == Task::ASR);
     CHECK(m.sample_rate() == 16000);
     const PipelineConfig config = m.pipeline_config();
-    CHECK(config.stages.size() == 1);
-    CHECK(config.stages[0].name == "asr" && config.stages[0].scheduler == SchedulerKind::Session);
+    CHECK(config.stages.size() == 3);
+    CHECK(config.stages[0].name == "features" && config.stages[0].next == "encoder");
+    CHECK(config.stages[1].name == "encoder"  && config.stages[1].next == "decoder");
+    CHECK(config.stages[2].name == "decoder"  && config.stages[2].next.empty());
     CHECK(config.stages[0].params.chunk == 16 * 160); // (1 + 1) * 8 mel frames of 160 samples
+    CHECK(std::string(stage_batch_policy(m, config.stages[0])->name()) == "session");
+    CHECK(std::string(stage_batch_policy(m, config.stages[2])->name()) == "session");
 
-    // streams with a chunk each share a batch, up to max_batch_seqs
-    const SchedulerParams & asr = config.stages[0].params;
-    auto s = make_scheduler(SchedulerKind::Session, asr);
-    for (int i = 0; i < asr.max_batch_seqs + 1; ++i) s->push_input(s->submit(), asr.chunk);
+    // the encoder runs a stream on the frames it has: the front end's first chunk is a
+    // frame short of 16, and waiting for it would delay a live stream by a chunk
+    const SchedulerParams & enc = config.stages[1].params;
+    Scheduler s(enc, stage_batch_policy(m, config.stages[1]));
+    CHECK(std::string(s.policy().name()) == "nemotron_frames");
+    const int64_t frame = enc.chunk / 16;
+    std::vector<RequestId> ids;
+    for (int i = 0; i < enc.max_batch_seqs + 1; ++i) {
+        ids.push_back(s.submit());
+        s.push_input(ids.back(), 15 * frame);
+    }
     ScheduleBatch batch;
-    CHECK(s->next_batch(batch));
-    CHECK(int(batch.items.size()) == asr.max_batch_seqs);
-    CHECK(asr.max_slots == SchedulerParams{}.max_slots); // the engine's limit: nothing in the model needs another
+    CHECK(s.next_batch(batch));
+    CHECK(int(batch.items.size()) == enc.max_batch_seqs); // streams share a batch, up to max_batch_seqs
+    CHECK(batch.items[0].n_units == 15 * frame);
+    s.commit(batch);
+    // at most a chunk a step, then one Decode item to flush the stream
+    s.push_input(ids[0], 20 * frame, /*close =*/ true);
+    for (const int64_t units : {16 * frame, 4 * frame}) {
+        for (;;) {
+            CHECK(s.next_batch(batch));
+            const auto it = std::find_if(batch.items.begin(), batch.items.end(), [&](const BatchItem & b) { return b.id == ids[0]; });
+            const bool found = it != batch.items.end();
+            if (found) CHECK(it->phase == Phase::Prefill && it->n_units == units);
+            s.commit(batch);
+            if (found) break;
+        }
+    }
+    CHECK(s.next_batch(batch));
+    CHECK(batch.items.size() == 1 && batch.items[0].id == ids[0] && batch.items[0].phase == Phase::Decode);
+    for (const StageConfig & stage : config.stages) {
+        CHECK(stage.params.max_slots == SchedulerParams{}.max_slots); // the engine's limit: nothing in the model needs another
+    }
 
     PipelineRunner runner(m);                         // every stage gets a model runner
 }
@@ -89,7 +120,7 @@ int main(int argc, char ** argv) {
 
     // Nemotron, safetensors with transformers' config.json and processor_config.json
     const std::string nemotron_st = write_safetensors_dir(dir / "nemotron_st", R"({
-        "model_type": "nemotron3_5_asr", "vocab_size": 1024,
+        "model_type": "nemotron3_5_asr", "vocab_size": 1024, "decoder_hidden_size": 640,
         "encoder_config": {"model_type": "nemotron_asr_streaming_encoder", "num_hidden_layers": 24,
                            "hidden_size": 1024, "subsampling_factor": 8, "sliding_window": 71,
                            "default_num_lookahead_tokens": 1}

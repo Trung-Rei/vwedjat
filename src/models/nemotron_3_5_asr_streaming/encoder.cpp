@@ -144,6 +144,10 @@ ggml_tensor * conv2d(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_
 // GraphRunner key of the one-time graph; the chunk graphs take the keys after it
 constexpr uint64_t kPrecomputeKey = 0;
 
+// Memory the chunk graphs may hold together: about 14 MiB per batch item of a shape
+// (measured on Metal with float32 weights), so the shapes a loaded server keeps using fit.
+constexpr size_t kGraphBytes = size_t(4) << 30;
+
 Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batch)
     : s_(s), gr_(gr), max_slots_(max_slots), max_batch_(std::min(max_batch, max_slots)) {
     const Params & p = s.p;
@@ -204,6 +208,7 @@ void Encoder::precompute() {
     }
     gr_.alloc(gf);
     gr_.compute(gf);
+    gr_.release(kPrecomputeKey); // run once
 }
 
 void Encoder::reset_slot(int slot) {
@@ -368,7 +373,20 @@ void Encoder::build(int64_t B, int n_frames, bool fuse, uint64_t key) {
     ggml_cgraph * gf = gr_.graph(proj);
     for (ggml_tensor * t : stores) ggml_build_forward_expand(gf, t);
     gr_.alloc(gf);
-    graph_ = {key, gr_.generation(), gf, mel_in, mask, slots, onehot, proj};
+    graphs_[key] = {key, gr_.generation(key), ++calls_, gf, mel_in, mask, slots, onehot, proj};
+
+    // every shape keeps its memory: give back that of the shapes used longest ago
+    for (;;) {
+        size_t total = 0;
+        auto oldest = graphs_.end();
+        for (auto it = graphs_.begin(); it != graphs_.end(); ++it) {
+            total += gr_.bytes(it->first);
+            if (it->first != key && (oldest == graphs_.end() || it->second.used < oldest->second.used)) oldest = it;
+        }
+        if (total <= kGraphBytes || oldest == graphs_.end()) break;
+        gr_.release(oldest->first);
+        graphs_.erase(oldest);
+    }
 }
 
 void Encoder::forward(const std::vector<EncoderInput> & items, int n_frames, std::vector<float> & out) {
@@ -409,12 +427,17 @@ void Encoder::forward(const std::vector<EncoderInput> & items, int n_frames, std
         }
     }
 
-    // one graph per shape; the same shape twice in a row runs the graph it still has
+    // one graph per shape, built and allocated once
     const uint64_t key = kPrecomputeKey + 1 + ((uint64_t(B) * 2 + (first ? 1 : 0)) * 2 + (fuse ? 1 : 0));
-    if (graph_.key != key || graph_.generation != gr_.generation()) build(B, n_frames, fuse, key);
-    ggml_cgraph * gf     = graph_.gf;
-    ggml_tensor * mel_in = graph_.mel_in, * mask = graph_.mask, * slots = graph_.slots;
-    ggml_tensor * onehot = graph_.onehot, * proj = graph_.proj;
+    {
+        const auto it = graphs_.find(key);
+        if (it == graphs_.end() || it->second.generation != gr_.generation(key)) build(B, n_frames, fuse, key);
+    }
+    Graph & graph = graphs_.at(key);
+    graph.used    = ++calls_;
+    ggml_cgraph * gf     = graph.gf;
+    ggml_tensor * mel_in = graph.mel_in, * mask = graph.mask, * slots = graph.slots;
+    ggml_tensor * onehot = graph.onehot, * proj = graph.proj;
 
     const size_t mel_bytes = size_t(p.n_mels) * size_t(n_frames) * sizeof(float);
     std::vector<float>   m(size_t(kv * B), 0.0f);
