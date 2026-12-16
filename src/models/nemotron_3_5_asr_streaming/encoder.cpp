@@ -153,7 +153,7 @@ Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batc
     const Params & p = s.p;
     const int64_t d = p.n_embd, H = p.n_head, dk = d / H, L = p.left_context, T = p.chunk_enc();
     const int64_t kv = L + T, rows = kv + T - 1;
-    ggml_init_params params = {ggml_tensor_overhead() * (5 * p.n_layer + 1), nullptr, /*no_alloc =*/ true};
+    ggml_init_params params = {ggml_tensor_overhead() * (4 * p.n_layer + 1), nullptr, /*no_alloc =*/ true};
     ctx_ = ggml_init(params);
     for (uint32_t l = 0; l < p.n_layer; ++l) {
         LayerState st;
@@ -161,7 +161,6 @@ Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batc
         st.v    = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, d, L, max_slots);
         st.conv = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, d, p.conv_kernel - 1, max_slots);
         st.pos  = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, dk, rows, H);
-        st.dw   = ggml_new_tensor_3d(ctx_, s.enc.layers[l].dw->type, p.conv_kernel, 1, d * max_batch_);
         state_.push_back(st);
     }
     buf_ = ggml_backend_alloc_ctx_tensors_from_buft(ctx_, ggml_backend_dev_buffer_type(gr.device()));
@@ -171,14 +170,6 @@ Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batc
                                  ggml_backend_dev_name(gr.device()));
     }
     ggml_backend_buffer_clear(buf_, 0);
-    for (uint32_t l = 0; l < p.n_layer; ++l) {
-        ggml_tensor * dw = s.enc.layers[l].dw;
-        std::vector<uint8_t> kernel(ggml_nbytes(dw));
-        ggml_backend_tensor_get(dw, kernel.data(), 0, kernel.size());
-        for (int b = 0; b < max_batch_; ++b) {
-            ggml_backend_tensor_set(state_[l].dw, kernel.data(), size_t(b) * kernel.size(), kernel.size());
-        }
-    }
     precompute();
 }
 
@@ -345,9 +336,10 @@ void Encoder::build(int64_t B, int n_frames, bool fuse, uint64_t key) {
             last = ggml_cont(ctx, ggml_permute(ctx, last, 1, 0, 2, 3));                              // [d, K - 1, B]
             stores.push_back(ggml_set_rows(ctx, state_rows(st.conv, d * (K - 1)), ggml_reshape_2d(ctx, last, d * (K - 1), B), slots));
 
-            // ggml's depthwise conv has no batch axis: the batch is folded into the channels, with the kernel repeated
-            ggml_tensor * kernel = B == 1 ? Lw.dw : ggml_view_3d(ctx, st.dw, K, 1, d * B, st.dw->nb[1], st.dw->nb[2], 0);
-            ggml_tensor * dw = ggml_conv_1d_dw(ctx, kernel, ggml_reshape_2d(ctx, u, K - 1 + T, d * B), 1, 0, 1); // [T, d * B, 1]
+            // As a 2-D depthwise conv of height 1: that op is one node with a batch axis, where
+            // ggml_conv_1d_dw() expands the input into columns and multiplies them with the kernel.
+            ggml_tensor * dw = ggml_conv_2d_dw_direct(ctx, ggml_reshape_4d(ctx, Lw.dw, K, 1, 1, d),
+                                                      ggml_reshape_4d(ctx, u, K - 1 + T, 1, d, B), 1, 1, 0, 0, 1, 1); // [T, 1, d, B]
             dw = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, dw, T, d, B), 1, 0, 2, 3));   // [d, T, B]
             dw = ggml_silu(ctx, layer_norm(ctx, ggml_reshape_2d(ctx, dw, d, T * B), Lw.dw_norm_w, Lw.dw_norm_b));
             res = ggml_add(ctx, res, ggml_mul_mat(ctx, Lw.pw2, dw));

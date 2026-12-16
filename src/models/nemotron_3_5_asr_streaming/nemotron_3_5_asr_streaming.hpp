@@ -211,7 +211,6 @@ private:
         ggml_tensor * k, * v;                  // [n_embd, left_context, max_slots] projected keys / values
         ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots] depthwise conv inputs
         ggml_tensor * pos;                     // [head_dim, rows, n_head] linear_pos(pos_emb window), chunk-invariant
-        ggml_tensor * dw;                      // [conv_kernel, 1, n_embd * max_batch] the depthwise kernel, once per batch item
     };
     std::vector<LayerState> state_;
 };
