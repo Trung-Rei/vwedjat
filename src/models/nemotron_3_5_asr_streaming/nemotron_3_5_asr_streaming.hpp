@@ -186,7 +186,10 @@ public:
     // joint-projected frames of joint_dim floats from i * chunk_enc() * joint_dim.
     void forward(const std::vector<EncoderInput> & items, int n_frames, std::vector<float> & out);
 
-    void reset_slot(int slot); // a new stream starts in this slot
+    // A new stream starts in this slot. ring_block: the block of the attention cache its first
+    // chunk goes to. Every position gives the same stream up to rounding; streams start at 0 so
+    // that a stream repeats exactly.
+    void reset_slot(int slot, int ring_block = 0);
 
 private:
     void precompute();
@@ -201,18 +204,23 @@ private:
         uint64_t      generation = 0;          // the runner's, for the key, when it was allocated
         uint64_t      used       = 0;          // the call that last ran it
         ggml_cgraph * gf         = nullptr;
-        ggml_tensor * mel_in = nullptr, * mask = nullptr, * slots = nullptr, * onehot = nullptr, * proj = nullptr;
+        ggml_tensor * mel_in = nullptr, * mask = nullptr, * slots = nullptr;
+        ggml_tensor * k_rows = nullptr, * v_rows = nullptr, * pos_ids = nullptr; // the items' places in their rings
+        ggml_tensor * onehot = nullptr, * proj = nullptr;
     };
     std::map<uint64_t, Graph> graphs_;
     uint64_t                  calls_ = 0;
     ggml_context *        ctx_ = nullptr;      // state tensors
     ggml_backend_buffer_t buf_ = nullptr;      // on the weights' device
     struct LayerState {
-        ggml_tensor * k, * v;                  // [n_embd, left_context, max_slots] projected keys / values
+        ggml_tensor * k, * v;                  // [n_embd, kv, max_slots] projected keys / values of the last kv = left_context +
+                                               // chunk frames, a ring of chunks; a slot's row is [head_dim, kv, n_head] for k,
+                                               // [kv, head_dim, n_head] for v
         ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots] depthwise conv inputs
         ggml_tensor * pos;                     // [head_dim, rows, n_head] linear_pos(pos_emb window), chunk-invariant
     };
     std::vector<LayerState> state_;
+    std::vector<int>        block_;            // per slot: the ring block its next chunk overwrites
 };
 
 // One slot's encoder frames for the decoder.

@@ -198,6 +198,11 @@ void check_supported(const ModelLoader & ml, const Params & p) {
     if (ml.get_str(kConvNorm, "layer_norm") != "layer_norm") refuse("only conv_norm = layer_norm is supported");
     if (ml.get_str(kConvCtx, "causal") != "causal") refuse("only conv_context = causal is supported");
     if (p.subsampling == 0 || (p.subsampling & (p.subsampling - 1)) != 0) refuse("subsampling must be a power of 2");
+    // the attention cache is a ring of whole chunks
+    if (p.left_context % p.chunk_enc() != 0) {
+        refuse("left context of " + std::to_string(p.left_context) + " frames is not a multiple of the chunk's " +
+               std::to_string(p.chunk_enc()));
+    }
 
     const std::pair<const Key *, uint32_t> needed[] = {
         {&kFft, p.n_fft},               {&kHeads, p.n_head},           {&kFf, p.n_ff},

@@ -387,6 +387,74 @@ static void test_encoder_batches(const char * model_path, const char * wav) {
     if (!quantized_activations) CHECK(n_token_diffs == 0);
 }
 
+// The attention cache is a ring of chunks: what a stream gets must not depend on where its
+// ring stands.
+static void test_encoder_ring(const char * model_path, const char * wav) {
+    const char * name = std::getenv("VWEDJAT_TEST_NEMOTRON_DEVICE");
+    init_backends();
+    const ggml_backend_dev_t device = find_device(name ? name : "CPU");
+    auto ml = ModelLoader::open(model_path);
+    Shared s;
+    std::unique_ptr<Weights> weights;
+    load(*ml, device, s, weights);
+    const Params & p = s.p;
+
+    const int T = int(p.chunk_enc()), window = int(p.left_context) / T + 1;
+    const int n_chunks = window + 3; // the ring wraps
+    std::vector<float> pcm(size_t(n_chunks + 2) * p.chunk_frames() * p.hop_length), mel;
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        const double t = double(i) / p.sample_rate;
+        pcm[i] = float(0.2 * std::sin(2 * kPi * (180.0 + 40.0 * t) * t) + 0.1 * std::sin(2 * kPi * 900.0 * t) * std::sin(2 * kPi * 1.5 * t));
+    }
+#ifdef VWEDJAT_TEST_HAS_WAV
+    if (wav) {
+        std::ifstream file(wav, std::ios::binary);
+        CHECK(file);
+        std::stringstream bytes;
+        bytes << file.rdbuf();
+        const std::vector<float> speech = decode_wav(bytes.str()).samples;
+        CHECK(speech.size() >= pcm.size());
+        pcm.assign(speech.begin(), speech.begin() + std::ptrdiff_t(pcm.size()));
+    }
+#else
+    (void) wav;
+#endif
+    Features(s).compute(pcm.data(), pcm.size(), /*pad_left =*/ true, mel);
+
+    GraphRunner gr(device);
+    Encoder enc(s, gr, 2, 1);
+    const auto it = s.prompt_ids.find("auto");
+    const int prompt = it == s.prompt_ids.end() ? -1 : it->second;
+    auto step = [&](int slot, int chunk, int done, std::vector<float> & out) {
+        const float * frames = mel.data() + size_t(chunk) * p.chunk_frames() * p.n_mels;
+        enc.forward({{slot, frames, std::min(done * T, int(p.left_context)), prompt}},
+                    int(done == 0 ? p.first_chunk_mel() : p.chunk_mel()), out);
+    };
+    std::vector<float> a, b;
+    enc.reset_slot(0);
+    enc.reset_slot(1, 1); // a block ahead
+    double worst = 0;
+    for (int chunk = 0; chunk < n_chunks; ++chunk) {
+        step(0, chunk, chunk, a);
+        step(1, chunk, chunk, b);
+        double err = 0, norm = 0;
+        for (size_t j = 0; j < a.size(); ++j) {
+            err  += double(a[j] - b[j]) * (a[j] - b[j]);
+            norm += double(a[j]) * a[j];
+        }
+        CHECK(norm > 0);
+        worst = std::max(worst, std::sqrt(err / norm));
+    }
+    const bool quantized_activations = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                                       ggml_is_quantized(s.enc.layers.at(0).ff1_up->type);
+    // Another ring position sums the same frames in another order: up to 2e-5 on the CPU and
+    // on Metal, 9e-4 (float weights) and 3e-2 (Q8, computed in half precision) on CUDA.
+    // Positions that do not follow the ring give 1.1.
+    std::printf("nemotron (%s): the same stream from two ring positions, relative error up to %.1e%s\n", model_path, worst,
+                quantized_activations ? " (not checked: quantized activations)" : "");
+    if (!quantized_activations) CHECK(worst < 0.2);
+}
+
 // words that differ between two texts (edit distance over words)
 static size_t word_distance(const std::string & a, const std::string & b) {
     const auto words = [](const std::string & text) {
@@ -609,6 +677,7 @@ static void test_checkpoints() {
         std::printf("skipped the format comparison (set VWEDJAT_TEST_NEMOTRON and VWEDJAT_TEST_NEMOTRON_SAFETENSORS)\n");
     }
     if (gguf || st) test_encoder_batches(gguf ? gguf : st, wav);
+    if (gguf || st) test_encoder_ring(st ? st : gguf, wav); // float weights when there are some: checked on the CPU too
     if (!wav || (!gguf && !st)) {
         std::printf("skipped the transcription (set VWEDJAT_TEST_NEMOTRON_WAV and a checkpoint)\n");
         return;
