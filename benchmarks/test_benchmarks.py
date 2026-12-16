@@ -30,6 +30,7 @@ class Fake:
 
     def __init__(self, fail_every: int = 0):
         self.fail_every, self.n, self.sglang = fail_every, 0, False
+        self.busy_handshakes = 0  # realtime handshakes still to refuse with 503
         app = web.Application()
         app.router.add_post("/v1/audio/transcriptions", self.transcribe)
         app.router.add_get("/v1/realtime", self.realtime)
@@ -65,6 +66,9 @@ class Fake:
         return resp
 
     async def realtime(self, request):
+        if self.busy_handshakes > 0:
+            self.busy_handshakes -= 1
+            return web.Response(status=503, text="busy")
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         if self.sglang:
@@ -216,6 +220,14 @@ class Modes(unittest.TestCase):
         # the OpenAI client does not get through this server's first event
         rows = asyncio.run(Client(self.fake.url, "m", "en", 10).realtime(self.samples[:1], 1, 1, 0, 100, 0))
         self.assertIn("session.created", rows[0]["error"])
+
+    def test_realtime_retries_a_busy_handshake(self):
+        for protocol in ("openai", "sglang"):
+            self.fake.sglang, self.fake.busy_handshakes = protocol == "sglang", 2
+            client = Client(self.fake.url, "m", "en", 10, realtime_protocol=protocol)
+            rows = asyncio.run(client.realtime(self.samples[:1], 1, 1, 0, 100, 0))
+            self.assertTrue(rows[0]["ok"] and rows[0]["text"] == "SAMPLE NUMBER", rows)
+            self.assertEqual(rows[0]["retries"], 2)
 
     def test_rejections_are_not_failures(self):
         self.fake.fail_every = 2

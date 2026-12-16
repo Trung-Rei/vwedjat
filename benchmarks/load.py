@@ -99,6 +99,20 @@ async def _read_events(r: aiohttp.ClientResponse, start: float) -> dict:
                 inter_chunk_s=[b - a for a, b in zip(times, times[1:])], deltas_match=("".join(deltas) == done))
 
 
+async def _ws_connect(session: aiohttp.ClientSession, url: str, row: dict) -> aiohttp.ClientWebSocketResponse:
+    """Opens the WebSocket. A 503 at the handshake is tried again for 2 s: a server with a
+    connection limit counts a session a moment longer than its client sees it end."""
+    deadline = time.perf_counter() + 2.0
+    while True:
+        try:
+            return await session.ws_connect(url)
+        except aiohttp.WSServerHandshakeError as e:
+            if e.status != 503 or time.perf_counter() >= deadline:
+                raise
+            row["retries"] = row.get("retries", 0) + 1
+            await asyncio.sleep(0.05)
+
+
 async def realtime_session(session: aiohttp.ClientSession, url: str, sample: Sample, t0: float,
                            chunk_ms: float, pace: float) -> dict:
     """One utterance over the realtime WebSocket, sent at `pace` times the speed of speech
@@ -109,7 +123,7 @@ async def realtime_session(session: aiohttp.ClientSession, url: str, sample: Sam
     start = time.perf_counter()
     row["t_send"] = start - t0
     try:
-        async with session.ws_connect(url) as ws:
+        async with await _ws_connect(session, url, row) as ws:
             created = json.loads((await ws.receive()).data)
             if created.get("type") != "transcription_session.created":
                 raise ValueError(f"first event {created.get('type')!r}, not transcription_session.created")
@@ -190,7 +204,7 @@ async def sglang_session(session: aiohttp.ClientSession, url: str, sample: Sampl
                 raise ValueError(f"error before {kind}: {json.dumps(event.get('error', event))[:200]}")
 
     try:
-        async with session.ws_connect(url) as ws:
+        async with await _ws_connect(session, url, row) as ws:
             await expect(ws, "session.created")
             await ws.send_str(json.dumps({"event_id": "configure", "type": "session.update",
                                           "session": {"output_modalities": ["text"]}}))
@@ -231,6 +245,15 @@ async def sglang_session(session: aiohttp.ClientSession, url: str, sample: Sampl
                 if transcript is not None:
                     await sender
                     await ws.send_str(json.dumps({"event_id": "close", "type": "session.close"}))
+                    # the server counts the session until about session.closed: a client that
+                    # leaves earlier opens its next one while this one still counts
+                    try:
+                        while True:
+                            msg = await ws.receive(timeout=10)
+                            if msg.type != aiohttp.WSMsgType.TEXT or json.loads(msg.data).get("type") == "session.closed":
+                                break
+                    except asyncio.TimeoutError:
+                        row["violations"].append("no session.closed within 10 s of session.close")
             finally:
                 if not sender.done():
                     sender.cancel()
