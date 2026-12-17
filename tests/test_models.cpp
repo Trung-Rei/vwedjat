@@ -1,20 +1,18 @@
 // Writes tiny checkpoints in both formats and checks that each loads into the right model.
 
-#include <vwedjat/schedulers.hpp>
+#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/model.hpp>
 #include <vwedjat/pipeline.hpp>
 
 #include <gguf.h>
 
-#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <map>
-#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace vwedjat;
@@ -53,18 +51,33 @@ static std::string write_nemotron_gguf(const fs::path & dir) {
     gguf_set_val_bool(g, "asr.encoder.cache_supported", true);
     gguf_set_val_u32 (g, "asr.encoder.train_right_ctx", 1);
     gguf_set_val_u32 (g, "asr.rnnt.vocab_size", 1024);
-    gguf_set_val_u32 (g, "asr.rnnt.joint_dim", 640);
     const std::string path = (dir / "nemotron.gguf").string();
     CHECK(gguf_write_to_file(g, path.c_str(), true));
     gguf_free(g);
     return path;
 }
 
-// the scheduler of each stage, by name: the model's own, <model>_<stage>_<core>
-static std::vector<std::string> scheduler_names(const Model & m) {
-    std::vector<std::string> names;
-    for (const StageConfig & stage : m.pipeline_config().stages) names.push_back(stage_scheduler(m, stage)->name());
-    return names;
+// Moshi, as tools/convert/moshi_to_gguf.py writes it; `mimi` = false leaves out the
+// codec and the vocabulary, as an LM-only Moshi GGUF does
+static std::string write_moshi_gguf(const fs::path & dir, bool mimi) {
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", "moshi");
+    const std::pair<const char *, uint32_t> hparams[] = {
+        {"moshi.dim", 256}, {"moshi.text_card", 4}, {"moshi.card", 2048}, {"moshi.n_q", 16}, {"moshi.dep_q", 8},
+        {"moshi.num_layers", 2}, {"moshi.num_heads", 4}, {"moshi.context", 3000}, {"moshi.ffn_dim", 704},
+        {"moshi.depformer_dim", 128}, {"moshi.depformer_num_layers", 1}, {"moshi.depformer_num_heads", 4},
+        {"moshi.depformer_ffn_dim", 352}, {"moshi.acoustic_delay", 1},
+    };
+    for (const auto & [key, value] : hparams) gguf_set_val_u32(g, key, value);
+    if (mimi) {
+        gguf_set_val_u32(g, "mimi.version", 1);
+        const char * pieces[] = {"<unk>", "\xe2\x96\x81hi", "!", "<pad>"};
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", pieces, 4);
+    }
+    const std::string path = (dir / (mimi ? "moshi.gguf" : "moshi_lm_only.gguf")).string();
+    CHECK(gguf_write_to_file(g, path.c_str(), true));
+    gguf_free(g);
+    return path;
 }
 
 static void check_nemotron(const Model & m) {
@@ -72,137 +85,14 @@ static void check_nemotron(const Model & m) {
     CHECK(m.task() == Task::ASR);
     CHECK(m.sample_rate() == 16000);
     const PipelineConfig config = m.pipeline_config();
-    CHECK(config.stages.size() == 3);
-    CHECK(config.stages[0].name == "features" && config.stages[0].next == "encoder");
-    CHECK(config.stages[1].name == "encoder"  && config.stages[1].next == "decoder");
-    CHECK(config.stages[2].name == "decoder"  && config.stages[2].next.empty());
-    CHECK(config.stages[0].params.chunk == 32 * 16 * 160); // 32 chunks of (1 + 1) * 8 mel frames of 160 samples
-    CHECK(config.stages[0].scheduler == SchedulerKind::Session);
-    CHECK(config.stages[1].scheduler == SchedulerKind::StreamingSimple && config.stages[2].scheduler == SchedulerKind::StreamingSimple);
-    CHECK(scheduler_names(m) == (std::vector<std::string>{"nemotron_features_session_scheduler",
-                                                          "nemotron_encoder_streaming_simple_scheduler",
-                                                          "nemotron_decoder_streaming_simple_scheduler"}));
-    CHECK(m.capabilities().supports(Capability::Transcription));
-    CHECK(m.capabilities().supports(Capability::RealtimeTranscription));
-    CHECK(!m.capabilities().supports(Capability::Speech));
-
-    // the front end runs on the samples it has: an encoder chunk is complete before a whole
-    // chunk of samples is in (the first one 9 mel frames, 8 * 160 + 256 samples, into the
-    // stream), and waiting for the rest would delay a live stream's text
-    {
-        const auto front_ptr = stage_scheduler(m, config.stages[0]);
-        Scheduler & front = *front_ptr;
-        const RequestId id = front.submit();
-        ScheduleBatch batch;
-        CHECK(!front.next_batch(batch));
-        front.push_input(id, 8 * 160 + 256);
-        CHECK(front.next_batch(batch));
-        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 8 * 160 + 256);
-        front.commit(batch);
-        // an uploaded file moves 32 chunks a step
-        const int64_t step = config.stages[0].params.chunk;
-        front.push_input(id, step + 100, /*close =*/ true);
-        CHECK(front.next_batch(batch));
-        CHECK(batch.items.size() == 1 && batch.items[0].n_units == step);
-        front.commit(batch);
-        CHECK(front.next_batch(batch));
-        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 100);
-        front.commit(batch);
-    }
-
-    // The encoder and the decoder run a stream a chunk of the model at a time, once it is
-    // complete, whatever packets its audio came in. The encoder's first chunk is 9 mel frames, the
-    // others 16 more each.
-    const auto s_ptr = stage_scheduler(m, config.stages[1]);
-    Scheduler & s = *s_ptr;
-    const int64_t chunk = config.stages[1].params.chunk, frame = chunk / 16;
-    CHECK(frame * 16 == chunk);
-    ScheduleBatch batch;
-    {
-        const RequestId a = s.submit(), b = s.submit(), c = s.submit();
-        s.push_input(a, 8 * frame); // a frame short: no place in a batch
-        CHECK(!s.next_batch(batch));
-        s.push_input(a, 3 * frame);              // the first chunk and 2 frames of the next
-        s.push_input(b, (9 + 16 * 3) * frame);   // 4 chunks at once: one a step, in order
-        s.push_input(c, 4 * frame, /*close =*/ true); // the end of a stream does not wait
-        CHECK(s.next_batch(batch));
-        CHECK(batch.items.size() == 3);
-        CHECK(batch.items[0].id == a && batch.items[0].pos == 0 && batch.items[0].n_units == 9 * frame);
-        CHECK(batch.items[1].id == b && batch.items[1].n_units == 9 * frame);
-        CHECK(batch.items[2].id == c && batch.items[2].n_units == 4 * frame && batch.items[2].phase == Phase::Prefill);
-        s.commit(batch);
-        s.push_input(a, 13 * frame); // 15 of 16
-        CHECK(s.next_batch(batch));
-        CHECK(batch.items.size() == 2);
-        CHECK(batch.items[0].id == b && batch.items[0].pos == 9 * frame && batch.items[0].n_units == chunk);
-        CHECK(batch.items[1].id == c && batch.items[1].phase == Phase::Decode); // the flush, once
-        CHECK(s.finish(c));
-        s.commit(batch);
-        s.push_input(a, frame);
-        CHECK(s.next_batch(batch));
-        CHECK(batch.items.size() == 2);
-        CHECK(batch.items[0].id == a && batch.items[0].pos == 9 * frame && batch.items[0].n_units == chunk);
-        CHECK(batch.items[1].id == b && batch.items[1].pos == (9 + 16) * frame);
-        s.commit(batch);
-        CHECK(s.cancel(a) && s.cancel(b));
-    }
-    // Overload: a stream far behind among more streams on time than a batch takes. 10 streams, 4 a
-    // step: whoever is ready runs again within 3 steps, on time or not.
-    {
-        TaskEngineArgs args;
-        args.asr.max_slots      = 16;
-        args.asr.max_batch_size = 4;
-        const StageConfig encoder = resolve_pipeline_config(m, args).stages[1];
-        const auto        e_ptr   = stage_scheduler(m, encoder);
-        Scheduler &       e       = *e_ptr;
-        std::vector<RequestId> ids;
-        for (int i = 0; i < 10; ++i) {
-            ids.push_back(e.submit());
-            e.push_input(ids.back(), 9 * frame);
-        }
-        e.push_input(ids[0], 100 * chunk);
-        std::map<RequestId, int> last;
-        for (int step = 0; step < 50; ++step) {
-            CHECK(e.next_batch(batch));
-            CHECK(batch.items.size() == 4);
-            for (const BatchItem & item : batch.items) {
-                CHECK(step - (last.count(item.id) ? last[item.id] : -1) <= 3);
-                last[item.id] = step;
-            }
-            e.commit(batch);
-            for (const BatchItem & item : batch.items) if (item.id != ids[0]) e.push_input(item.id, chunk); // on time again
-        }
-        for (RequestId id : ids) CHECK(last.at(id) >= 47);
-    }
-    // the decoder: 4 encoder frames a chunk, the first one too
-    {
-        const auto d_ptr = stage_scheduler(m, config.stages[2]);
-        Scheduler & d = *d_ptr;
-        const int64_t step = config.stages[2].params.chunk;
-        const RequestId a = d.submit(), b = d.submit();
-        d.push_input(a, 20 * step);
-        d.push_input(b, step);
-        CHECK(d.next_batch(batch));
-        CHECK(batch.items.size() == 2 && batch.items[0].n_units == step && batch.items[1].n_units == step);
-    }
-    for (const StageConfig & stage : config.stages) {
-        CHECK(stage.params.max_slots == SchedulerParams{}.max_slots); // the engine's limit: nothing in the model needs another
-    }
-
+    CHECK(config.stages.size() == 1);
+    CHECK(config.stages[0].name == "asr" && config.stages[0].scheduler == SchedulerKind::Session);
+    CHECK(config.stages[0].params.chunk == 16 * 160); // (1 + 1) * 8 mel frames of 160 samples
     PipelineRunner runner(m);                         // every stage gets a model runner
 }
 
 int main(int argc, char ** argv) {
     const fs::path dir = argc > 1 ? argv[1] : ".";
-
-    // Both live modes share a URL but must never select one another's models.
-    constexpr ModelCapabilities conversation{Capability::RealtimeConversation};
-    static_assert(!conversation.supports(Capability::RealtimeTranscription));
-    CHECK(to_strings(conversation) == std::vector<std::string>{"conversation"});
-    constexpr ModelCapabilities asr{Capability::RealtimeTranscription, Capability::Transcription};
-    static_assert(!asr.supports(Capability::RealtimeConversation));
-    CHECK((to_strings(asr) == std::vector<std::string>{"transcription", "realtime"}));
-    CHECK(to_strings({}).empty());
 
     // the fake checkpoints have hparams but no tensors
     LoadOptions header_only;
@@ -213,7 +103,7 @@ int main(int argc, char ** argv) {
 
     // Nemotron, safetensors with transformers' config.json and processor_config.json
     const std::string nemotron_st = write_safetensors_dir(dir / "nemotron_st", R"({
-        "model_type": "nemotron3_5_asr", "vocab_size": 1024, "decoder_hidden_size": 640,
+        "model_type": "nemotron3_5_asr", "vocab_size": 1024,
         "encoder_config": {"model_type": "nemotron_asr_streaming_encoder", "num_hidden_layers": 24,
                            "hidden_size": 1024, "subsampling_factor": 8, "sliding_window": 71,
                            "default_num_lookahead_tokens": 1}
@@ -224,7 +114,7 @@ int main(int argc, char ** argv) {
     check_nemotron(*load_model(nemotron_st, header_only));
 
     // Zipformer2, safetensors with the config.json of tools/convert/zipformer_to_safetensors.py:
-    // A causal checkpoint must never fall through to the offline model.
+    // encoder.causal picks the streaming or the offline model
     auto zipformer_config = [](bool causal) {
         return std::string(R"({
             "architecture": "zipformer2-transducer", "sample_rate": 16000,
@@ -239,112 +129,58 @@ int main(int argc, char ** argv) {
             "joiner": {"joiner_dim": 512}
         })";
     };
-    const auto causal_path = write_safetensors_dir(dir / "zipformer_causal", zipformer_config(true));
-    try {
-        load_model(causal_path, header_only);
-        CHECK(false);
-    } catch (const std::runtime_error & e) {
-        CHECK(std::string(e.what()).find("no model matches") != std::string::npos);
-    }
+    auto check_zipformer = [](const Model & m, const char * arch) {
+        CHECK(std::string(m.arch()) == arch);
+        CHECK(m.task() == Task::ASR);
+        CHECK(m.sample_rate() == 16000);
+        PipelineRunner runner(m);
+        return m.pipeline_config();
+    };
+    const PipelineConfig streaming = check_zipformer(
+        *load_model(write_safetensors_dir(dir / "zipformer_streaming", zipformer_config(true)), header_only),
+        "zipformer-asr-streaming");
+    CHECK(streaming.stages.size() == 1);
+    CHECK(streaming.stages[0].name == "asr" && streaming.stages[0].scheduler == SchedulerKind::Session);
+    CHECK(streaming.stages[0].params.chunk == 32 * 160); // 2 * chunk_size fbank frames of 160 samples
+    CHECK(!streaming.audio_chunking.enabled); // a stream takes its audio as it comes
     const auto offline = load_model(write_safetensors_dir(dir / "zipformer_offline", zipformer_config(false)), header_only);
-    CHECK(std::string(offline->arch()) == "zipformer-asr-offline");
-    CHECK(offline->task() == Task::ASR);
-    CHECK(offline->sample_rate() == 16000);
-    { PipelineRunner runner(*offline); }
-    const PipelineConfig offline_config = offline->pipeline_config();
+    const PipelineConfig offline_config = check_zipformer(*offline, "zipformer-asr-offline");
     // the encoder on one thread, the greedy search on another
     CHECK(offline_config.stages.size() == 2);
     CHECK(offline_config.stages[0].name == "encoder" && offline_config.stages[0].next == "decoder");
     CHECK(offline_config.stages[1].name == "decoder" && offline_config.stages[1].next.empty());
     CHECK(offline_config.stages[0].scheduler == SchedulerKind::Simple && offline_config.stages[1].scheduler == SchedulerKind::Simple);
-    CHECK(scheduler_names(*offline) == (std::vector<std::string>{"zipformer_offline_encoder_simple_scheduler",
-                                                                 "zipformer_offline_decoder_simple_scheduler"}));
-    CHECK(offline->capabilities().supports(Capability::Transcription));
-    CHECK(!offline->capabilities().supports(Capability::RealtimeTranscription));
+    CHECK(std::string(stage_batch_policy(*offline, offline_config.stages[1])->name()) == "simple");
     CHECK(offline_config.audio_chunking.enabled); // the server splits long uploads into utterances
     const SchedulerParams params = offline_config.stages[0].params;
     {
         // the offline stage batches whole requests while the batch padded to its longest fits
+        const auto policy = stage_batch_policy(*offline, offline_config.stages[0]);
+        CHECK(std::string(policy->name()) == "zipformer_padded");
         const int64_t s = 16000, budget = params.max_batch_units;
         CHECK(budget == 240 * s);
+        std::vector<Request> reqs(5);
         const int64_t secs[5] = {40, 80, 40, 100, 4};
-        auto batch_of = [&](int64_t second) {
-            const auto sched = stage_scheduler(*offline, offline_config.stages[0]);
-            CHECK(std::string(sched->name()) == "zipformer_offline_encoder_simple_scheduler");
-            for (int i = 0; i < 5; ++i) {
-                const RequestId id = sched->submit();
-                CHECK(id == i);
-                // the first is still receiving: not ready
-                sched->push_input(id, (i == 1 ? second : secs[i]) * s, /*close=*/i != 0);
-            }
-            ScheduleBatch batch;
-            CHECK(sched->next_batch(batch));
-            return batch;
-        };
-        // 80 s, the oldest ready, then the closest in length: 100 s (2 x 100 = 200 s). Then
-        // 40 s would make 3 x 100 = 300 s: the batch ends there
-        ScheduleBatch batch = batch_of(80);
-        CHECK(batch.items.size() == 2 && batch.items[0].id == 1 && batch.items[1].id == 3);
+        for (int i = 0; i < 5; ++i) {
+            reqs[size_t(i)].id = i;
+            reqs[size_t(i)].slot = i;
+            reqs[size_t(i)].n_pending = secs[i] * s;
+            reqs[size_t(i)].input_closed = true;
+        }
+        reqs[0].input_closed = false; // still receiving: not ready
+        std::vector<const Request *> ready;
+        for (const Request & r : reqs) ready.push_back(&r);
+        ScheduleBatch batch;
+        policy->select(ready, Clock::now(), batch);
+        // 80 s, then 40 s (2 x 80 = 160 s), then 100 s would make 3 x 100 = 300 s: the batch
+        // ends there, the 4 s request after it waits rather than pass the 100 s one
+        CHECK(batch.items.size() == 2 && batch.items[0].id == 1 && batch.items[1].id == 2);
         CHECK(batch.items[0].n_units == 80 * s && batch.items[0].pos == 0);
         // a request longer than the budget runs alone
-        batch = batch_of(300);
+        reqs[1].n_pending = 300 * s;
+        batch = {};
+        policy->select(ready, Clock::now(), batch);
         CHECK(batch.items.size() == 1 && batch.items[0].id == 1);
-    }
-    {
-        // the encoder groups requests of similar length, without holding any back
-        using Ids = std::vector<RequestId>;
-        auto add = [](Scheduler & sched, const std::vector<int64_t> & secs) {
-            for (int64_t sec : secs) CHECK(sched.push_input(sched.submit(), sec * 16000, /*close=*/true));
-        };
-        auto next = [](Scheduler & sched) { // the requests of the next batch, in its order
-            ScheduleBatch batch;
-            Clock::duration wait;
-            Ids ids;
-            if (sched.next_batch(batch, &wait)) {
-                for (const BatchItem & item : batch.items) ids.push_back(item.id);
-                sched.commit(batch);
-            }
-            CHECK(wait == Clock::duration::zero());
-            return ids;
-        };
-        StageConfig stage = offline_config.stages[0];
-        stage.params.max_batch_size = 16; // the policy, whatever the default limit is
-        auto encoder = [&] { return stage_scheduler(*offline, stage); };
-
-        // 10 x 10 s, 30 s, 6 x 10 s: the 16 short ones, then the long one
-        auto sched = encoder();
-        add(*sched, {10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 30, 10, 10, 10, 10, 10, 10});
-        CHECK(next(*sched) == (Ids{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16}));
-        CHECK(next(*sched) == Ids{10});
-        CHECK(next(*sched).empty());
-
-        // mixed lengths: closest to the oldest first, arrival order for equal distances
-        sched = encoder();
-        add(*sched, {10, 14, 8, 12, 10, 30});
-        CHECK(next(*sched) == (Ids{0, 4, 2, 3, 1, 5}));
-
-        // fairness: a long request passed over once is the oldest of the next batch, however
-        // many short ones keep coming
-        sched = encoder();
-        add(*sched, {10, 30});
-        add(*sched, std::vector<int64_t>(20, 10));
-        CHECK(next(*sched) == (Ids{0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}));
-        add(*sched, std::vector<int64_t>(16, 10));
-        CHECK(next(*sched) == (Ids{1, 17, 18, 19, 20, 21, 22, 23})); // 8 x 30 s = 240 s
-
-        // budget: padded to the longest, whether that is the oldest or one that joins it
-        sched = encoder();
-        add(*sched, std::vector<int64_t>(9, 30));
-        CHECK(next(*sched) == (Ids{0, 1, 2, 3, 4, 5, 6, 7}));
-        CHECK(next(*sched) == Ids{8});
-        sched = encoder();
-        add(*sched, {100, 4, 130, 90});
-        CHECK(next(*sched) == (Ids{0, 3})); // 130 s would make 3 x 130 = 390 s
-
-        // the decoder keeps SimpleScheduler's arrival order
-        sched = stage_scheduler(*offline, offline_config.stages[1]);
-        add(*sched, {1, 3, 1});
-        CHECK(next(*sched) == (Ids{0, 1, 2}));
     }
 
     // CosyVoice3, safetensors
@@ -360,13 +196,32 @@ int main(int argc, char ** argv) {
     CHECK(config.stages[0].scheduler == SchedulerKind::Simple           && config.stages[0].next == "tts_engine");
     CHECK(config.stages[1].scheduler == SchedulerKind::Omni             && config.stages[1].next == "vocoder");
     CHECK(config.stages[2].scheduler == SchedulerKind::StreamingVocoder && config.stages[2].next.empty());
-    CHECK(scheduler_names(*tts) == (std::vector<std::string>{"cosyvoice3_preprocessing_simple_scheduler",
-                                                             "cosyvoice3_tts_engine_omni_scheduler",
-                                                             "cosyvoice3_vocoder_streaming_vocoder_scheduler"}));
-    CHECK(tts->capabilities().supports(Capability::Speech));
-    CHECK(!tts->capabilities().supports(Capability::Transcription));
-    CHECK(!tts->capabilities().supports(Capability::RealtimeTranscription));
     PipelineRunner runner(*tts);
+
+    // Moshi: speech in, speech and text out, through the Mimi encoder, the LM and the Mimi decoder
+    const auto moshi = load_model(write_moshi_gguf(dir, true), header_only);
+    CHECK(std::string(moshi->arch()) == "moshi-s2s-streaming");
+    CHECK(moshi->task() == Task::S2S && std::string(to_string(moshi->task())) == "s2s");
+    CHECK(moshi->sample_rate() == 24000);
+    const PipelineConfig moshi_config = moshi->pipeline_config();
+    CHECK(moshi_config.stages.size() == 3);
+    CHECK(moshi_config.stages[0].name == "mimi_encoder" && moshi_config.stages[0].next == "lm");
+    CHECK(moshi_config.stages[1].name == "lm" && moshi_config.stages[1].next == "mimi_decoder");
+    CHECK(moshi_config.stages[2].name == "mimi_decoder" && moshi_config.stages[2].next.empty());
+    for (const StageConfig & stage : moshi_config.stages) CHECK(stage.scheduler == SchedulerKind::Session);
+    CHECK(moshi_config.stages[0].params.chunk == 1920); // one 80 ms Mimi frame
+    CHECK(moshi_config.stages[1].params.chunk == 8);    // the user's codes of a frame
+    CHECK(moshi_config.stages[2].params.chunk == 9);    // text token + the assistant's codes
+    CHECK(!moshi_config.audio_chunking.enabled);
+    PipelineRunner moshi_runner(*moshi);
+    // an LM-only Moshi GGUF has the same architecture but no codec or vocabulary: refused
+    bool refused = false;
+    try {
+        load_model(write_moshi_gguf(dir, false), header_only);
+    } catch (const std::runtime_error & e) {
+        refused = std::string(e.what()).find("mimi.version") != std::string::npos;
+    }
+    CHECK(refused);
 
     // unknown format
     bool threw = false;

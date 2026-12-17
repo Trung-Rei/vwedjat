@@ -20,8 +20,10 @@ namespace vwedjat {
 // nullptr when the checkpoint is not this model. With a device, the model loads
 // its weights onto it; with nullptr, hparams only.
 std::unique_ptr<Model> load_nemotron_3_5_asr_streaming(ModelLoader & ml, ggml_backend_dev_t device);
+std::unique_ptr<Model> load_zipformer_asr_streaming(ModelLoader & ml, ggml_backend_dev_t device);
 std::unique_ptr<Model> load_zipformer_asr_offline(ModelLoader & ml, ggml_backend_dev_t device);
 std::unique_ptr<Model> load_cosyvoice_3_tts_streaming(ModelLoader & ml, ggml_backend_dev_t device);
+std::unique_ptr<Model> load_moshi_s2s_streaming(ModelLoader & ml, ggml_backend_dev_t device);
 
 namespace {
 
@@ -29,8 +31,10 @@ using Loader = std::unique_ptr<Model> (*)(ModelLoader &, ggml_backend_dev_t);
 
 const Loader kModels[] = {
     load_nemotron_3_5_asr_streaming,
+    load_zipformer_asr_streaming,
     load_zipformer_asr_offline,
     load_cosyvoice_3_tts_streaming,
+    load_moshi_s2s_streaming,
 };
 
 } // namespace
@@ -42,15 +46,6 @@ const char * to_string(Task task) {
         case Task::S2S: return "s2s";
     }
     return "unknown";
-}
-
-std::vector<std::string> to_strings(const ModelCapabilities & capabilities) {
-    std::vector<std::string> names;
-    if (capabilities.supports(Capability::Transcription)) names.push_back("transcription");
-    if (capabilities.supports(Capability::RealtimeTranscription)) names.push_back("realtime");
-    if (capabilities.supports(Capability::Speech)) names.push_back("speech");
-    if (capabilities.supports(Capability::RealtimeConversation)) names.push_back("conversation");
-    return names;
 }
 
 std::unique_ptr<Model> load_model(const std::string & path, const LoadOptions & opts) {

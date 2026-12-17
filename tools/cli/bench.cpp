@@ -1,13 +1,11 @@
 // vwedjat bench: latency and throughput of a model, from the client's side and from the
 // framework metrics (stage batches, model spans) over the measured rounds only.
 //
-//   ASR:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [--realtime] [ENGINE ARGS] AUDIO.wav
-//   TTS:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [ENGINE ARGS] --text "..."
+//   ASR:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [--realtime] AUDIO.wav
+//   TTS:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] --text "..."
 //
-// Every stream of a round gets the same input. Streams that share a batch can still
-// give other outputs: a batch of another size rounds differently, which now and then
-// moves a borderline word. The report counts them; tests/ checks that streams keep
-// separate state.
+// Every stream of a round gets the same input; their outputs must be identical,
+// which also checks that streams sharing a stage keep separate state.
 
 #include <vwedjat/vwedjat.hpp>
 
@@ -42,7 +40,6 @@ struct Options {
     int  rounds    = 3;
     bool realtime  = false;
     bool warmup    = true;
-    TaskEngineArgs engine; // --asr.engine.*, --tts.engine.*
 };
 
 // One request as the client sees it.
@@ -124,6 +121,9 @@ std::vector<Run> run_round(Client & client, const Options & o, const std::vector
     for (auto & t : readers) t.join();
     for (const auto & r : runs) {
         if (!r.error.empty()) throw std::runtime_error(r.error);
+        if (r.text != runs[0].text || r.pcm.size() != runs[0].pcm.size()) {
+            throw std::runtime_error("streams of one round gave different outputs");
+        }
     }
     return runs;
 }
@@ -149,7 +149,6 @@ int bench(int argc, char ** argv) {
         else if (a == "--no-warmup")     o.warmup = false;
         else if (a == "--text")          o.text = value();
         else if (a == "--trace")         o.trace_path = value();
-        else if (is_engine_flag(a))      set_engine_arg(o.engine, a, value());
         else if (!a.empty() && a[0] == '-') throw std::invalid_argument("unknown option " + a);
         else if (o.audio_path.empty())   o.audio_path = a;
         else throw std::invalid_argument("more than one input file");
@@ -161,8 +160,11 @@ int bench(int argc, char ** argv) {
     LoadOptions lo;
     lo.device = o.device;
     const auto model = load_model(serve::resolve_model_path(o.source, o.revision, o.download_dir), lo);
-    check_engine_args(o.engine, {model->task()});
-    PipelineRunner runner(*model, o.engine);
+    if (model->task() != Task::ASR && model->task() != Task::TTS) {
+        throw std::invalid_argument(std::string("bench measures ASR and TTS models; ") + model->arch() + " is " +
+                                    to_string(model->task()));
+    }
+    PipelineRunner runner(*model);
     runner.start();
     Client client(runner);
     const double load_s = seconds(Clock::now() - t_load);
@@ -201,7 +203,6 @@ int bench(int argc, char ** argv) {
 
     std::vector<double> first, final_, e2e, round_s;
     double audio_in = 0.0, audio_out = 0.0;
-    size_t n_runs = 0, n_differ = 0; // streams whose output is not the first stream's of their round
     std::string text;
     for (int r = 0; r < o.rounds; ++r) {
         const auto runs = run_round(client, o, audio, sample_rate, start);
@@ -213,8 +214,6 @@ int bench(int argc, char ** argv) {
             last = std::max(last, seconds(x.done - start));
             audio_in  += double(audio.size()) / sample_rate;
             audio_out += double(x.pcm.size()) / sample_rate;
-            n_runs    += 1;
-            n_differ  += x.text != runs[0].text || x.pcm.size() != runs[0].pcm.size();
         }
         round_s.push_back(last);
         text = runs[0].text;
@@ -264,9 +263,6 @@ int bench(int argc, char ** argv) {
         std::printf("%-7s %-22s n %-7llu mean %-10s p95~ %-10s total %.2f s (%.0f%% of wall)\n", batch ? "stage" : "span",
                     what.c_str(), (unsigned long long) n, ms(sum / double(n)).c_str(),
                     ms(metrics::quantile(s.bounds, c, 0.95)).c_str(), sum, 100.0 * sum / busy);
-    }
-    if (n_differ > 0) {
-        std::printf("differ  %zu of %zu streams gave another output than the first stream of their round\n", n_differ, n_runs);
     }
     if (asr) std::printf("text    %s\n", text.c_str());
     if (!o.trace_path.empty()) std::printf("trace   %s (open in https://ui.perfetto.dev)\n", o.trace_path.c_str());
