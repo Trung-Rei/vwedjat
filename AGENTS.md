@@ -14,6 +14,12 @@ ctest --preset cpu-debug                 # CI runs the same with cpu-release on 
 build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams, pipeline; reads no weights
 ```
 
+- One test: `ctest --preset cpu-debug -R test_scheduler`. Each `tests/test_<area>.cpp` is
+  one executable (in `build/<preset>/bin`) with its own `CHECK` macro and `main()`, no test
+  framework; `tests/CMakeLists.txt` registers it, linking `vwedjat_serve` if it needs WAV
+  or HTTP.
+- Benchmark client tests (Python): `pip install -r benchmarks/requirements.txt`, then
+  `python -m unittest benchmarks.test_benchmarks` from the repo root.
 - Configure hangs at `GGML_MACHINE_SUPPORTS_...`: add `-DGGML_NATIVE=OFF`.
 - Offline: `-DVWEDJAT_GGML_SOURCE_DIR=<ggml checkout>`.
 - Checkpoints go in `models/` (git-ignored), or are downloaded by `--model user/name` to
@@ -29,6 +35,10 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   ```
 
   Other Nemotron GGUFs on Hugging Face use other schemas and do not load.
+  `VWEDJAT_TEST_NEMOTRON_TEXT=<transcript>` also checks the text exactly. Offline Zipformer:
+  `VWEDJAT_TEST_ZIPFORMER_OFFLINE=<folder with config.json and model.safetensors>` and
+  `VWEDJAT_TEST_ZIPFORMER_WAVS=<a.wav,b.wav,...>` (16 kHz mono, different lengths).
+  `VWEDJAT_TEST_DEVICE=CPU` picks the device (default: the first GPU, else the CPU).
 
 ## Conventions
 
