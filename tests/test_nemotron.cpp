@@ -4,7 +4,10 @@
 //   VWEDJAT_TEST_NEMOTRON_SAFETENSORS=<folder with model.safetensors, config.json,
 //                                      processor_config.json, tokenizer.json>
 //   VWEDJAT_TEST_NEMOTRON_WAV=<16 kHz mono WAV>
-//   VWEDJAT_TEST_NEMOTRON_DEVICE=<device of `vwedjat devices`> for the batch tests (default CPU)
+//   VWEDJAT_TEST_NEMOTRON_DEVICE=<device of `vwedjat devices`> for the tests that run the model
+//                                 (default: the first GPU)
+// The tests that run the model need a GPU, as they take minutes on a CPU: without one, or
+// with a CPU named, they are skipped. They are
 // a transcription through the pipeline for each checkpoint given: two streams at once
 // must agree, and with VWEDJAT_TEST_NEMOTRON_TEXT=<expected transcript> match it
 // exactly; streams that share encoder batches do not affect each other. For a checkpoint,
@@ -217,8 +220,26 @@ static void test_formats_agree(const char * gguf_path, const char * st_path) {
     CHECK(n == st->tensors().size()); // and the safetensors has nothing else
 }
 
+// The GPU of the tests that run the model, nullptr to skip them: the device
+// VWEDJAT_TEST_NEMOTRON_DEVICE names, else the first GPU.
+static const char * model_test_device() {
+    init_backends();
+    const auto is_gpu = [](ggml_backend_dev_t dev) {
+        const auto type = ggml_backend_dev_type(dev);
+        return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    };
+    if (const char * name = std::getenv("VWEDJAT_TEST_NEMOTRON_DEVICE")) {
+        return is_gpu(find_device(name)) ? name : nullptr; // an unknown name throws
+    }
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        const ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (is_gpu(dev)) return ggml_backend_dev_name(dev);
+    }
+    return nullptr;
+}
+
 // The transcript of `wav` through the pipeline, "" when skipped.
-static std::string transcribe(const char * model_path, const char * wav) {
+static std::string transcribe(const char * model_path, const char * wav, const char * device) {
 #ifdef VWEDJAT_TEST_HAS_WAV
     std::ifstream file(wav, std::ios::binary);
     CHECK(file);
@@ -227,7 +248,7 @@ static std::string transcribe(const char * model_path, const char * wav) {
     const Audio audio = decode_wav(bytes.str());
 
     LoadOptions opts;
-    opts.device = "CPU";
+    opts.device = device;
     const auto model = load_model(model_path, opts);
     CHECK(audio.sample_rate == int(model->sample_rate()));
     PipelineRunner runner(*model);
@@ -264,6 +285,7 @@ static std::string transcribe(const char * model_path, const char * wav) {
 #else
     (void) model_path;
     (void) wav;
+    (void) device;
     std::printf("skipped the transcription (built without the server's WAV reader)\n");
     return "";
 #endif
@@ -276,10 +298,8 @@ static std::string transcribe(const char * model_path, const char * wav) {
 // depths, meet in one call.
 // The speech of `wav` decodes to tokens; without it the streams are tones, which decode
 // to nothing, and only the encoder is compared.
-static void test_encoder_batches(const char * model_path, const char * wav) {
-    const char * name = std::getenv("VWEDJAT_TEST_NEMOTRON_DEVICE");
-    init_backends();
-    const ggml_backend_dev_t device = find_device(name ? name : "CPU");
+static void test_encoder_batches(const char * model_path, const char * wav, const char * device_name) {
+    const ggml_backend_dev_t device = find_device(device_name);
     auto ml = ModelLoader::open(model_path);
     Shared s;
     std::unique_ptr<Weights> weights;
@@ -373,26 +393,18 @@ static void test_encoder_batches(const char * model_path, const char * wav) {
     }
     // A batch of another size rounds differently: up to 6e-3 on Metal, 1.4e-2 (float
     // weights) and 5e-2 (Q8, computed in half precision) on CUDA. A wrong mask gives 3.5.
-    // With quantized weights the CPU quantizes the activations too: a last-bit difference
-    // can become one of 1 / 127 of a block, and no bound holds. There the transcripts of
-    // test_batches() are the check.
-    const bool quantized_activations = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-                                       ggml_is_quantized(s.enc.layers.at(0).ff1_up->type);
-    std::printf("nemotron (%s): encoder batches against single streams, relative error up to %.1e%s\n", model_path, worst,
-                quantized_activations ? " (not checked: quantized activations)" : "");
-    if (!quantized_activations) CHECK(worst < 0.2);
-    std::printf("nemotron (%s): decoder batches against single streams, %zu tokens, %zu chunk(s) differ%s\n", model_path, n_tokens,
-                n_token_diffs, quantized_activations ? " (not checked: quantized activations)" : "");
+    std::printf("nemotron (%s): encoder batches against single streams, relative error up to %.1e\n", model_path, worst);
+    CHECK(worst < 0.2);
+    std::printf("nemotron (%s): decoder batches against single streams, %zu tokens, %zu chunk(s) differ\n", model_path, n_tokens,
+                n_token_diffs);
     if (!speech.empty()) CHECK(n_tokens > 0);
-    if (!quantized_activations) CHECK(n_token_diffs == 0);
+    CHECK(n_token_diffs == 0);
 }
 
 // The attention cache is a ring of chunks: what a stream gets must not depend on where its
 // ring stands.
-static void test_encoder_ring(const char * model_path, const char * wav) {
-    const char * name = std::getenv("VWEDJAT_TEST_NEMOTRON_DEVICE");
-    init_backends();
-    const ggml_backend_dev_t device = find_device(name ? name : "CPU");
+static void test_encoder_ring(const char * model_path, const char * wav, const char * device_name) {
+    const ggml_backend_dev_t device = find_device(device_name);
     auto ml = ModelLoader::open(model_path);
     Shared s;
     std::unique_ptr<Weights> weights;
@@ -445,14 +457,11 @@ static void test_encoder_ring(const char * model_path, const char * wav) {
         CHECK(norm > 0);
         worst = std::max(worst, std::sqrt(err / norm));
     }
-    const bool quantized_activations = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-                                       ggml_is_quantized(s.enc.layers.at(0).ff1_up->type);
-    // Another ring position sums the same frames in another order: up to 2e-5 on the CPU and
-    // on Metal, 9e-4 (float weights) and 3e-2 (Q8, computed in half precision) on CUDA.
+    // Another ring position sums the same frames in another order: up to 2e-5 on Metal,
+    // 9e-4 (float weights) and 3e-2 (Q8, computed in half precision) on CUDA.
     // Positions that do not follow the ring give 1.1.
-    std::printf("nemotron (%s): the same stream from two ring positions, relative error up to %.1e%s\n", model_path, worst,
-                quantized_activations ? " (not checked: quantized activations)" : "");
-    if (!quantized_activations) CHECK(worst < 0.2);
+    std::printf("nemotron (%s): the same stream from two ring positions, relative error up to %.1e\n", model_path, worst);
+    CHECK(worst < 0.2);
 }
 
 // words that differ between two texts (edit distance over words)
@@ -538,9 +547,9 @@ private:
 //   - A stream's text does not depend on the audio of the streams in its batches: exact,
 //     the graphs have the same shapes in both runs.
 //   - It is the text the stream gets alone, up to a few words: a batch of another size
-//     rounds differently, and a backend that quantizes activations (the CPU with Q8
-//     weights) turns a last-bit difference into another word now and then.
-static void test_batches(const char * model_path, const char * wav) {
+//     rounds differently, which with Q8 weights (computed in half precision on CUDA) is
+//     another word now and then.
+static void test_batches(const char * model_path, const char * wav, const char * device) {
 #ifdef VWEDJAT_TEST_HAS_WAV
     std::ifstream file(wav, std::ios::binary);
     CHECK(file);
@@ -550,8 +559,7 @@ static void test_batches(const char * model_path, const char * wav) {
     audio.samples.resize(std::min(audio.samples.size(), size_t(audio.sample_rate) * 8));
 
     LoadOptions opts;
-    const char * device = std::getenv("VWEDJAT_TEST_NEMOTRON_DEVICE");
-    opts.device = device ? device : "CPU";
+    opts.device = device;
     const auto model = load_model(model_path, opts);
     const StageConfig stage = model->pipeline_config().stages.at(0);
     const size_t chunk = size_t(stage.params.chunk);
@@ -676,15 +684,22 @@ static void test_checkpoints() {
     } else {
         std::printf("skipped the format comparison (set VWEDJAT_TEST_NEMOTRON and VWEDJAT_TEST_NEMOTRON_SAFETENSORS)\n");
     }
-    if (gguf || st) test_encoder_batches(gguf ? gguf : st, wav);
-    if (gguf || st) test_encoder_ring(st ? st : gguf, wav); // float weights when there are some: checked on the CPU too
-    if (!wav || (!gguf && !st)) {
-        std::printf("skipped the transcription (set VWEDJAT_TEST_NEMOTRON_WAV and a checkpoint)\n");
+    if (!gguf && !st) return;
+    const char * device = model_test_device();
+    if (!device) {
+        std::printf("skipped the tests that run the model: they need a GPU\n");
         return;
     }
-    test_batches(gguf ? gguf : st, wav);
-    const std::string a = gguf ? transcribe(gguf, wav) : "";
-    const std::string b = st ? transcribe(st, wav) : "";
+    std::printf("the model runs on %s\n", device);
+    test_encoder_batches(gguf ? gguf : st, wav, device);
+    test_encoder_ring(st ? st : gguf, wav, device);
+    if (!wav) {
+        std::printf("skipped the transcription (set VWEDJAT_TEST_NEMOTRON_WAV)\n");
+        return;
+    }
+    test_batches(gguf ? gguf : st, wav, device);
+    const std::string a = gguf ? transcribe(gguf, wav, device) : "";
+    const std::string b = st ? transcribe(st, wav, device) : "";
     if (gguf && st) CHECK(a == b);
 }
 

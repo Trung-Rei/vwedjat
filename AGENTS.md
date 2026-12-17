@@ -30,9 +30,10 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   VWEDJAT_TEST_NEMOTRON_SAFETENSORS=$D VWEDJAT_TEST_NEMOTRON_WAV=speech.wav ctest --preset cpu-debug
   ```
 
-  `VWEDJAT_TEST_NEMOTRON_DEVICE=<name from vwedjat devices>` runs the batch tests on that
-  device instead of the CPU. Other Nemotron GGUFs on Hugging Face use other schemas and do
-  not load.
+  The tests that run the model need a GPU (they take minutes on a CPU): they use the first
+  GPU, or `VWEDJAT_TEST_NEMOTRON_DEVICE=<name from vwedjat devices>`, and are skipped without
+  one. The weight comparison runs anywhere. Other Nemotron GGUFs on Hugging Face use other
+  schemas and do not load.
 
 ## Conventions
 
@@ -53,7 +54,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 - The engine takes and returns mono float PCM. WAV and HTTP stay in `src/serve/`.
 - Every change keeps `ctest` green and adds tests next to the feature
   (`tests/test_<area>.cpp`). Tests that need a real checkpoint are skipped unless a
-  `VWEDJAT_TEST_*` variable names it.
+  `VWEDJAT_TEST_*` variable names it, and those that run the model are also skipped
+  unless there is a GPU.
 - A block shared by two models moves to `src/layers/`.
 
 ## Models and weights
