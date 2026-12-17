@@ -156,8 +156,8 @@ ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys
 // GraphRunner key of the one-time graph; the chunk graphs take the keys after it
 constexpr uint64_t kPrecomputeKey = 0;
 
-// Memory the chunk graphs may hold together: about 14 MiB per chunk of a shape's batch
-// (measured on Metal with float32 weights), so the largest call's graph fits.
+// Memory the chunk graphs may hold together. A graph grows with the chunks of its call;
+// the one in use is kept whatever its size.
 constexpr size_t kGraphBytes = size_t(2) << 30;
 
 Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batch)
@@ -242,7 +242,7 @@ void Encoder::build(int64_t B, int64_t N, bool fuse, uint64_t key) {
     const int64_t BN = B * N, Tn = T * N;
     const int64_t W = std::min(N, kv / T); // the chunks of a call that stay in the ring
 
-    // per layer about 150 tensors; ggml aborts past the limit
+    // room for every tensor of the graph: ggml aborts past the limit
     ggml_context * ctx = gr_.begin(key, 512 + 224 * size_t(p.n_layer));
     std::vector<ggml_tensor *> stores; // cache write-backs, after every read of the cache
 

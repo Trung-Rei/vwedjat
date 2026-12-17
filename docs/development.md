@@ -5,7 +5,7 @@ batch policy, and the conventions. Coding agents: see also [AGENTS.md](../AGENTS
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/overview-dark.svg">
-  <img alt="vwedjat architecture: clients (OpenAI SDK, the web UI, a live microphone) call vwedjat serve; for each model a Coordinator sends requests through its stages, one thread each; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs on CPU, CUDA or Metal; results stream back the same way. Nemotron ASR has one stage, CosyVoice3 TTS three." src="images/overview-light.svg">
+  <img alt="vwedjat architecture: clients (OpenAI SDK, the web UI, a live microphone) call vwedjat serve; for each model a Coordinator sends requests through its stages, one thread each; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs on CPU, CUDA or Metal; results stream back the same way. Nemotron ASR has three stages, drawn as one box; CosyVoice3 TTS three." src="images/overview-light.svg">
 </picture>
 
 ## How it works

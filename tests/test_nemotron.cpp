@@ -525,7 +525,9 @@ static void test_encoder_ring(const char * model_path, const char * wav, const c
 
 // Several chunks of a stream in one encoder call give what the chunks give one call
 // each, and leave the caches the same for the calls after: slot 0 takes the stream a chunk
-// at a time, slot 1 in calls of different sizes, one of them longer than the ring.
+// at a time, slot 1 in calls of different sizes, one of them longer than the ring. Slot 2
+// takes the same stream a call behind and shares slot 1's calls, at its own place in the
+// stream and in its ring.
 static void test_encoder_chunks(const char * model_path, const char * wav, const char * device_name) {
     const ggml_backend_dev_t device = find_device(device_name);
     auto ml = ModelLoader::open(model_path);
@@ -541,38 +543,43 @@ static void test_encoder_chunks(const char * model_path, const char * wav, const
     const std::vector<float> mel = stream_mel(s, wav, n_chunks);
 
     GraphRunner gr(device);
-    Encoder enc(s, gr, 2, 1);
+    Encoder enc(s, gr, 3, 2);
     const auto it = s.prompt_ids.find("auto");
     const int prompt = it == s.prompt_ids.end() ? -1 : it->second;
-    auto run = [&](int slot, int chunk, int n, std::vector<float> & out) {
+    auto input = [&](int slot, int chunk) {
         const float * frames = mel.data() + size_t(chunk) * p.chunk_frames() * p.n_mels;
-        enc.forward({{slot, frames, std::min(chunk * T, int(p.left_context)), prompt, chunk == 0}}, out, n);
+        return EncoderInput{slot, frames, std::min(chunk * T, int(p.left_context)), prompt, chunk == 0};
     };
-    enc.reset_slot(0);
-    enc.reset_slot(1);
+    for (int slot = 0; slot < 3; ++slot) enc.reset_slot(slot);
     std::vector<float> one, a, b;
     for (int chunk = 0; chunk < n_chunks; ++chunk) {
-        run(0, chunk, 1, one);
+        enc.forward({input(0, chunk)}, one);
         a.insert(a.end(), one.begin(), one.end());
     }
+    const size_t chunk_floats = size_t(T) * p.joint_dim;
     double worst = 0;
-    int chunk = 0;
-    for (const int n : calls) {
-        run(1, chunk, n, b);
-        const size_t from = size_t(chunk) * size_t(T) * p.joint_dim;
-        CHECK(b.size() == size_t(n) * size_t(T) * p.joint_dim);
-        double err = 0, norm = 0;
-        for (size_t j = 0; j < b.size(); ++j) {
-            err  += double(a[from + j] - b[j]) * (a[from + j] - b[j]);
-            norm += double(a[from + j]) * a[from + j];
+    int at[2] = {0, 0}; // the chunks slots 1 and 2 have had
+    for (size_t k = 0; k < calls.size(); ++k) {
+        const int n = calls[k];
+        std::vector<EncoderInput> items;
+        for (int j = 0; j < (k == 0 ? 1 : 2); ++j) items.push_back(input(1 + j, at[j])); // slot 2 starts a call later
+        enc.forward(items, b, n);
+        CHECK(b.size() == items.size() * size_t(n) * chunk_floats);
+        for (size_t g = 0; g < items.size(); ++g) {
+            const size_t from = size_t(at[g]) * chunk_floats, to = g * size_t(n) * chunk_floats;
+            double err = 0, norm = 0;
+            for (size_t j = 0; j < size_t(n) * chunk_floats; ++j) {
+                err  += double(a[from + j] - b[to + j]) * (a[from + j] - b[to + j]);
+                norm += double(a[from + j]) * a[from + j];
+            }
+            CHECK(norm > 0);
+            worst = std::max(worst, std::sqrt(err / norm));
+            at[g] += n;
         }
-        CHECK(norm > 0);
-        worst = std::max(worst, std::sqrt(err / norm));
-        chunk += n;
     }
-    // The products of a longer call sum in another order: 9e-3 on CUDA with float weights.
+    // The products of a longer call sum in another order: 1e-2 on CUDA with float weights.
     // A mask that leaves a chunk the ring's oldest block gives 0.47, one that leaves it the
-    // chunks after it 1.0.
+    // chunks after it 1.0, the first stream's mask for the second 0.83.
     const bool unchecked = quantized_activations(device, s);
     std::printf("nemotron (%s): calls of several chunks against a chunk a call, relative error up to %.1e%s\n", model_path, worst,
                 unchecked ? " (not checked: quantized activations)" : "");
@@ -586,7 +593,6 @@ static void test_encoder_chunks(const char * model_path, const char * wav, const
         }
         return std::sqrt(err / norm);
     };
-    const size_t chunk_floats = size_t(T) * p.joint_dim;
 
     // A stream at its end fills a longer call with zero frames: the chunks it has come out
     // the same. Three chunks of the stream in a call of five.
