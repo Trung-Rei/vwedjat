@@ -173,6 +173,14 @@ struct EncoderInput {
     bool          first        = false;   // mel starts with the stream's first chunk: first_pad() zero frames, then its frames
 };
 
+// The relative shift of Transformer-XL (NeMo's rel_shift), for keys oldest first. scores
+// [n_pos, n_frames, r]: column i holds frame i's scores for n_pos keys in a row, oldest first;
+// a frame's keys start a row after those of the frame before, frame 0's at row 1. Returns
+// [n_keys, n_frames, r] with the scores at their keys' rows, without those past the last
+// key; the other pairs get a zero or a neighbour's score, for a mask to drop.
+// n_keys >= n_pos.
+ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys);
+
 // Cache-aware FastConformer, the same number of chunks of each of several streams per call.
 // Keeps the attention K/V and conv caches of `max_slots` streams on the device; a call takes
 // up to `max_batch` of them.

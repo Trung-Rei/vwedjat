@@ -150,6 +150,44 @@ static void test_detokenize() {
     CHECK(dec.detokenize(0, {1}) == "hello");
 }
 
+// The position scores of a frame land on the keys they are for.
+static void test_rel_shift() {
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu) { init_backends(); cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU); }
+    CHECK(cpu);
+    GraphRunner gr(cpu, 1);
+    // chunks of 2 frames, 6 keys in the ring, a call of 3 chunks: 7 positions, as the
+    // encoder's kv + chunk - 1, and 12 keys
+    const int64_t n_pos = 7, n_frames = 6, n_keys = 12, r = 2;
+    ggml_context * ctx = gr.begin();
+    ggml_tensor *  in  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_pos, n_frames, r);
+    ggml_set_input(in);
+    ggml_tensor * out = rel_shift(ctx, in, n_keys);
+    ggml_set_output(out);
+    ggml_cgraph * gf = gr.graph(out);
+    gr.alloc(gf);
+    const auto score = [](int64_t p, int64_t i, int64_t k) { return float(1 + p + 10 * i + 100 * k); };
+    std::vector<float> a(size_t(n_pos * n_frames * r));
+    for (int64_t k = 0; k < r; ++k) {
+        for (int64_t i = 0; i < n_frames; ++i) {
+            for (int64_t p = 0; p < n_pos; ++p) a[size_t((k * n_frames + i) * n_pos + p)] = score(p, i, k);
+        }
+    }
+    ggml_backend_tensor_set(in, a.data(), 0, ggml_nbytes(in));
+    gr.compute(gf);
+    CHECK(out->ne[0] == n_keys && out->ne[1] == n_frames && out->ne[2] == r);
+    std::vector<float> b(size_t(n_keys * n_frames * r));
+    ggml_backend_tensor_get(out, b.data(), 0, ggml_nbytes(out));
+    for (int64_t k = 0; k < r; ++k) {
+        for (int64_t i = 0; i < n_frames; ++i) {
+            // a later frame's last positions are keys after the newest: not there
+            for (int64_t p = 0; p < n_pos && p + i + 1 < n_keys; ++p) {
+                CHECK(b[size_t((k * n_frames + i) * n_keys + p + i + 1)] == score(p, i, k));
+            }
+        }
+    }
+}
+
 // max |a - b|
 static double max_diff(const std::vector<float> & a, const std::vector<float> & b) {
     CHECK(a.size() == b.size());
@@ -477,9 +515,8 @@ static void test_encoder_ring(const char * model_path, const char * wav, const c
         CHECK(norm > 0);
         worst = std::max(worst, std::sqrt(err / norm));
     }
-    // Another ring position sums the same frames in another order: up to 2e-5 on Metal,
-    // 9e-4 on CUDA with float weights.
-    // Positions that do not follow the ring give 1.1.
+    // Another ring position sums the same frames in another order: up to 3e-3 on CUDA with
+    // float weights. Positions that do not follow the ring give 1.0.
     const bool unchecked = quantized_activations(device, s);
     std::printf("nemotron (%s): the same stream from two ring positions, relative error up to %.1e%s\n", model_path, worst,
                 unchecked ? " (not checked: quantized activations)" : "");
@@ -533,8 +570,9 @@ static void test_encoder_chunks(const char * model_path, const char * wav, const
         worst = std::max(worst, std::sqrt(err / norm));
         chunk += n;
     }
-    // The products of a longer call sum in another order: 6e-3 on CUDA with float weights.
-    // Cache frames picked a chunk off give 0.44.
+    // The products of a longer call sum in another order: 9e-3 on CUDA with float weights.
+    // A mask that leaves a chunk the ring's oldest block gives 0.47, one that leaves it the
+    // chunks after it 1.0.
     const bool unchecked = quantized_activations(device, s);
     std::printf("nemotron (%s): calls of several chunks against a chunk a call, relative error up to %.1e%s\n", model_path, worst,
                 unchecked ? " (not checked: quantized activations)" : "");
@@ -817,6 +855,7 @@ static void test_checkpoints() {
 int main() {
     test_features();
     test_detokenize();
+    test_rel_shift();
     test_checkpoints();
     std::printf("test_nemotron: ok\n");
     return 0;
