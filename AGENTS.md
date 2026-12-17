@@ -39,6 +39,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   `VWEDJAT_TEST_ZIPFORMER_OFFLINE=<folder with config.json and model.safetensors>` and
   `VWEDJAT_TEST_ZIPFORMER_WAVS=<a.wav,b.wav,...>` (16 kHz mono, different lengths).
   `VWEDJAT_TEST_DEVICE=CPU` picks the device (default: the first GPU, else the CPU).
+  Moshi: `VWEDJAT_TEST_MOSHI=<GGUF from tools/convert/moshi_to_gguf.py>` and
+  `VWEDJAT_TEST_MOSHI_REF=<folder of moshi-ggml outputs>`; `tests/test_moshi.cpp` lists the files.
 
 ## Conventions
 
@@ -127,6 +129,15 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **Fetched headers keep their archive time** with `DOWNLOAD_EXTRACT_TIMESTAMP TRUE`: after a
   version bump, objects built against the old header are not rebuilt and mix two ABIs
   (a crash in httplib). Keep it `FALSE`.
+- **Moshi feeds back its raw output.** The LM's next input is the frame it generated,
+  G[t]; the aligned frame (text and codebook 0 of G[t-1], codebooks 1.. of G[t]) only goes
+  to the decoder. Feeding the aligned frame back shifts the codebooks against each other.
+  The LM's first step reads initial tokens only and outputs nothing.
+- **Mimi's downsampling conv pads its first frame by repeating the first sample**; the
+  SEANet convs pad with zeros.
+- **Mimi's attention ring at wraparound.** Mimi stores both keys of a 25 Hz pair before
+  either query; once the 250-position ring wraps, the first query masks the slot the
+  second key overwrites.
 - **`CPPHTTPLIB_OPENSSL_SUPPORT` changes httplib's classes.** Every file that includes
   `httplib.h` must see the same value, so it is set on the `httplib` target
   (`cmake/httplib.cmake`), never on one library or test.
