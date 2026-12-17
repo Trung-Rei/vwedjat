@@ -87,12 +87,15 @@ None of the defaults waits: a batch runs as soon as something is ready.
 
 | Model | Pipeline | Network files |
 |---|---|---|
-| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [nemotron_frames] → `decoder` [session] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
+| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [nemotron_frames] → `decoder` [nemotron_frames] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
-the CPU work of the first and the last does not hold back the encoder's thread.
+the CPU work of the first and the last does not hold back the encoder's thread. sglang-omni
+also has a second model path for uploaded files, which encodes a whole file in one call. Here a
+file and a live stream take the same path: a stream that has several chunks waiting gives up to
+32 of them to one encoder call, and the caches carry it into the next.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -235,7 +238,8 @@ captured for) writes its own policy in its folder; the framework does not change
 A policy sees a `Request`, not the runner's state. When the shape of an item depends
 on that state, the runner groups the batch itself in `run_batch()` and runs one graph
 per group: Nemotron's first chunk of a stream has fewer mel frames than the later
-ones, which only its runner knows. `vwedjat_stage_batch_size` then counts the
+ones, and its streams can have different numbers of chunks waiting, which only its
+runner knows. `vwedjat_stage_batch_size` then counts the
 scheduler's batch, which can be more than one graph.
 
 1. Derive from `BatchPolicy` (`<vwedjat/batch_policy.hpp>`) and implement `select()`:

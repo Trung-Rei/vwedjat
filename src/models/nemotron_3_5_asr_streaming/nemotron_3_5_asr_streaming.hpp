@@ -170,9 +170,9 @@ struct EncoderInput {
     int           prompt       = -1;      // language prompt id, -1 for none
 };
 
-// Cache-aware FastConformer, one chunk of each of several streams per call. Keeps the
-// attention K/V and conv caches of `max_slots` streams on the device; a call takes up to
-// `max_batch` of them.
+// Cache-aware FastConformer, the same number of chunks of each of several streams per call.
+// Keeps the attention K/V and conv caches of `max_slots` streams on the device; a call takes
+// up to `max_batch` of them.
 class Encoder {
 public:
     Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batch);
@@ -182,9 +182,12 @@ public:
 
     // One graph for the items' chunks, which all have n_frames mel frames
     // (first_chunk_mel() for a stream's first chunk, else chunk_mel()); the streams can
-    // be at different points. At most one item per slot. out: for item i, chunk_enc()
-    // joint-projected frames of joint_dim floats from i * chunk_enc() * joint_dim.
-    void forward(const std::vector<EncoderInput> & items, int n_frames, std::vector<float> & out);
+    // be at different points. At most one item per slot. n_chunks: chunks of each item, one
+    // every chunk_frames() mel frames from item.mel; the weights are read once for all of
+    // them, and a chunk gives what it gives in a call of its own, up to rounding. A first
+    // chunk comes alone. out: for item i, n_chunks * chunk_enc() joint-projected frames of
+    // joint_dim floats from i * n_chunks * chunk_enc() * joint_dim.
+    void forward(const std::vector<EncoderInput> & items, int n_frames, std::vector<float> & out, int n_chunks = 1);
 
     // A new stream starts in this slot. ring_block: the block of the attention cache its first
     // chunk goes to. Every position gives the same stream up to rounding; streams start at 0 so
@@ -193,7 +196,7 @@ public:
 
 private:
     void precompute();
-    void build(int64_t B, int n_frames, bool fuse, uint64_t key);
+    void build(int64_t B, int64_t N, int n_frames, bool fuse, uint64_t key);
 
     const Shared &        s_;
     GraphRunner &         gr_;

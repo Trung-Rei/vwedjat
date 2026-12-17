@@ -1,6 +1,6 @@
 // Nemotron 3.5 ASR Streaming 0.6B: cache-aware FastConformer encoder + RNNT head.
 //
-// Pipeline:  features [session] -> encoder [nemotron_frames] -> decoder [session]
+// Pipeline:  features [session] -> encoder [nemotron_frames] -> decoder [nemotron_frames]
 //            PCM chunk -> mel frames -> Encoder (cache per slot) -> Decoder (RNNT greedy) -> text
 //
 // Checkpoints, both in https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b:
@@ -278,7 +278,9 @@ namespace {
 
 // A stream runs as soon as it has input, at most `chunk` units a step: the front end
 // emits the frames it can, and waiting for a round number of them would delay a live
-// stream by up to a chunk. Once the input is consumed, one Decode item flushes the stream.
+// stream by up to a chunk. `chunk` is what one encoder call takes of a stream, so a stream
+// with more waiting (an uploaded file) moves that much a step. Once the input is consumed,
+// one Decode item flushes the stream.
 class FramesPolicy : public BatchPolicy {
 public:
     explicit FramesPolicy(const SchedulerParams & params) : params_(params) {}
@@ -382,6 +384,12 @@ private:
     std::vector<Stream>       streams_;
 };
 
+// An encoder call reads every weight once, however many chunks it encodes. A stream with
+// several chunks waiting (an uploaded file, a live stream that fell behind) gives a call up
+// to kMaxChunks of them, and a call holds kCallChunks for all its streams: its graph's
+// memory grows with them.
+constexpr int kMaxChunks = 32, kCallChunks = 128;
+
 // Mel frames in, joint-projected encoder frames out. The encoder consumes mel frames in
 // NeMo's cache-aware geometry: a first chunk of first_chunk_mel() frames, then
 // chunk_mel() frames that overlap the previous chunk by pre_encode_cache.
@@ -419,27 +427,54 @@ public:
             out.push_back({item.id, {}, item.phase == Phase::Decode});
         }
 
-        // One encoder graph per round for the streams whose next chunk has the same
-        // number of mel frames: first chunks together, later chunks together.
         const size_t step = size_t(s_.p.chunk_enc()) * s_.p.joint_dim;
+        auto encode = [&](int64_t frames, int chunks) {
+            encoder_->forward(group_, int(frames), enc_, chunks);
+            for (size_t g = 0; g < items_.size(); ++g) {
+                std::vector<float> & dst = out[items_[g]].data.features;
+                dst.insert(dst.end(), enc_.begin() + std::ptrdiff_t(g * step * size_t(chunks)),
+                           enc_.begin() + std::ptrdiff_t((g + 1) * step * size_t(chunks)));
+                advance(*streams[items_[g]], chunks);
+            }
+        };
+        auto add = [&](size_t i) {
+            const Stream & st = *streams[i];
+            group_.push_back({batch.items[i].slot, st.mel.data(), st.cache_filled, prompt_});
+            items_.push_back(i);
+        };
         for (;;) {
             bool ran = false;
-            for (const int64_t frames : {s_.p.first_chunk_mel(), s_.p.chunk_mel()}) {
+            // first chunks have their own number of mel frames: a call for them
+            group_.clear();
+            items_.clear();
+            for (size_t i = 0; i < n; ++i) {
+                if (streams[i]->first && ready(*streams[i]) > 0) add(i);
+            }
+            if (!group_.empty()) {
+                encode(s_.p.first_chunk_mel(), 1);
+                ran = true;
+            }
+            // Later chunks: a call takes the same number from each of its streams. Of the
+            // sizes, the one that moves the most chunks; the longer call when two move as many.
+            // Streams share powers of two, so that the shapes in use stay few; a stream alone
+            // gives all it has.
+            int best = 0, best_streams = 0;
+            for (int chunks = 1; chunks <= kMaxChunks; ++chunks) {
+                int with = 0;
+                for (size_t i = 0; i < n; ++i) with += !streams[i]->first && ready(*streams[i]) >= chunks;
+                with = std::min(with, (chunks & (chunks - 1)) == 0 ? kCallChunks / chunks : 1);
+                if (with > 0 && chunks * with >= best * best_streams) {
+                    best         = chunks;
+                    best_streams = with;
+                }
+            }
+            if (best > 0) {
                 group_.clear();
                 items_.clear();
-                for (size_t i = 0; i < n; ++i) {
-                    const Stream & st = *streams[i];
-                    if (next_chunk(st) != frames || int64_t(st.mel.size() / s_.p.n_mels) < frames) continue;
-                    group_.push_back({batch.items[i].slot, st.mel.data(), st.cache_filled, prompt_});
-                    items_.push_back(i);
+                for (size_t i = 0; i < n && int(group_.size()) < best_streams; ++i) {
+                    if (!streams[i]->first && ready(*streams[i]) >= best) add(i);
                 }
-                if (group_.empty()) continue;
-                encoder_->forward(group_, int(frames), enc_);
-                for (size_t g = 0; g < items_.size(); ++g) {
-                    std::vector<float> & dst = out[items_[g]].data.features;
-                    dst.insert(dst.end(), enc_.begin() + std::ptrdiff_t(g * step), enc_.begin() + std::ptrdiff_t((g + 1) * step));
-                    advance(*streams[items_[g]]);
-                }
+                encode(s_.p.chunk_mel(), best);
                 ran = true;
             }
             if (!ran) break;
@@ -454,13 +489,19 @@ private:
         int                cache_filled = 0; // encoder frames in the attention cache
     };
 
-    int64_t next_chunk(const Stream & st) const { return st.first ? s_.p.first_chunk_mel() : s_.p.chunk_mel(); }
-
-    // the stream moves past the chunk the encoder consumed
-    void advance(Stream & st) {
+    // whole chunks the stream has the mel frames for
+    int ready(const Stream & st) const {
         const Params & p = s_.p;
-        const int64_t n = next_chunk(st);
-        st.cache_filled = std::min(st.cache_filled + int(p.chunk_enc()), int(p.left_context));
+        const int64_t frames = int64_t(st.mel.size() / p.n_mels);
+        if (st.first) return frames >= p.first_chunk_mel() ? 1 : 0;
+        return frames >= p.chunk_mel() ? int((frames - p.chunk_mel()) / p.chunk_frames()) + 1 : 0;
+    }
+
+    // the stream moves past the chunks the encoder consumed
+    void advance(Stream & st, int chunks) {
+        const Params & p = s_.p;
+        const int64_t n = p.first_chunk_mel();
+        st.cache_filled = int(std::min(st.cache_filled + chunks * p.chunk_enc(), int64_t(p.left_context)));
 
         // keep pre_encode_cache frames of overlap for the next chunk
         const int64_t overlap = p.pre_encode_cache;
@@ -472,7 +513,7 @@ private:
                 st.mel.erase(st.mel.begin(), st.mel.begin() + (n - overlap) * p.n_mels);
             }
         } else {
-            st.mel.erase(st.mel.begin(), st.mel.begin() + p.chunk_frames() * p.n_mels);
+            st.mel.erase(st.mel.begin(), st.mel.begin() + chunks * p.chunk_frames() * p.n_mels);
         }
     }
 
@@ -590,8 +631,9 @@ public:
         const Params & p = s_.p;
         SchedulerParams features, encoder, decoder; // units: PCM samples, floats of mel frames, floats of encoder frames
         features.chunk = p.chunk_samples();
-        encoder.chunk  = p.chunk_frames() * p.n_mels;  // the runner regroups frames into the encoder's chunks
-        decoder.chunk  = p.chunk_enc() * p.joint_dim;
+        // a step takes what a stream has waiting, up to the chunks one encoder call takes
+        encoder.chunk  = kMaxChunks * p.chunk_frames() * p.n_mels;  // the runner regroups frames into the encoder's chunks
+        decoder.chunk  = kMaxChunks * p.chunk_enc() * p.joint_dim;
         return {{
             {"features", SchedulerKind::Session, features, "encoder"},
             {"encoder",  SchedulerKind::Session, encoder,  "decoder"},
@@ -600,7 +642,7 @@ public:
     }
 
     std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig & stage) const override {
-        if (stage.name == "encoder") return std::make_unique<FramesPolicy>(stage.params);
+        if (stage.name == "encoder" || stage.name == "decoder") return std::make_unique<FramesPolicy>(stage.params);
         return nullptr;
     }
 

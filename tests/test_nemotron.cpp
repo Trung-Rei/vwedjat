@@ -403,16 +403,10 @@ static void test_encoder_batches(const char * model_path, const char * wav, cons
 
 // The attention cache is a ring of chunks: what a stream gets must not depend on where its
 // ring stands.
-static void test_encoder_ring(const char * model_path, const char * wav, const char * device_name) {
-    const ggml_backend_dev_t device = find_device(device_name);
-    auto ml = ModelLoader::open(model_path);
-    Shared s;
-    std::unique_ptr<Weights> weights;
-    load(*ml, device, s, weights);
+// Mel frames of n_chunks chunks of a stream (and the frames the last one reads past its
+// end): of the recording when there is one, else of tones.
+static std::vector<float> stream_mel(const Shared & s, const char * wav, int n_chunks) {
     const Params & p = s.p;
-
-    const int T = int(p.chunk_enc()), window = int(p.left_context) / T + 1;
-    const int n_chunks = window + 3; // the ring wraps
     std::vector<float> pcm(size_t(n_chunks + 2) * p.chunk_frames() * p.hop_length), mel;
     for (size_t i = 0; i < pcm.size(); ++i) {
         const double t = double(i) / p.sample_rate;
@@ -432,6 +426,20 @@ static void test_encoder_ring(const char * model_path, const char * wav, const c
     (void) wav;
 #endif
     Features(s).compute(pcm.data(), pcm.size(), /*pad_left =*/ true, mel);
+    return mel;
+}
+
+static void test_encoder_ring(const char * model_path, const char * wav, const char * device_name) {
+    const ggml_backend_dev_t device = find_device(device_name);
+    auto ml = ModelLoader::open(model_path);
+    Shared s;
+    std::unique_ptr<Weights> weights;
+    load(*ml, device, s, weights);
+    const Params & p = s.p;
+
+    const int T = int(p.chunk_enc()), window = int(p.left_context) / T + 1;
+    const int n_chunks = window + 3; // the ring wraps
+    const std::vector<float> mel = stream_mel(s, wav, n_chunks);
 
     GraphRunner gr(device);
     Encoder enc(s, gr, 2, 1);
@@ -461,6 +469,60 @@ static void test_encoder_ring(const char * model_path, const char * wav, const c
     // 9e-4 (float weights) and 3e-2 (Q8, computed in half precision) on CUDA.
     // Positions that do not follow the ring give 1.1.
     std::printf("nemotron (%s): the same stream from two ring positions, relative error up to %.1e\n", model_path, worst);
+    CHECK(worst < 0.2);
+}
+
+// Several chunks of a stream in one encoder call give what the chunks give one call
+// each, and leave the caches the same for the calls after: slot 0 takes the stream a chunk
+// at a time, slot 1 in calls of different sizes, one of them longer than the ring.
+static void test_encoder_chunks(const char * model_path, const char * wav, const char * device_name) {
+    const ggml_backend_dev_t device = find_device(device_name);
+    auto ml = ModelLoader::open(model_path);
+    Shared s;
+    std::unique_ptr<Weights> weights;
+    load(*ml, device, s, weights);
+    const Params & p = s.p;
+
+    const int T = int(p.chunk_enc()), window = int(p.left_context) / T + 1;
+    const std::vector<int> calls = {1, 2, 5, window + 2, 1, 3}; // the first chunk comes alone
+    int n_chunks = 0;
+    for (const int n : calls) n_chunks += n;
+    const std::vector<float> mel = stream_mel(s, wav, n_chunks);
+
+    GraphRunner gr(device);
+    Encoder enc(s, gr, 2, 1);
+    const auto it = s.prompt_ids.find("auto");
+    const int prompt = it == s.prompt_ids.end() ? -1 : it->second;
+    auto run = [&](int slot, int chunk, int n, std::vector<float> & out) {
+        const float * frames = mel.data() + size_t(chunk) * p.chunk_frames() * p.n_mels;
+        enc.forward({{slot, frames, std::min(chunk * T, int(p.left_context)), prompt}},
+                    int(chunk == 0 ? p.first_chunk_mel() : p.chunk_mel()), out, n);
+    };
+    enc.reset_slot(0);
+    enc.reset_slot(1);
+    std::vector<float> one, a, b;
+    for (int chunk = 0; chunk < n_chunks; ++chunk) {
+        run(0, chunk, 1, one);
+        a.insert(a.end(), one.begin(), one.end());
+    }
+    double worst = 0;
+    int chunk = 0;
+    for (const int n : calls) {
+        run(1, chunk, n, b);
+        const size_t from = size_t(chunk) * size_t(T) * p.joint_dim;
+        CHECK(b.size() == size_t(n) * size_t(T) * p.joint_dim);
+        double err = 0, norm = 0;
+        for (size_t j = 0; j < b.size(); ++j) {
+            err  += double(a[from + j] - b[j]) * (a[from + j] - b[j]);
+            norm += double(a[from + j]) * a[from + j];
+        }
+        CHECK(norm > 0);
+        worst = std::max(worst, std::sqrt(err / norm));
+        chunk += n;
+    }
+    // The products of a longer call sum in another order: 6e-3 on CUDA with float weights.
+    // Cache frames picked a chunk off give 0.44.
+    std::printf("nemotron (%s): calls of several chunks against a chunk a call, relative error up to %.1e\n", model_path, worst);
     CHECK(worst < 0.2);
 }
 
@@ -693,6 +755,7 @@ static void test_checkpoints() {
     std::printf("the model runs on %s\n", device);
     test_encoder_batches(gguf ? gguf : st, wav, device);
     test_encoder_ring(st ? st : gguf, wav, device);
+    test_encoder_chunks(st ? st : gguf, wav, device);
     if (!wav) {
         std::printf("skipped the transcription (set VWEDJAT_TEST_NEMOTRON_WAV)\n");
         return;

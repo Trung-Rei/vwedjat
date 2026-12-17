@@ -69,14 +69,16 @@ static void check_nemotron(const Model & m) {
     CHECK(config.stages[2].name == "decoder"  && config.stages[2].next.empty());
     CHECK(config.stages[0].params.chunk == 16 * 160); // (1 + 1) * 8 mel frames of 160 samples
     CHECK(std::string(stage_batch_policy(m, config.stages[0])->name()) == "session");
-    CHECK(std::string(stage_batch_policy(m, config.stages[2])->name()) == "session");
+    CHECK(std::string(stage_batch_policy(m, config.stages[2])->name()) == "nemotron_frames");
 
     // the encoder runs a stream on the frames it has: the front end's first chunk is a
     // frame short of 16, and waiting for it would delay a live stream by a chunk
     const SchedulerParams & enc = config.stages[1].params;
     Scheduler s(enc, stage_batch_policy(m, config.stages[1]));
     CHECK(std::string(s.policy().name()) == "nemotron_frames");
-    const int64_t frame = enc.chunk / 16;
+    // a step takes up to 32 chunks of 16 mel frames: what one encoder call takes of a stream
+    const int64_t chunk = enc.chunk / 32, frame = chunk / 16;
+    CHECK(chunk * 32 == enc.chunk && frame * 16 == chunk);
     std::vector<RequestId> ids;
     for (int i = 0; i < enc.max_batch_seqs + 1; ++i) {
         ids.push_back(s.submit());
@@ -87,9 +89,9 @@ static void check_nemotron(const Model & m) {
     CHECK(int(batch.items.size()) == enc.max_batch_seqs); // streams share a batch, up to max_batch_seqs
     CHECK(batch.items[0].n_units == 15 * frame);
     s.commit(batch);
-    // at most a chunk a step, then one Decode item to flush the stream
-    s.push_input(ids[0], 20 * frame, /*close =*/ true);
-    for (const int64_t units : {16 * frame, 4 * frame}) {
+    // at most 32 chunks a step, then one Decode item to flush the stream
+    s.push_input(ids[0], enc.chunk + 4 * frame, /*close =*/ true);
+    for (const int64_t units : {enc.chunk, 4 * frame}) {
         for (;;) {
             CHECK(s.next_batch(batch));
             const auto it = std::find_if(batch.items.begin(), batch.items.end(), [&](const BatchItem & b) { return b.id == ids[0]; });
