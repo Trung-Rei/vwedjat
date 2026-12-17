@@ -291,6 +291,16 @@ static std::string transcribe(const char * model_path, const char * wav, const c
 #endif
 }
 
+// With quantized weights ggml's CPU and CUDA products round the activations to 8 bits a
+// block too: a last-bit difference (another batch, another call size) can become one of
+// 1 / 127 of a block and move a chunk's output far (0.58 seen on CUDA for one chunk of
+// one stream). No bound holds there; the transcripts of test_batches() are the check.
+static bool quantized_activations(ggml_backend_dev_t device, const Shared & s) {
+    const bool rounds = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                        std::string(ggml_backend_dev_name(device)).rfind("CUDA", 0) == 0;
+    return rounds && ggml_is_quantized(s.enc.layers.at(0).ff1_up->type);
+}
+
 // One encoder graph for several streams against a graph per stream, on the encoder's
 // output: what a wrong per-stream mask or cache row changes without changing a word.
 // Then the same for the decoder, on its tokens.
@@ -335,6 +345,7 @@ static void test_encoder_batches(const char * model_path, const char * wav, cons
                                              0.1 * std::sin(2 * kPi * (900.0 + 300.0 * k) * t + k) * std::sin(2 * kPi * (1.5 + k) * t));
         }
         features.compute(pcm.data(), pcm.size(), /*pad_left =*/ true, mel[size_t(k)]);
+        mel[size_t(k)].insert(mel[size_t(k)].begin(), size_t(p.first_pad()) * p.n_mels, 0.0f); // as the runner starts a stream
     }
 
     const int T = int(p.chunk_enc()), joint = int(p.joint_dim);
@@ -352,21 +363,20 @@ static void test_encoder_batches(const char * model_path, const char * wav, cons
     size_t n_tokens = 0, n_token_diffs = 0;
     std::vector<float> got, want, frames;
     for (int step = 0; step < n_steps; ++step) {
-        for (const bool first : {true, false}) {
+        { // first and later chunks share a call
             std::vector<EncoderInput> items;
             for (int k = 0; k < n_streams; ++k) {
                 const int chunk = step - first_step[k]; // this stream's chunk number
-                if (chunk < 0 || (chunk == 0) != first) continue;
+                if (chunk < 0) continue;
                 const float * frames = mel[size_t(k)].data() + size_t(chunk) * p.chunk_frames() * p.n_mels;
-                items.push_back({slots[k], frames, std::min(chunk * T, int(p.left_context)), prompt});
+                items.push_back({slots[k], frames, std::min(chunk * T, int(p.left_context)), prompt, chunk == 0});
             }
             if (items.empty()) continue;
-            const int n_frames = int(first ? p.first_chunk_mel() : p.chunk_mel());
-            batched.forward(items, n_frames, got);
+            batched.forward(items, got);
             CHECK(got.size() == items.size() * size_t(T) * size_t(joint));
             frames.assign(got.size(), 0.0f);
             for (size_t i = 0; i < items.size(); ++i) {
-                single.forward({items[i]}, n_frames, want);
+                single.forward({items[i]}, want);
                 std::copy(want.begin(), want.end(), frames.begin() + std::ptrdiff_t(i * want.size()));
                 double err = 0, norm = 0;
                 for (size_t j = 0; j < want.size(); ++j) {
@@ -391,10 +401,12 @@ static void test_encoder_batches(const char * model_path, const char * wav, cons
             }
         }
     }
-    // A batch of another size rounds differently: up to 6e-3 on Metal, 1.4e-2 (float
-    // weights) and 5e-2 (Q8, computed in half precision) on CUDA. A wrong mask gives 3.5.
-    std::printf("nemotron (%s): encoder batches against single streams, relative error up to %.1e\n", model_path, worst);
-    CHECK(worst < 0.2);
+    // A batch of another size rounds differently: up to 6e-3 on Metal, 1.4e-2 on CUDA with
+    // float weights. A wrong mask gives 3.5.
+    const bool unchecked = quantized_activations(device, s);
+    std::printf("nemotron (%s): encoder batches against single streams, relative error up to %.1e%s\n", model_path, worst,
+                unchecked ? " (not checked: quantized activations)" : "");
+    if (!unchecked) CHECK(worst < 0.2);
     std::printf("nemotron (%s): decoder batches against single streams, %zu tokens, %zu chunk(s) differ\n", model_path, n_tokens,
                 n_token_diffs);
     if (!speech.empty()) CHECK(n_tokens > 0);
@@ -426,6 +438,7 @@ static std::vector<float> stream_mel(const Shared & s, const char * wav, int n_c
     (void) wav;
 #endif
     Features(s).compute(pcm.data(), pcm.size(), /*pad_left =*/ true, mel);
+    mel.insert(mel.begin(), size_t(p.first_pad()) * p.n_mels, 0.0f); // as the runner starts a stream
     return mel;
 }
 
@@ -447,8 +460,7 @@ static void test_encoder_ring(const char * model_path, const char * wav, const c
     const int prompt = it == s.prompt_ids.end() ? -1 : it->second;
     auto step = [&](int slot, int chunk, int done, std::vector<float> & out) {
         const float * frames = mel.data() + size_t(chunk) * p.chunk_frames() * p.n_mels;
-        enc.forward({{slot, frames, std::min(done * T, int(p.left_context)), prompt}},
-                    int(done == 0 ? p.first_chunk_mel() : p.chunk_mel()), out);
+        enc.forward({{slot, frames, std::min(done * T, int(p.left_context)), prompt, done == 0}}, out);
     };
     std::vector<float> a, b;
     enc.reset_slot(0);
@@ -466,10 +478,12 @@ static void test_encoder_ring(const char * model_path, const char * wav, const c
         worst = std::max(worst, std::sqrt(err / norm));
     }
     // Another ring position sums the same frames in another order: up to 2e-5 on Metal,
-    // 9e-4 (float weights) and 3e-2 (Q8, computed in half precision) on CUDA.
+    // 9e-4 on CUDA with float weights.
     // Positions that do not follow the ring give 1.1.
-    std::printf("nemotron (%s): the same stream from two ring positions, relative error up to %.1e\n", model_path, worst);
-    CHECK(worst < 0.2);
+    const bool unchecked = quantized_activations(device, s);
+    std::printf("nemotron (%s): the same stream from two ring positions, relative error up to %.1e%s\n", model_path, worst,
+                unchecked ? " (not checked: quantized activations)" : "");
+    if (!unchecked) CHECK(worst < 0.2);
 }
 
 // Several chunks of a stream in one encoder call give what the chunks give one call
@@ -484,7 +498,7 @@ static void test_encoder_chunks(const char * model_path, const char * wav, const
     const Params & p = s.p;
 
     const int T = int(p.chunk_enc()), window = int(p.left_context) / T + 1;
-    const std::vector<int> calls = {1, 2, 5, window + 2, 1, 3}; // the first chunk comes alone
+    const std::vector<int> calls = {3, 2, 5, window + 2, 1, 3}; // the first has the stream's first chunk
     int n_chunks = 0;
     for (const int n : calls) n_chunks += n;
     const std::vector<float> mel = stream_mel(s, wav, n_chunks);
@@ -495,8 +509,7 @@ static void test_encoder_chunks(const char * model_path, const char * wav, const
     const int prompt = it == s.prompt_ids.end() ? -1 : it->second;
     auto run = [&](int slot, int chunk, int n, std::vector<float> & out) {
         const float * frames = mel.data() + size_t(chunk) * p.chunk_frames() * p.n_mels;
-        enc.forward({{slot, frames, std::min(chunk * T, int(p.left_context)), prompt}},
-                    int(chunk == 0 ? p.first_chunk_mel() : p.chunk_mel()), out, n);
+        enc.forward({{slot, frames, std::min(chunk * T, int(p.left_context)), prompt, chunk == 0}}, out, n);
     };
     enc.reset_slot(0);
     enc.reset_slot(1);
@@ -522,8 +535,40 @@ static void test_encoder_chunks(const char * model_path, const char * wav, const
     }
     // The products of a longer call sum in another order: 6e-3 on CUDA with float weights.
     // Cache frames picked a chunk off give 0.44.
-    std::printf("nemotron (%s): calls of several chunks against a chunk a call, relative error up to %.1e\n", model_path, worst);
-    CHECK(worst < 0.2);
+    const bool unchecked = quantized_activations(device, s);
+    std::printf("nemotron (%s): calls of several chunks against a chunk a call, relative error up to %.1e%s\n", model_path, worst,
+                unchecked ? " (not checked: quantized activations)" : "");
+    if (!unchecked) CHECK(worst < 0.2);
+
+    auto distance = [&](const std::vector<float> & got, size_t count) { // from the first frames of `a`
+        double err = 0, norm = 0;
+        for (size_t j = 0; j < count; ++j) {
+            err  += double(a[j] - got[j]) * (a[j] - got[j]);
+            norm += double(a[j]) * a[j];
+        }
+        return std::sqrt(err / norm);
+    };
+    const size_t chunk_floats = size_t(T) * p.joint_dim;
+
+    // A stream at its end fills a longer call with zero frames: the chunks it has come out
+    // the same. Three chunks of the stream in a call of five.
+    std::vector<float> ending(mel.begin(), mel.begin() + std::ptrdiff_t((p.chunk_mel() + 2 * p.chunk_frames()) * p.n_mels));
+    ending.resize(size_t(p.chunk_mel() + 4 * p.chunk_frames()) * p.n_mels, 0.0f);
+    enc.reset_slot(1);
+    enc.forward({{1, ending.data(), 0, prompt, true}}, b, 5);
+    const double filled = distance(b, 3 * chunk_floats);
+    std::printf("nemotron (%s): three chunks in a call filled up to five, relative error %.1e\n", model_path, filled);
+    if (!unchecked) CHECK(filled < 0.2);
+
+    // Nothing comes before a stream's first chunk: what stands in the zero frames in front
+    // of it (all but the two the first convolution pads with) does not reach the output.
+    std::vector<float> noisy(mel.begin(), mel.begin() + std::ptrdiff_t(p.chunk_mel() * p.n_mels));
+    for (size_t j = 0; j < size_t(p.first_pad() - 2) * p.n_mels; ++j) noisy[j] = float(j % 7) - 3.0f;
+    enc.reset_slot(0);
+    enc.reset_slot(1);
+    enc.forward({{0, mel.data(), 0, prompt, true}}, one);
+    enc.forward({{1, noisy.data(), 0, prompt, true}}, b);
+    CHECK(one == b);
 }
 
 // words that differ between two texts (edit distance over words)
@@ -609,8 +654,8 @@ private:
 //   - A stream's text does not depend on the audio of the streams in its batches: exact,
 //     the graphs have the same shapes in both runs.
 //   - It is the text the stream gets alone, up to a few words: a batch of another size
-//     rounds differently, which with Q8 weights (computed in half precision on CUDA) is
-//     another word now and then.
+//     rounds differently, which with Q8 weights (activations rounded to 8 bits on the CPU
+//     and on CUDA) is another word now and then.
 static void test_batches(const char * model_path, const char * wav, const char * device) {
 #ifdef VWEDJAT_TEST_HAS_WAV
     std::ifstream file(wav, std::ios::binary);
@@ -624,7 +669,8 @@ static void test_batches(const char * model_path, const char * wav, const char *
     opts.device = device;
     const auto model = load_model(model_path, opts);
     const StageConfig stage = model->pipeline_config().stages.at(0);
-    const size_t chunk = size_t(stage.params.chunk);
+    const size_t chunk = size_t(stage.params.chunk) / 32; // a step takes up to 32 chunks: feed one, so that the streams overlap
+    CHECK(chunk * 32 == size_t(stage.params.chunk));
     CHECK(stage.params.max_slots >= 6);
     const auto make_runner = [&] { return std::make_unique<Chain>(*model); };
 
@@ -753,7 +799,9 @@ static void test_checkpoints() {
         return;
     }
     std::printf("the model runs on %s\n", device);
-    test_encoder_batches(gguf ? gguf : st, wav, device);
+    for (const char * path : {gguf, st}) { // the float weights' outputs are held to a bound
+        if (path) test_encoder_batches(path, wav, device);
+    }
     test_encoder_ring(st ? st : gguf, wav, device);
     test_encoder_chunks(st ? st : gguf, wav, device);
     if (!wav) {

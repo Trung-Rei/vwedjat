@@ -113,11 +113,11 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **Planar Q8.** A converter can store encoder Q8_0 tensors in a planar layout for custom
   CUDA kernels: same type tag, different bytes. Only `asr.encoder.q8_layout = block_q8_0`
   works with stock ggml.
-- **The CPU quantizes activations for quantized weights.** ggml's CPU `mul_mat` with a Q8
-  weight rounds the other operand to 8 bits per block of 32, so a last-bit difference
-  upstream (another build, another batch size) can move an encoder output by a few percent
-  and change a borderline word. Float weights, and GPU backends with Q8 weights, do not:
-  compare tensors there.
+- **The CPU and CUDA quantize activations for quantized weights.** ggml's `mul_mat` with a
+  Q8 weight rounds the other operand to 8 bits per block of 32 (CPU, and CUDA's `mmq` /
+  `mmvq` kernels), so a last-bit difference upstream (another build, another batch size)
+  can move an encoder output, by a few percent or for one chunk by half, and change a
+  borderline word. Float weights do not: compare tensors there.
 - **Mel hop length** comes from `asr.preprocessor.window_stride` (seconds), not a constant.
 - **`asr.rnnt.prompt_dictionary`** holds `"lang:id"` aliases (`en-US:0`, `en:0`,
   `auto:101`), 121 entries for 128 prompt ids; it is not one language per id.

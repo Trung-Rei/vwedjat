@@ -79,6 +79,8 @@ struct Params {
     // mel frames the encoder reads per step: the causal first chunk, then overlap + new frames
     int64_t first_chunk_mel() const { return 1 + int64_t(subsampling) * right_context; }
     int64_t chunk_mel() const { return pre_encode_cache + chunk_frames(); }
+    // zero mel frames in front of a stream, which make its first chunk as long as the others
+    int64_t first_pad() const { return chunk_mel() - first_chunk_mel(); }
     // mel bins left after the subsampling convs (stride 2 each, causal padding)
     int64_t sub_bins() const;
 };
@@ -168,6 +170,7 @@ struct EncoderInput {
     const float * mel          = nullptr; // the chunk's mel frames, n_mels each
     int           cache_filled = 0;       // encoder frames already in this slot's cache
     int           prompt       = -1;      // language prompt id, -1 for none
+    bool          first        = false;   // mel starts with the stream's first chunk: first_pad() zero frames, then its frames
 };
 
 // Cache-aware FastConformer, the same number of chunks of each of several streams per call.
@@ -180,14 +183,13 @@ public:
     Encoder(const Encoder &) = delete;
     Encoder & operator=(const Encoder &) = delete;
 
-    // One graph for the items' chunks, which all have n_frames mel frames
-    // (first_chunk_mel() for a stream's first chunk, else chunk_mel()); the streams can
-    // be at different points. At most one item per slot. n_chunks: chunks of each item, one
-    // every chunk_frames() mel frames from item.mel; the weights are read once for all of
-    // them, and a chunk gives what it gives in a call of its own, up to rounding. A first
-    // chunk comes alone. out: for item i, n_chunks * chunk_enc() joint-projected frames of
-    // joint_dim floats from i * n_chunks * chunk_enc() * joint_dim.
-    void forward(const std::vector<EncoderInput> & items, int n_frames, std::vector<float> & out, int n_chunks = 1);
+    // One graph for the items' chunks; the streams can be at different points. At most one
+    // item per slot. n_chunks: chunks of each item, chunk_mel() mel frames every
+    // chunk_frames() from item.mel; the weights are read once for all of them, and a chunk
+    // gives what it gives in a call of its own, up to rounding. out: for item i,
+    // n_chunks * chunk_enc() joint-projected frames of joint_dim floats from
+    // i * n_chunks * chunk_enc() * joint_dim.
+    void forward(const std::vector<EncoderInput> & items, std::vector<float> & out, int n_chunks = 1);
 
     // A new stream starts in this slot. ring_block: the block of the attention cache its first
     // chunk goes to. Every position gives the same stream up to rounding; streams start at 0 so
@@ -196,7 +198,7 @@ public:
 
 private:
     void precompute();
-    void build(int64_t B, int64_t N, int n_frames, bool fuse, uint64_t key);
+    void build(int64_t B, int64_t N, bool fuse, uint64_t key);
 
     const Shared &        s_;
     GraphRunner &         gr_;
@@ -209,6 +211,7 @@ private:
         ggml_cgraph * gf         = nullptr;
         ggml_tensor * mel_in = nullptr, * mask = nullptr, * slots = nullptr;
         ggml_tensor * k_rows = nullptr, * v_rows = nullptr, * pos_ids = nullptr; // the items' places in their rings
+        ggml_tensor * sub_mask[2] = {nullptr, nullptr};                          // zeroes the history of first chunks
         ggml_tensor * onehot = nullptr, * proj = nullptr;
     };
     std::map<uint64_t, Graph> graphs_;

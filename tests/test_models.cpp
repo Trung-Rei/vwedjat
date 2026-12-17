@@ -67,9 +67,25 @@ static void check_nemotron(const Model & m) {
     CHECK(config.stages[0].name == "features" && config.stages[0].next == "encoder");
     CHECK(config.stages[1].name == "encoder"  && config.stages[1].next == "decoder");
     CHECK(config.stages[2].name == "decoder"  && config.stages[2].next.empty());
-    CHECK(config.stages[0].params.chunk == 16 * 160); // (1 + 1) * 8 mel frames of 160 samples
-    CHECK(std::string(stage_batch_policy(m, config.stages[0])->name()) == "session");
+    CHECK(config.stages[0].params.chunk == 32 * 16 * 160); // 32 chunks of (1 + 1) * 8 mel frames of 160 samples
     CHECK(std::string(stage_batch_policy(m, config.stages[2])->name()) == "nemotron_frames");
+
+    // the front end waits for a chunk of samples and takes whole chunks, all that are there
+    {
+        Scheduler front(config.stages[0].params, stage_batch_policy(m, config.stages[0]));
+        CHECK(std::string(front.policy().name()) == "nemotron_frames");
+        const RequestId id = front.submit();
+        ScheduleBatch batch;
+        front.push_input(id, 16 * 160 - 1);
+        CHECK(!front.next_batch(batch));
+        front.push_input(id, 16 * 160 + 1 + 100, /*close =*/ true);
+        CHECK(front.next_batch(batch));
+        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 2 * 16 * 160);
+        front.commit(batch);
+        CHECK(front.next_batch(batch));
+        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 100); // the end of a closed input
+        front.commit(batch);
+    }
 
     // the encoder runs a stream on the frames it has: the front end's first chunk is a
     // frame short of 16, and waiting for it would delay a live stream by a chunk

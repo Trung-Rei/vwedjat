@@ -87,7 +87,7 @@ None of the defaults waits: a batch runs as soon as something is ready.
 
 | Model | Pipeline | Network files |
 |---|---|---|
-| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [nemotron_frames] → `decoder` [nemotron_frames] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
+| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [nemotron_frames] → `encoder` [nemotron_frames] → `decoder` [nemotron_frames] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
@@ -237,9 +237,8 @@ captured for) writes its own policy in its folder; the framework does not change
 
 A policy sees a `Request`, not the runner's state. When the shape of an item depends
 on that state, the runner groups the batch itself in `run_batch()` and runs one graph
-per group: Nemotron's first chunk of a stream has fewer mel frames than the later
-ones, and its streams can have different numbers of chunks waiting, which only its
-runner knows. `vwedjat_stage_batch_size` then counts the
+per group: Nemotron's streams have different numbers of chunks waiting, which only
+its runner knows. `vwedjat_stage_batch_size` then counts the
 scheduler's batch, which can be more than one graph.
 
 1. Derive from `BatchPolicy` (`<vwedjat/batch_policy.hpp>`) and implement `select()`:
