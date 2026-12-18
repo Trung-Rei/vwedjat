@@ -322,6 +322,69 @@ private:
     const SchedulerParams params_;
 };
 
+// The encoder's and the decoder's policy. A round is what a stream that arrives meanwhile
+// waits for, and what the streams in it wait for before their output moves on, so a round
+// is kept to about one call: the streams with at most a chunk waiting (live streams) all
+// run and come first, and the others (uploaded files) share `round` chunks, the same power
+// of two each and at most `chunk` units of a stream, on whole chunks so that they fill one
+// call. What a file does not get stays with the scheduler for the next round. A stream's
+// chunk k is complete at first + k * step units.
+class ChunksPolicy : public BatchPolicy {
+public:
+    ChunksPolicy(const SchedulerParams & params, int64_t first, int64_t step, int64_t round)
+        : params_(params), first_(first), step_(step), round_(round) {}
+
+    const char * name() const override { return "nemotron_chunks"; }
+    bool decodes() const override { return true; }
+
+    Clock::duration select(const std::vector<const Request *> & candidates, Clock::time_point,
+                           ScheduleBatch & out) override {
+        struct Ready {
+            const Request * r;
+            int64_t         done, waiting; // chunks complete in what ran, and in what waits
+        };
+        std::vector<Ready> ready;
+        for (const Request * r : candidates) {
+            if (r->phase != Phase::Decode && r->n_pending == 0) continue;
+            const int64_t done = chunks(r->n_past);
+            ready.push_back({r, done, r->phase == Phase::Decode ? 0 : chunks(r->n_past + r->n_pending) - done});
+        }
+        // at most a chunk first, then longest wait first; never-run streams have last_step = -1
+        std::stable_sort(ready.begin(), ready.end(), [](const Ready & a, const Ready & b) {
+            if ((a.waiting > 1) != (b.waiting > 1)) return b.waiting > 1;
+            return a.r->last_step < b.r->last_step;
+        });
+        if (int(ready.size()) > params_.max_batch_seqs) ready.resize(size_t(params_.max_batch_seqs));
+
+        int64_t files = 0;
+        for (const Ready & x : ready) files += x.waiting > 1;
+        int64_t share = params_.chunk / step_;
+        if (files > 0) {
+            while (share > 1 && share * files > round_) share /= 2;
+            files = std::min(files, std::max<int64_t>(round_, 1)); // more files than chunks: the longest waiting
+        }
+        for (const Ready & x : ready) {
+            const Request * r = x.r;
+            if (r->phase == Phase::Decode) {
+                out.items.push_back({r->id, r->slot, Phase::Decode, r->n_past, 1});
+            } else if (x.waiting <= 1) {
+                out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, r->n_pending});
+            } else if (files-- > 0) {
+                // all of it, or up to the end of chunk done + share - 1
+                const int64_t units = x.waiting <= share ? r->n_pending : first_ + (x.done + share - 1) * step_ - r->n_past;
+                out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, units});
+            }
+        }
+        return {};
+    }
+
+private:
+    int64_t chunks(int64_t units) const { return units >= first_ ? (units - first_) / step_ + 1 : 0; }
+
+    const SchedulerParams params_;
+    const int64_t         first_, step_, round_;
+};
+
 // PCM in, mel frames out: only the frames whose window lies on real samples. The first
 // frames see n_fft / 2 zeros in front, as torch.stft(center=True).
 class FeaturesModelRunner : public ModelRunner {
@@ -399,6 +462,10 @@ private:
 // memory grows with them. Before its first chunk a call takes about as long as kCallCost
 // more chunks (9 ms and 1.4 ms a chunk with float weights on an RTX 3060).
 constexpr int kMaxChunks = 32, kCallChunks = 128, kCallCost = 6;
+
+// Chunks of files a round encodes, and chunks of a stream a round decodes: the decoder
+// takes a chunk of every stream at a time, so its rounds cost by their longest item.
+constexpr int kRoundChunks = 32, kDecodeChunks = 8;
 
 // Mel frames in, joint-projected encoder frames out. The encoder consumes mel frames in
 // NeMo's cache-aware geometry: chunk_mel() frames that overlap the previous chunk by
@@ -635,7 +702,7 @@ public:
         // a step takes what a stream has waiting, up to the chunks one encoder call takes
         features.chunk = kMaxChunks * p.chunk_samples();
         encoder.chunk  = kMaxChunks * p.chunk_frames() * p.n_mels;  // the runner regroups frames into the encoder's chunks
-        decoder.chunk  = kMaxChunks * p.chunk_enc() * p.joint_dim;
+        decoder.chunk  = kDecodeChunks * p.chunk_enc() * p.joint_dim;
         return {{
             {"features", SchedulerKind::Session, features, "encoder"},
             {"encoder",  SchedulerKind::Session, encoder,  "decoder"},
@@ -644,6 +711,14 @@ public:
     }
 
     std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig & stage) const override {
+        const Params & p = s_.p;
+        if (stage.name == "encoder") {
+            return std::make_unique<ChunksPolicy>(stage.params, p.first_chunk_mel() * p.n_mels, p.chunk_frames() * p.n_mels, kRoundChunks);
+        }
+        if (stage.name == "decoder") {
+            const int64_t step = p.chunk_enc() * p.joint_dim;
+            return std::make_unique<ChunksPolicy>(stage.params, step, step, stage.params.max_batch_seqs * int64_t(kDecodeChunks));
+        }
         return std::make_unique<FramesPolicy>(stage.params);
     }
 

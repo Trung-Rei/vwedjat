@@ -68,7 +68,7 @@ static void check_nemotron(const Model & m) {
     CHECK(config.stages[1].name == "encoder"  && config.stages[1].next == "decoder");
     CHECK(config.stages[2].name == "decoder"  && config.stages[2].next.empty());
     CHECK(config.stages[0].params.chunk == 32 * 16 * 160); // 32 chunks of (1 + 1) * 8 mel frames of 160 samples
-    CHECK(std::string(stage_batch_policy(m, config.stages[2])->name()) == "nemotron_frames");
+    CHECK(std::string(stage_batch_policy(m, config.stages[2])->name()) == "nemotron_chunks");
 
     // the front end runs on the samples it has: an encoder chunk is complete before a whole
     // chunk of samples is in (the first one 9 mel frames, 8 * 160 + 256 samples, into the
@@ -94,38 +94,81 @@ static void check_nemotron(const Model & m) {
         front.commit(batch);
     }
 
-    // the encoder runs a stream on the frames it has: the front end's first chunk is a
-    // frame short of 16, and waiting for it would delay a live stream by a chunk
+    // the encoder runs a stream on the frames it has: waiting for a whole chunk of them
+    // would delay a live stream. Its first chunk is 9 mel frames, the others 16 more each.
     const SchedulerParams & enc = config.stages[1].params;
     Scheduler s(enc, stage_batch_policy(m, config.stages[1]));
-    CHECK(std::string(s.policy().name()) == "nemotron_frames");
-    // a step takes up to 32 chunks of 16 mel frames: what one encoder call takes of a stream
-    const int64_t chunk = enc.chunk / 32, frame = chunk / 16;
+    CHECK(std::string(s.policy().name()) == "nemotron_chunks");
+    const int64_t chunk = enc.chunk / 32, frame = chunk / 16; // a stream gives a call up to 32 chunks
     CHECK(chunk * 32 == enc.chunk && frame * 16 == chunk);
     std::vector<RequestId> ids;
     for (int i = 0; i < enc.max_batch_seqs + 1; ++i) {
         ids.push_back(s.submit());
-        s.push_input(ids.back(), 15 * frame);
+        s.push_input(ids.back(), 8 * frame);
     }
     ScheduleBatch batch;
     CHECK(s.next_batch(batch));
     CHECK(int(batch.items.size()) == enc.max_batch_seqs); // streams share a batch, up to max_batch_seqs
-    CHECK(batch.items[0].n_units == 15 * frame);
+    CHECK(batch.items[0].n_units == 8 * frame);
     s.commit(batch);
-    // at most 32 chunks a step, then one Decode item to flush the stream
-    s.push_input(ids[0], enc.chunk + 4 * frame, /*close =*/ true);
-    for (const int64_t units : {enc.chunk, 4 * frame}) {
-        for (;;) {
-            CHECK(s.next_batch(batch));
-            const auto it = std::find_if(batch.items.begin(), batch.items.end(), [&](const BatchItem & b) { return b.id == ids[0]; });
-            const bool found = it != batch.items.end();
-            if (found) CHECK(it->phase == Phase::Prefill && it->n_units == units);
-            s.commit(batch);
-            if (found) break;
-        }
+    CHECK(s.next_batch(batch)); // the one that found no place
+    CHECK(batch.items.size() == 1 && batch.items[0].id == ids.back());
+    s.commit(batch);
+
+    // A round is about one call: files share 32 chunks, the same power of two each, on whole
+    // chunks, and what they do not get waits for the next round. A stream with at most a chunk
+    // waiting comes first and gives all it has.
+    auto item = [&](RequestId id) {
+        const auto it = std::find_if(batch.items.begin(), batch.items.end(), [&](const BatchItem & x) { return x.id == id; });
+        CHECK(it != batch.items.end());
+        return *it;
+    };
+    const int64_t file = (9 + 16 * 99) * frame - 8 * frame + 5 * frame; // up to 100 chunks and 5 frames, after the 8 that ran
+    for (int i = 0; i < 4; ++i) s.push_input(ids[size_t(i)], file, /*close =*/ true);
+    s.push_input(ids[4], 9 * frame);  // a live stream: its first chunk is whole now
+    s.push_input(ids[5], 3 * frame);  // and one with no whole chunk
+    CHECK(s.next_batch(batch));
+    CHECK(batch.items.size() == 6);
+    CHECK(batch.items[0].id == ids[4] && batch.items[0].n_units == 9 * frame);
+    CHECK(batch.items[1].id == ids[5] && batch.items[1].n_units == 3 * frame);
+    for (int i = 0; i < 4; ++i) {
+        const BatchItem f = item(ids[size_t(i)]);
+        CHECK(f.phase == Phase::Prefill && f.pos + f.n_units == (9 + 16 * 7) * frame); // 4 files, 8 chunks each
+    }
+    s.commit(batch);
+    // two of them left: 16 chunks each
+    CHECK(s.cancel(ids[2]) && s.cancel(ids[3]));
+    CHECK(s.next_batch(batch));
+    CHECK(batch.items.size() == 2);
+    CHECK(item(ids[0]).pos + item(ids[0]).n_units == (9 + 16 * 23) * frame);
+    CHECK(item(ids[1]).n_units == 16 * chunk);
+    s.commit(batch);
+    // alone: 32 chunks a round, then the 12 that are left with the frames after them, then
+    // one Decode item to flush the stream
+    CHECK(s.cancel(ids[1]));
+    for (int i = 0; i < 2; ++i) {
+        CHECK(s.next_batch(batch));
+        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 32 * chunk);
+        s.commit(batch);
     }
     CHECK(s.next_batch(batch));
+    CHECK(batch.items.size() == 1 && batch.items[0].phase == Phase::Prefill && batch.items[0].n_units == (12 * 16 + 5) * frame);
+    s.commit(batch);
+    CHECK(s.next_batch(batch));
     CHECK(batch.items.size() == 1 && batch.items[0].id == ids[0] && batch.items[0].phase == Phase::Decode);
+
+    // the decoder takes 8 chunks of a stream a round: its rounds cost by their longest item
+    {
+        const SchedulerParams & dec = config.stages[2].params;
+        Scheduler d(dec, stage_batch_policy(m, config.stages[2]));
+        const int64_t step = dec.chunk / 8;
+        const RequestId a = d.submit(), b = d.submit();
+        d.push_input(a, 20 * step);
+        d.push_input(b, step);
+        CHECK(d.next_batch(batch));
+        CHECK(batch.items.size() == 2 && batch.items[0].id == b && batch.items[0].n_units == step);
+        CHECK(batch.items[1].id == a && batch.items[1].n_units == 8 * step);
+    }
     for (const StageConfig & stage : config.stages) {
         CHECK(stage.params.max_slots == SchedulerParams{}.max_slots); // the engine's limit: nothing in the model needs another
     }
