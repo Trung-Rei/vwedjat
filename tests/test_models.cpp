@@ -70,20 +70,27 @@ static void check_nemotron(const Model & m) {
     CHECK(config.stages[0].params.chunk == 32 * 16 * 160); // 32 chunks of (1 + 1) * 8 mel frames of 160 samples
     CHECK(std::string(stage_batch_policy(m, config.stages[2])->name()) == "nemotron_frames");
 
-    // the front end waits for a chunk of samples and takes whole chunks, all that are there
+    // the front end runs on the samples it has: an encoder chunk is complete before a whole
+    // chunk of samples is in (the first one 9 mel frames, 8 * 160 + 256 samples, into the
+    // stream), and waiting for the rest would delay a live stream's text
     {
         Scheduler front(config.stages[0].params, stage_batch_policy(m, config.stages[0]));
         CHECK(std::string(front.policy().name()) == "nemotron_frames");
         const RequestId id = front.submit();
         ScheduleBatch batch;
-        front.push_input(id, 16 * 160 - 1);
         CHECK(!front.next_batch(batch));
-        front.push_input(id, 16 * 160 + 1 + 100, /*close =*/ true);
+        front.push_input(id, 8 * 160 + 256);
         CHECK(front.next_batch(batch));
-        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 2 * 16 * 160);
+        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 8 * 160 + 256);
+        front.commit(batch);
+        // an uploaded file moves 32 chunks a step
+        const int64_t step = config.stages[0].params.chunk;
+        front.push_input(id, step + 100, /*close =*/ true);
+        CHECK(front.next_batch(batch));
+        CHECK(batch.items.size() == 1 && batch.items[0].n_units == step);
         front.commit(batch);
         CHECK(front.next_batch(batch));
-        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 100); // the end of a closed input
+        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 100);
         front.commit(batch);
     }
 

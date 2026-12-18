@@ -283,15 +283,16 @@ namespace {
 // run on a CPU while the encoder's next batch is on the device. item.slot picks a
 // stream's state in each of them.
 
-// A stream runs once it has `unit` units of input, on whole units of it, at most `chunk`
-// units a step; a closed input runs on what is left. `chunk` is what one encoder call takes
-// of a stream, so a stream with more waiting (an uploaded file) moves that much a step and
-// a live stream what it has. The encoder and the decoder take any input (unit 1): the front
-// end emits the frames it can, and waiting for a round number of them would delay a live
-// stream by up to a chunk. Once the input is consumed, one Decode item flushes the stream.
+// A stream runs on the input it has, at most `chunk` units a step. `chunk` is what one
+// encoder call takes of a stream, so a stream with more waiting (an uploaded file) moves
+// that much a step and a live stream what it has. No stage waits for a round number of
+// units: an encoder chunk is complete (first_chunk_mel() - 1) * hop_length + n_fft / 2
+// samples into a stream and every chunk_samples() from there, so a front end that waited
+// for whole chunks of samples would hold each chunk back by the rest of one. Once the input
+// is consumed, one Decode item flushes the stream.
 class FramesPolicy : public BatchPolicy {
 public:
-    explicit FramesPolicy(const SchedulerParams & params, int64_t unit = 1) : params_(params), unit_(unit) {}
+    explicit FramesPolicy(const SchedulerParams & params) : params_(params) {}
 
     const char * name() const override { return "nemotron_frames"; }
     bool decodes() const override { return true; }
@@ -300,7 +301,7 @@ public:
                            ScheduleBatch & out) override {
         std::vector<const Request *> ready;
         for (const Request * r : candidates) {
-            if (r->phase == Phase::Decode || r->n_pending >= unit_ || (r->input_closed && r->n_pending > 0)) ready.push_back(r);
+            if (r->phase == Phase::Decode || r->n_pending > 0) ready.push_back(r);
         }
         // longest wait first; never-run streams have last_step = -1
         std::stable_sort(ready.begin(), ready.end(), [](const Request * a, const Request * b) {
@@ -311,9 +312,7 @@ public:
             if (r->phase == Phase::Decode) {
                 out.items.push_back({r->id, r->slot, Phase::Decode, r->n_past, 1});
             } else {
-                int64_t units = std::min(params_.chunk, r->n_pending);
-                if (units >= unit_) units -= units % unit_; // less than a unit: the end of a closed input
-                out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, units});
+                out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, std::min(params_.chunk, r->n_pending)});
             }
         }
         return {};
@@ -321,7 +320,6 @@ public:
 
 private:
     const SchedulerParams params_;
-    const int64_t         unit_;
 };
 
 // PCM in, mel frames out: only the frames whose window lies on real samples. The first
@@ -635,7 +633,7 @@ public:
         const Params & p = s_.p;
         SchedulerParams features, encoder, decoder; // units: PCM samples, floats of mel frames, floats of encoder frames
         // a step takes what a stream has waiting, up to the chunks one encoder call takes
-        features.chunk = kMaxChunks * p.chunk_samples();            // in whole chunks
+        features.chunk = kMaxChunks * p.chunk_samples();
         encoder.chunk  = kMaxChunks * p.chunk_frames() * p.n_mels;  // the runner regroups frames into the encoder's chunks
         decoder.chunk  = kMaxChunks * p.chunk_enc() * p.joint_dim;
         return {{
@@ -646,7 +644,7 @@ public:
     }
 
     std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig & stage) const override {
-        return std::make_unique<FramesPolicy>(stage.params, stage.name == "features" ? s_.p.chunk_samples() : 1);
+        return std::make_unique<FramesPolicy>(stage.params);
     }
 
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
