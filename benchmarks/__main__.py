@@ -2,20 +2,23 @@
 #
 # Modified for vwedjat.
 """ASR accuracy and capacity of a running server, through /v1/audio/transcriptions or
-the realtime WebSocket.
+the realtime WebSocket; the capacity of a speech-to-speech model in live conversations.
 
     vwedjat serve --model models/zipformer-en --enable-metrics
     python -m benchmarks --dataset librispeech-clean --concurrency 1,8,32
     python -m benchmarks --dataset librispeech-clean --min-seconds 9.75 --max-seconds 10.25 \\
         --mode sustain --concurrency 32,64,128,256
     python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 1,8,32   # streaming models
+    python -m benchmarks --dataset librispeech-clean --mode s2s --concurrency 1,2 --sla 0.3  # speech to speech
 
 Per level of --concurrency: latency (p50/p90/p95/p99), RTF, RTFx (seconds of audio done per
 second), corpus WER, the share of texts equal to the same sample transcribed alone, latency
 by utterance length, the first text and the gaps between partials when streaming, and,
 from a vwedjat server with --enable-metrics, each stage's mean batch size and busy share. A level passes with no failed request, at most --max-reject
 rejected, no realtime protocol violation, and P90 latency (sustain: delay; realtime:
-end of speech to final text) at most --sla seconds; the sweep stops after a
+end of speech to final text; s2s: each conversation's P90 frame latency, frame
+latency pooled in the report, and no WER: the text is the assistant's) at most --sla
+seconds; the sweep stops after a
 level with failures or P90 above --stop x --sla. See benchmarks/load.py for the modes.
 
 Writes <out>/results.json and <out>/requests.jsonl; exits 1 when a request failed.
@@ -63,7 +66,7 @@ def main() -> int:
     data.add_argument("--shuffle", type=int, metavar="SEED", help="shuffle the set before --max-samples")
     data.add_argument("--language", help="sent with each request (default: the set's)")
     load = ap.add_argument_group("load")
-    load.add_argument("--mode", choices=["closed", "burst", "sustain", "realtime"], default="closed")
+    load.add_argument("--mode", choices=["closed", "burst", "sustain", "realtime", "s2s"], default="closed")
     load.add_argument("--concurrency", default="1,8,32", help="requests in flight (closed) or users, swept in order")
     load.add_argument("--repeats", type=int, help="closed: passes over the set (default 3); burst: rounds (default 5)")
     load.add_argument("--warmup-requests", type=int, help="closed: untimed requests before each level (default N)")
@@ -73,7 +76,8 @@ def main() -> int:
     load.add_argument("--timeout", type=float, default=900.0, help="per request, seconds")
     load.add_argument("--stream", action="store_true", help="closed, burst, sustain: ask for server-sent events")
     load.add_argument("--chunk-ms", type=float, default=100.0, help="realtime: audio per packet")
-    load.add_argument("--pace", type=float, default=1.0, help="realtime: speed of the audio, x real time (0: no pause)")
+    load.add_argument("--pace", type=float, default=1.0,
+                      help="realtime, s2s: speed of the audio, x real time (0: no pause)")
     gate = ap.add_argument_group("pass")
     gate.add_argument("--sla", type=float, default=1.0, help="P90 latency / delay, seconds")
     gate.add_argument("--max-reject", type=float, default=0.01)
@@ -111,14 +115,17 @@ def main() -> int:
         server=info, client=dict(host=platform.node(), python=platform.python_version(), commit=_commit()),
         levels=[])
 
+    s2s = a.mode == "s2s"
+    scored = None if s2s else refs  # the assistant's text has no reference
     alone = None
     if not a.no_reference:  # every sample alone, one at a time, in one request: the texts `match` compares with
-        rows = asyncio.run(Client(a.base_url, a.model, language, a.timeout).closed(samples, 1, 1, warmup=1))
-        report.score_rows(rows, refs, None)
+        one = Client(a.base_url, a.model, language, a.timeout)
+        rows = asyncio.run(one.s2s(samples, 1, 1, 1, a.pace) if s2s else one.closed(samples, 1, 1, warmup=1))
+        report.score_rows(rows, scored, None)
         alone = {r["id"]: r["text"] for r in rows if r["ok"]}
-        ref_level = report.summarize("closed", 1, rows, sla_s=a.sla, max_reject=a.max_reject)
+        ref_level = report.summarize(a.mode if s2s else "closed", 1, rows, sla_s=a.sla, max_reject=a.max_reject)
         results["alone"] = {k: ref_level[k] for k in ("ok", "failed", "wer", "wer_below_50", "p50_s", "p90_s", "rtfx")}
-        print(f"alone: {ref_level['ok']}/{len(samples)} ok, WER {ref_level['wer']:.2%}, "
+        print(f"alone: {ref_level['ok']}/{len(samples)} ok, WER {report._f(ref_level['wer'], '.2%')}, "
               f"latency P50 {report._f(ref_level['p50_s'], '.3f')} s, RTFx {ref_level['rtfx']:.1f}", flush=True)
 
     failed = False
@@ -132,11 +139,14 @@ def main() -> int:
             elif a.mode == "realtime":
                 rows = asyncio.run(client.realtime(samples, n, repeats, a.warmup_requests if a.warmup_requests is not None else n,
                                                    a.chunk_ms, a.pace))
+            elif a.mode == "s2s":
+                rows = asyncio.run(client.s2s(samples, n, repeats, a.warmup_requests if a.warmup_requests is not None else n,
+                                              a.pace))
             else:
                 rows = asyncio.run(client.sustain(samples, n, a.duration, a.warmup, a.seed))
             t1, c1, after = time.perf_counter(), cpu_s(), server.scrape(a.base_url)
 
-            report.score_rows(rows, refs, alone)
+            report.score_rows(rows, scored, alone)
             level = report.summarize(a.mode, n, rows, sla_s=a.sla, max_reject=a.max_reject)
             # server counters and the client's CPU cover the whole level, warm-up included
             level.update(server=server.delta(before, after, t1 - t0), gpu=gpu.between(t0, t1),
@@ -149,8 +159,12 @@ def main() -> int:
             print(f"{a.mode} c={n}: {level['ok']}/{level['requests']} ok, {level['failed']} failed, "
                   f"{level['rejected']} rejected | {level['metric']} P50 {report._f(level['p50_s'], '.3f')} "
                   f"P90 {report._f(level['p90_s'], '.3f')} P99 {report._f(level['p99_s'], '.3f')} | "
-                  f"RTFx {level['rtfx']:.1f} | WER {level['wer']:.2%} match {report._f(level['match'], '.1%')} | "
+                  f"RTFx {level['rtfx']:.1f} | WER {report._f(level['wer'], '.2%')} match {report._f(level['match'], '.1%')} | "
                   f"client CPU {level['client_cpu_cores']:.2f} cores | {'PASS' if level['passed'] else 'FAIL'}", flush=True)
+            if s2s:
+                print(f"  frame latency P50 {report._f(level['frame_latency_p50_s'], '.3f')} "
+                      f"P90 {report._f(level['frame_latency_p90_s'], '.3f')} P99 {report._f(level['frame_latency_p99_s'], '.3f')} s, "
+                      f"first audio P90 {report._f(level['first_audio_p90_s'], '.3f')} s", flush=True)
             if level["errors"]:
                 print(f"  errors: {level['errors']}", flush=True)
             if level.get("violations"):
