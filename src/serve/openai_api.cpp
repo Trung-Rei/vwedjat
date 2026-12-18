@@ -9,9 +9,11 @@
 
 #include <httplib.h>
 
+#include <atomic>
 #include <cstdio>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -355,38 +357,76 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
         });
 }
 
-} // namespace
+// GET /v1/realtime: a WebSocket with OpenAI Realtime events. The model's task picks
+// the flow: live transcription (ASR) or a live conversation (S2S). Audio in is mono
+// PCM16 at the model's sample rate (session.created says which), not OpenAI's 24 kHz,
+// as the server does not resample yet.
 
-// OpenAI's Realtime transcription over a WebSocket, the part a live microphone needs:
-//   client  input_audio_buffer.append {audio: base64 PCM16}, or a binary frame of raw
-//           PCM16; input_audio_buffer.commit when the speaker is done
+json realtime_error(const std::string & message) {
+    return {{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", message}}}};
+}
+
+// The model named, if it is an ASR or S2S model; otherwise the first ASR model, then
+// the first S2S model.
+ServedModel * pick_realtime_model(std::vector<ServedModel> & models, const std::string & name) {
+    for (auto & m : models) {
+        const Task task = m.model->task();
+        if ((task == Task::ASR || task == Task::S2S) && (name == m.name || name == m.model->arch())) return &m;
+    }
+    ServedModel * asr = pick_model(models, Task::ASR, name);
+    return asr ? asr : pick_model(models, Task::S2S, name);
+}
+
+// Reads the client's audio, input_audio_buffer.append {audio: base64 PCM16} or a binary
+// frame of raw PCM16, and hands it to `append`. Returns true at input_audio_buffer.commit,
+// false when the connection ends first. A bad event gets an error event and is skipped.
+bool read_audio(httplib::ws::WebSocket & ws, const std::function<void(std::vector<float>)> & append) {
+    std::string msg;
+    for (;;) {
+        const httplib::ws::ReadResult r = ws.read(msg);
+        if (r == httplib::ws::Fail) return false;
+        try {
+            if (r == httplib::ws::Binary) {
+                std::vector<float> pcm = decode_pcm16(msg);
+                if (!pcm.empty()) append(std::move(pcm));
+            } else if (r == httplib::ws::Text) {
+                const json event = json::parse(msg);
+                const std::string type = event.value("type", "");
+                if (type == "input_audio_buffer.append") {
+                    std::vector<float> pcm = decode_pcm16(decode_base64(event.at("audio").get<std::string>()));
+                    if (!pcm.empty()) append(std::move(pcm));
+                } else if (type == "input_audio_buffer.commit") {
+                    return true;
+                } else if (type != "session.update" && type != "transcription_session.update") {
+                    ws.send(realtime_error("unsupported event type '" + type + "'").dump());
+                }
+            }
+        } catch (const std::exception & e) {
+            ws.send(realtime_error(e.what()).dump());
+        }
+    }
+}
+
+// Live transcription:
+//   client  input_audio_buffer.append, or binary PCM16; input_audio_buffer.commit when
+//           the speaker is done
 //   server  transcription_session.created; conversation.item.input_audio_transcription.delta
 //           as text is decoded; ...completed with the whole transcript; error
-// PCM16 is mono at the model's sample rate (session.created says which), not OpenAI's
-// 24 kHz, as the server does not resample yet. One utterance per connection.
+// One utterance per connection.
 // TODO: several utterances per connection (server VAD), and input_audio_transcription.model in session.update
-void realtime(std::vector<ServedModel> & models, const httplib::Request & req, httplib::ws::WebSocket & ws) {
+void transcribe_live(ServedModel & m, httplib::ws::WebSocket & ws) {
     auto send = [&ws](const json & event) { ws.send(event.dump()); };
-    auto error = [](const std::string & message) {
-        return json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", message}}}};
-    };
-    ServedModel * m = pick_model(models, Task::ASR, req.get_param_value("model"));
-    if (!m) {
-        send(error("no ASR model is loaded"));
-        ws.close();
-        return;
-    }
-    const std::shared_ptr<void> place = admit(*m, nullptr);
+    const std::shared_ptr<void> place = admit(m, nullptr);
     if (!place) {
-        send(error(busy_message(*m)));
+        send(realtime_error(busy_message(m)));
         ws.close();
         return;
     }
-    Client &          client = *m->client;
+    Client &          client = *m.client;
     const std::string id     = client.open_session();
     const std::string item   = "item_" + id;
     send({{"type", "transcription_session.created"},
-          {"session", {{"model", m->name}, {"input_audio_format", "pcm16"}, {"input_sample_rate", m->model->sample_rate()}}}});
+          {"session", {{"model", m.name}, {"input_audio_format", "pcm16"}, {"input_sample_rate", m.model->sample_rate()}}}});
 
     // text goes out as it is decoded, while audio keeps coming in
     std::thread out([&] {
@@ -394,7 +434,7 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
         for (;;) {
             const StreamItem it = client.recv(id);
             if (!it.error.empty()) {
-                send(error(it.error));
+                send(realtime_error(it.error));
                 break;
             }
             if (!it.data.text.empty()) {
@@ -410,39 +450,111 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
         }
     });
 
-    auto append = [&](std::vector<float> pcm) {
-        if (pcm.empty()) return;
+    read_audio(ws, [&](std::vector<float> pcm) {
         StagePayload chunk;
         chunk.pcm = std::move(pcm);
         client.append_session(id, chunk);
-    };
-    std::string msg;
-    bool committed = false;
-    while (!committed) {
-        const httplib::ws::ReadResult r = ws.read(msg);
-        if (r == httplib::ws::Fail) break;
-        try {
-            if (r == httplib::ws::Binary) {
-                append(decode_pcm16(msg));
-            } else if (r == httplib::ws::Text) {
-                const json event = json::parse(msg);
-                const std::string type = event.value("type", "");
-                if (type == "input_audio_buffer.append") {
-                    append(decode_pcm16(decode_base64(event.at("audio").get<std::string>())));
-                } else if (type == "input_audio_buffer.commit") {
-                    committed = true;
-                } else if (type != "session.update" && type != "transcription_session.update") {
-                    send(error("unsupported event type '" + type + "'"));
-                }
-            }
-        } catch (const std::exception & e) {
-            send(error(e.what()));
-        }
-    }
+    });
     client.close_session(id); // committed, or the client went away: flush what was sent
     out.join();
     ws.close();
 }
+
+// Live conversation, full duplex: the user's audio streams in, silence included, and
+// the assistant's audio and text stream out frame by frame, for the whole connection.
+//   client  input_audio_buffer.append, or binary PCM16; input_audio_buffer.commit ends
+//           the conversation
+//   server  session.created; response.created; per frame response.output_audio.delta
+//           (base64 PCM16) and, when the frame has text, response.output_audio_transcript.delta;
+//           at the end response.output_audio_transcript.done, response.done; error
+// The conversation is one response that lasts as long as the connection.
+// TODO: when the model runs slower than real time, input piles up and the delay grows
+// without bound; drop audio or end the conversation past a limit.
+void converse(ServedModel & m, httplib::ws::WebSocket & ws) {
+    auto send = [&ws](const json & event) { ws.send(event.dump()); };
+    const std::shared_ptr<void> place = admit(m, nullptr);
+    if (!place) {
+        send(realtime_error(busy_message(m)));
+        ws.close();
+        return;
+    }
+    Client &          client   = *m.client;
+    const std::string id       = client.open_session();
+    const std::string response = "resp_" + id;
+    const std::string item     = "item_" + id;
+    const int         rate     = int(m.model->sample_rate());
+    send({{"type", "session.created"},
+          {"session", {{"type", "realtime"}, {"model", m.name}, {"input_audio_format", "pcm16"},
+                       {"output_audio_format", "pcm16"}, {"input_sample_rate", rate}, {"output_sample_rate", rate},
+                       {"input_frame_samples", m.model->pipeline_config().stages.front().params.chunk}}}});
+    send({{"type", "response.created"}, {"response", {{"id", response}, {"status", "in_progress"}}}});
+    const json part = {{"response_id", response}, {"item_id", item}, {"output_index", 0}, {"content_index", 0}};
+
+    std::atomic<bool> gone{false}; // the client left without a commit
+    std::thread out([&] {
+        std::string transcript;
+        for (;;) {
+            const StreamItem it = client.recv(id);
+            if (!it.error.empty()) {
+                if (!gone) {
+                    send(realtime_error(it.error));
+                    ws.close(); // ends the reading below: a failed conversation cannot go on
+                }
+                break;
+            }
+            if (!it.data.pcm.empty()) {
+                json event = part;
+                event["type"]  = "response.output_audio.delta";
+                event["delta"] = encode_base64(encode_pcm16(it.data.pcm));
+                send(event);
+            }
+            if (!it.data.text.empty()) {
+                transcript += it.data.text;
+                json event = part;
+                event["type"]  = "response.output_audio_transcript.delta";
+                event["delta"] = it.data.text;
+                send(event);
+            }
+            if (it.done) {
+                json event = part;
+                event["type"]       = "response.output_audio_transcript.done";
+                event["transcript"] = transcript;
+                send(event);
+                send({{"type", "response.done"}, {"response", {{"id", response}, {"status", "completed"}}}});
+                break;
+            }
+        }
+    });
+
+    const bool committed = read_audio(ws, [&](std::vector<float> pcm) {
+        StagePayload chunk;
+        chunk.pcm = std::move(pcm);
+        client.append_session(id, chunk);
+    });
+    // Committed: the rest of the conversation goes out. Gone: nobody listens, so the
+    // request stops now and its slots free up.
+    if (committed) {
+        client.close_session(id);
+    } else {
+        gone = true;
+        client.abort(id);
+    }
+    out.join();
+    ws.close();
+}
+
+void realtime(std::vector<ServedModel> & models, const httplib::Request & req, httplib::ws::WebSocket & ws) {
+    ServedModel * m = pick_realtime_model(models, req.get_param_value("model"));
+    if (!m) {
+        ws.send(realtime_error("no ASR or S2S model is loaded").dump());
+        ws.close();
+        return;
+    }
+    if (m->model->task() == Task::S2S) converse(*m, ws);
+    else transcribe_live(*m, ws);
+}
+
+} // namespace
 
 void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics) {
     app.set_exception_handler([](const httplib::Request &, httplib::Response & res, std::exception_ptr ep) {
