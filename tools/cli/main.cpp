@@ -59,7 +59,7 @@ static int usage(FILE * out, int code) {
         "                                   latency and throughput, client side and per stage / model step\n"
         "        --streams N                requests at once per round (default 1)\n"
         "        --rounds R                 measured rounds (default 3), after one warm-up round\n"
-        "        --realtime                 ASR: feed the audio at its pace (default: as fast as possible)\n"
+        "        --realtime                 ASR, S2S: feed the audio at its pace (default: as fast as possible)\n"
         "        --no-warmup                measure the first round too\n"
         "        --trace FILE               Chrome trace of the measured rounds\n"
         "  inspect --model M                model, hparams and pipeline of a checkpoint (no weights read)\n"
