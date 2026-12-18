@@ -41,6 +41,7 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   `VWEDJAT_TEST_DEVICE=CPU` picks the device (default: the first GPU, else the CPU).
   Moshi: `VWEDJAT_TEST_MOSHI=<GGUF from tools/convert/moshi_to_gguf.py>` and
   `VWEDJAT_TEST_MOSHI_REF=<folder of moshi-ggml outputs>`; `tests/test_moshi.cpp` lists the files.
+  `test_realtime` uses the same two for a conversation over `/v1/realtime`.
 
 ## Conventions
 

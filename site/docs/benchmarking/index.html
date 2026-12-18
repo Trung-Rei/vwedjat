@@ -25,9 +25,11 @@
 
       <h2>In process</h2>
       <pre><code class="language-bash">vwedjat bench --model models/nemotron.gguf --device CUDA0 speech.wav  # real-time factor
-vwedjat bench --model models/nemotron.gguf --device CUDA0 --streams 8 --realtime speech.wav  # 8 live streams</code></pre>
+vwedjat bench --model models/nemotron.gguf --device CUDA0 --streams 8 --realtime speech.wav  # 8 live streams
+vwedjat bench --model models/moshi.gguf --device CUDA0 --streams 2 --realtime speech24k.wav  # 2 conversations</code></pre>
       <p><code>bench</code> prints the real-time factor, the time to the first and the final text (p50, p95), and the
-        time of each stage and model step. <code>--trace out.json</code> writes a trace for
+        time of each stage and model step. A speech-to-speech model also gets the latency of each 80 ms frame (with
+        <code>--realtime</code>), and takes at most as many streams as it has slots. <code>--trace out.json</code> writes a trace for
         <a href="https://ui.perfetto.dev">Perfetto</a>.</p>
 
       <h2>Under load</h2>
@@ -36,7 +38,8 @@ vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --max-running-reque
 python -m benchmarks --dataset librispeech-clean --concurrency 1,8,32  # N requests in flight
 python -m benchmarks --dataset librispeech-clean --min-seconds 9.75 --max-seconds 10.25 \
     --mode sustain --concurrency 64,128,256  # N users talking
-python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 8,32  # streaming</code></pre>
+python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 8,32  # streaming
+python -m benchmarks --dataset librispeech-clean --mode s2s --concurrency 1,2 --sla 0.3  # speech to speech</code></pre>
       <p>Per level: latency p50 / p90 / p95 / p99, RTFx (seconds of audio per second), WER, the share of texts equal
         to the sample transcribed alone, and each stage's batch size and busy share (from <code>/metrics</code>).</p>
       <div class="table-scroll"><table>
@@ -46,6 +49,7 @@ python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 8
           <tr><td><code>burst</code></td><td>N requests sent at once, latency includes queueing</td></tr>
           <tr><td><code>sustain</code></td><td>N users talking without pause; the delay from the end of each utterance to its text</td></tr>
           <tr><td><code>realtime</code></td><td>N live sessions over <code>/v1/realtime</code>; end of speech to final text</td></tr>
+          <tr><td><code>s2s</code></td><td>N live conversations with a speech-to-speech model over <code>/v1/realtime</code>, the samples as the user's side; the latency of each output frame, and the first audio. No WER: the text is the assistant's</td></tr>
         </tbody>
       </table></div>
       <p>Past <code>--max-running-requests</code> plus <code>--max-queued-requests</code> in flight, <code>serve</code>

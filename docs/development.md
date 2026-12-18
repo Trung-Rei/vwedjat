@@ -98,6 +98,12 @@ the assistant's audio and its text. The `lm` stage feeds its own output of a fra
 into the next step (`FrameAligner`), so the Temporal Transformer and the DepFormer stay in
 one stage, as two graphs; stages cannot feed back into an earlier stage yet.
 
+Served, Moshi is a live conversation on `/v1/realtime` (`serve/openai_api.cpp`, `converse`):
+the connection is one session, and every output frame goes out as it comes. A conversation
+that waited for a slot would hear nothing, so `Admission::for_model` lets an S2S model run
+as many as its stages have slots (2) and queue none. A client that leaves without a commit
+aborts its request, which frees the slots at once.
+
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
   [nvidia/nemotron-3.5-asr-streaming-0.6b](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b).
