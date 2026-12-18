@@ -24,6 +24,11 @@ Through the WebSocket /v1/realtime (streaming models):
             first partial text and the gaps between partials.
             --realtime-protocol sglang speaks SGLang-Omni's native session instead of the
             OpenAI transcription session; the times are taken at the same points.
+
+Both at once (--mode suite, its third table):
+
+  mixed     realtime, while U whole files stay in flight through POST: a server that takes
+            both must not let the files delay the live sessions.
 """
 
 from __future__ import annotations
@@ -316,6 +321,32 @@ class Client:
             return await self.realtime_session(s, self.ws_url, sample, t0, chunk_ms, pace)
 
         return await self._passes(samples, n, repeats, warmup, send)
+
+    async def mixed(self, samples: list[Sample], files: list[Sample], n: int, uploads: int, repeats: int, warmup: int,
+                    chunk_ms: float, pace: float, lead_s: float = 3.0) -> tuple[list[dict], list[dict], tuple[float, float]]:
+        """realtime() over `samples` while `uploads` requests with `files` stay in flight, from
+        lead_s before the first session until the last one ends. Returns the sessions' rows,
+        the uploads' rows (times on the perf_counter clock) and the sessions' span on it."""
+        stop, up_rows = asyncio.Event(), []
+
+        async def worker(s, w):
+            k = w
+            while not stop.is_set():
+                up_rows.append(await self.one(s, files[k % len(files)], 0.0))
+                k += uploads
+
+        async with self.session() as s:
+            workers = [asyncio.create_task(worker(s, w)) for w in range(uploads)]
+            if uploads:
+                await asyncio.sleep(lead_s)
+            lo = time.perf_counter()
+            try:
+                rows = await self.realtime(samples, n, repeats, warmup, chunk_ms, pace)
+            finally:
+                hi = time.perf_counter()
+                stop.set()
+                await asyncio.gather(*workers)  # the uploads in flight finish
+        return rows, up_rows, (lo, hi)
 
     async def burst(self, samples: list[Sample], n: int, repeats: int) -> list[dict]:
         pick = lambda u, k: samples[(u + k * n) % len(samples)]  # noqa: E731 - users that send together send different samples
