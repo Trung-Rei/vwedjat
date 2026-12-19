@@ -8,6 +8,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace vwedjat {
 
@@ -47,6 +48,25 @@ bool is_kind(const Scheduler & s, SchedulerKind kind) {
     return false;
 }
 
+// the first field in which `a` differs from `b`, with both values; empty when none does
+std::string params_difference(const SchedulerParams & a, const SchedulerParams & b) {
+    const std::pair<const char *, std::pair<int64_t, int64_t>> fields[] = {
+        {"max_slots", {a.max_slots, b.max_slots}},
+        {"max_batch_seqs", {a.max_batch_seqs, b.max_batch_seqs}},
+        {"max_batch_units", {a.max_batch_units, b.max_batch_units}},
+        {"chunk", {a.chunk, b.chunk}},
+        {"first_chunk", {a.first_chunk, b.first_chunk}},
+        {"prefill_chunk", {a.prefill_chunk, b.prefill_chunk}},
+    };
+    for (const auto & f : fields) {
+        if (f.second.first != f.second.second) {
+            return std::string(f.first) + " " + std::to_string(f.second.first) + ", the stage's " +
+                   std::to_string(f.second.second);
+        }
+    }
+    return "";
+}
+
 } // namespace
 
 std::unique_ptr<Scheduler> stage_scheduler(const Model & model, const StageConfig & stage) {
@@ -65,6 +85,12 @@ std::unique_ptr<Scheduler> stage_scheduler(const Model & model, const StageConfi
     const std::string suffix = "_" + stage.name + "_" + core->name();
     if (name.size() <= suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
         throw std::logic_error(where + "scheduler '" + name + "' is not named <model>" + suffix);
+    }
+    // the runner sizes its states by stage.params: a scheduler with more slots would hand
+    // out one the runner does not have
+    const std::string differs = params_difference(own->params(), stage.params);
+    if (!differs.empty()) {
+        throw std::logic_error(where + "scheduler '" + name + "' has " + differs + "; build it from stage.params");
     }
     return own;
 }

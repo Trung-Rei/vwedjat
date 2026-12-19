@@ -264,7 +264,8 @@ class and nothing else.
    to wait for more input.
 2. Return it from `Model::create_scheduler(stage)` for its stage. `stage_scheduler()`
    refuses (`std::logic_error`) a stage without one, one that does not derive from the
-   stage's core scheduler, and one whose name does not end in `_<stage>_<core>`.
+   stage's core scheduler, one whose name does not end in `_<stage>_<core>`, and one not
+   built from `stage.params` (the runner sizes its states by them).
 3. Test it with explicit times (`next_batch(batch, &wait, now)`) in
    `tests/test_models.cpp`, and check its name there.
 

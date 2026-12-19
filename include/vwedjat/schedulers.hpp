@@ -167,7 +167,8 @@ std::unique_ptr<Scheduler> make_scheduler(SchedulerKind kind, const SchedulerPar
 
 // The scheduler a stage of `model` runs: the model's own (Model::create_scheduler). Throws
 // std::logic_error when the model has none, when it does not derive from the core
-// scheduler of stage.scheduler, or when its name does not end in _<stage>_<core>.
+// scheduler of stage.scheduler, when its name does not end in _<stage>_<core>, or when
+// its params differ from stage.params.
 std::unique_ptr<Scheduler> stage_scheduler(const Model & model, const StageConfig & stage);
 
 } // namespace vwedjat

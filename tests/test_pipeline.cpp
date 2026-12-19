@@ -224,6 +224,13 @@ struct MisnamedAsr : FakeAsr {
     }
 };
 
+// built from default params, not the stage's (max_slots 64, chunk 1 instead of 4)
+struct DefaultParamsAsr : FakeAsr {
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig &) const override {
+        return std::make_unique<FakeAsrSessionScheduler>(SchedulerParams{});
+    }
+};
+
 // what stage_scheduler throws for `model`; empty when it does not
 static std::string refusal(const Model & model) {
     try {
@@ -379,6 +386,7 @@ int main() {
         CHECK(refusal(NoSchedulerAsr{}).find("no scheduler of the model's own") != std::string::npos);
         CHECK(refusal(MismatchedAsr{}).find("does not derive from session_scheduler") != std::string::npos);
         CHECK(refusal(MisnamedAsr{}).find("'pair_scheduler' is not named <model>_asr_session_scheduler") != std::string::npos);
+        CHECK(refusal(DefaultParamsAsr{}).find("has chunk 1, the stage's 4; build it from stage.params") != std::string::npos);
         PipelineRunner runner(model);
         runner.start();
         Client client(runner);
