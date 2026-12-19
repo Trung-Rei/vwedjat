@@ -2,7 +2,7 @@
 
 Instructions for coding agents (and a short checklist for humans). `docs/development.md`
 is the source of truth for the layout, the runtime ("How it works") and the recipes
-("Add a model", "Add a batch policy"); read the parts you touch rather than relying on this
+("Add a model", "Customize a scheduler"); read the parts you touch rather than relying on this
 summary. `README.md` is for users: keep it to what they need to build and run.
 
 ## Commands
@@ -33,7 +33,12 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 ## Conventions
 
 - Runtime concepts use sglang-omni's names (`Coordinator`, `Stage`, `ModelRunner`,
-  `StagePayload`, `Scheduler`, `BatchPolicy`). Stage names match the sglang-omni model.
+  `StagePayload`, `Scheduler`, `SimpleScheduler`, `SessionScheduler`, ...). Stage names
+  match the sglang-omni model; a model's scheduler is `<Model><Kind>Scheduler`.
+- The shared runtime (`include/vwedjat/`, `src/core/`, `src/scheduling/`, `src/pipeline/`)
+  does not change for one model. A model derives from its stage's default scheduler and
+  overrides hooks in its own folder; a change to the shared code is a PR of its own,
+  reviewed by the code owners (`.github/CODEOWNERS`).
 - C++17; no warnings under `-Wall -Wextra -Wpedantic` (GCC, Clang), and it must also
   build with MSVC (CI covers Windows).
 - Errors: `std::runtime_error` for bad input and checkpoints, `std::logic_error` for code

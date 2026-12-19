@@ -31,8 +31,8 @@
           safetensors folder, or a Hugging Face repo, downloaded once and cached.</li>
         <li><strong>An OpenAI-compatible server.</strong> <code>/v1/audio/transcriptions</code> (with streaming),
           live transcription over <code>/v1/realtime</code>, <code>/v1/audio/speech</code>, a web UI, Swagger docs.</li>
-        <li><strong>Many streams at once.</strong> Each model is a pipeline of stages, each with its own scheduler
-          and batch policy, so requests batch per stage and the stages run side by side.</li>
+        <li><strong>Many streams at once.</strong> Each model is a pipeline of stages, each with its own
+          scheduler, so requests batch per stage and the stages run side by side.</li>
         <li><strong>Measured.</strong> Prometheus metrics, a Chrome trace of every batch and model step, and a
           load client for accuracy and capacity on public test sets.</li>
       </ul>

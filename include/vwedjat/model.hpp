@@ -1,8 +1,8 @@
 #pragma once
 
-#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/config.hpp>
 #include <vwedjat/model_runner.hpp>
+#include <vwedjat/scheduler.hpp>
 
 #include <cstdint>
 #include <memory>
@@ -45,14 +45,15 @@ public:
     virtual uint32_t     sample_rate() const = 0;
     virtual std::string  describe() const = 0;
 
-    // stages, their default batch policies and how they connect
+    // stages, their default schedulers and how they connect
     virtual PipelineConfig pipeline_config() const = 0;
 
     // model code for one stage of pipeline_config()
     virtual std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const = 0;
 
-    // how one stage forms its batches; nullptr = the default policy of stage.scheduler
-    virtual std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig & /*stage*/) const { return nullptr; }
+    // The scheduler of one stage, when the model batches it differently: a subclass of the
+    // default of stage.scheduler (schedulers.hpp). nullptr = that default.
+    virtual std::unique_ptr<Scheduler> create_scheduler(const StageConfig & /*stage*/) const { return nullptr; }
 };
 
 struct LoadOptions {

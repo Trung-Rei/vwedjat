@@ -1,6 +1,6 @@
 // Writes tiny checkpoints in both formats and checks that each loads into the right model.
 
-#include <vwedjat/batch_policy.hpp>
+#include <vwedjat/schedulers.hpp>
 #include <vwedjat/model.hpp>
 #include <vwedjat/pipeline.hpp>
 
@@ -126,36 +126,34 @@ int main(int argc, char ** argv) {
     CHECK(offline_config.stages[0].name == "encoder" && offline_config.stages[0].next == "decoder");
     CHECK(offline_config.stages[1].name == "decoder" && offline_config.stages[1].next.empty());
     CHECK(offline_config.stages[0].scheduler == SchedulerKind::Simple && offline_config.stages[1].scheduler == SchedulerKind::Simple);
-    CHECK(std::string(stage_batch_policy(*offline, offline_config.stages[1])->name()) == "simple");
+    CHECK(std::string(stage_scheduler(*offline, offline_config.stages[1])->name()) == "simple_scheduler");
     CHECK(offline_config.audio_chunking.enabled); // the server splits long uploads into utterances
     const SchedulerParams params = offline_config.stages[0].params;
     {
         // the offline stage batches whole requests while the batch padded to its longest fits
-        const auto policy = stage_batch_policy(*offline, offline_config.stages[0]);
-        CHECK(std::string(policy->name()) == "zipformer_padded");
         const int64_t s = 16000, budget = params.max_batch_units;
         CHECK(budget == 240 * s);
-        std::vector<Request> reqs(5);
         const int64_t secs[5] = {40, 80, 40, 100, 4};
-        for (int i = 0; i < 5; ++i) {
-            reqs[size_t(i)].id = i;
-            reqs[size_t(i)].slot = i;
-            reqs[size_t(i)].n_pending = secs[i] * s;
-            reqs[size_t(i)].input_closed = true;
-        }
-        reqs[0].input_closed = false; // still receiving: not ready
-        std::vector<const Request *> ready;
-        for (const Request & r : reqs) ready.push_back(&r);
-        ScheduleBatch batch;
-        policy->select(ready, Clock::now(), batch);
+        auto batch_of = [&](int64_t second) {
+            const auto sched = stage_scheduler(*offline, offline_config.stages[0]);
+            CHECK(std::string(sched->name()) == "zipformer_padded_scheduler");
+            for (int i = 0; i < 5; ++i) {
+                const RequestId id = sched->submit();
+                CHECK(id == i);
+                // the first is still receiving: not ready
+                sched->push_input(id, (i == 1 ? second : secs[i]) * s, /*close=*/i != 0);
+            }
+            ScheduleBatch batch;
+            CHECK(sched->next_batch(batch));
+            return batch;
+        };
         // 80 s, then 40 s (2 x 80 = 160 s), then 100 s would make 3 x 100 = 300 s: the batch
         // ends there, the 4 s request after it waits rather than pass the 100 s one
+        ScheduleBatch batch = batch_of(80);
         CHECK(batch.items.size() == 2 && batch.items[0].id == 1 && batch.items[1].id == 2);
         CHECK(batch.items[0].n_units == 80 * s && batch.items[0].pos == 0);
         // a request longer than the budget runs alone
-        reqs[1].n_pending = 300 * s;
-        batch = {};
-        policy->select(ready, Clock::now(), batch);
+        batch = batch_of(300);
         CHECK(batch.items.size() == 1 && batch.items[0].id == 1);
     }
 

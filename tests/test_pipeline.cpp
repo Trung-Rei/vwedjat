@@ -1,7 +1,7 @@
 // Runs real pipelines (one thread per stage) with fake model runners, through the Client:
 // a CosyVoice3-shaped TTS pipeline and a streaming ASR one.
 
-#include <vwedjat/batch_policy.hpp>
+#include <vwedjat/schedulers.hpp>
 #include <vwedjat/client.hpp>
 #include <vwedjat/pipeline.hpp>
 
@@ -141,31 +141,32 @@ struct FakeAsr : Model {
     }
 };
 
-// A model that brings its own batch policy: streams run in pairs, and a stream alone
-// waits up to 200 ms for a partner.
-struct PairPolicy : BatchPolicy {
-    const char * name() const override { return "pairs"; }
-    bool decodes() const override { return true; } // the session flush, as the default policy
-    Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point now, ScheduleBatch & out) override {
-        std::vector<const Request *> go;
-        for (const Request * r : ready) {
-            if (r->phase == Phase::Decode || r->n_pending >= 4 || (r->input_closed && r->n_pending > 0)) go.push_back(r);
-        }
-        if (go.empty()) return {};
-        const Clock::time_point deadline = go[0]->ready_since + std::chrono::milliseconds(200);
-        if (go.size() < 2 && now < deadline) return deadline - now;
-        for (size_t i = 0; i < go.size() && i < 2; ++i) {
-            const Request * r = go[i];
-            if (r->phase == Phase::Decode) out.items.push_back({r->id, r->slot, Phase::Decode, r->n_past, 1});
-            else out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, std::min<int64_t>(4, r->n_pending)});
-        }
-        return {};
+// A model that derives from its stage's default scheduler: streams run in pairs, and a
+// stream alone waits up to 200 ms for a partner.
+struct PairSessionScheduler : SessionScheduler {
+    using SessionScheduler::SessionScheduler;
+    const char * name() const override { return "pair_session_scheduler"; }
+    bool joins(const ScheduleBatch & batch, const Request & r, int64_t n) const override {
+        return batch.items.size() < 2 && SessionScheduler::joins(batch, r, n);
+    }
+    Clock::duration hold(const std::vector<const Request *> & ready, Clock::time_point now) const override {
+        Clock::time_point oldest = ready[0]->ready_since;
+        for (const Request * r : ready) oldest = std::min(oldest, r->ready_since);
+        const Clock::time_point deadline = oldest + std::chrono::milliseconds(200);
+        return ready.size() < 2 && now < deadline ? deadline - now : Clock::duration::zero();
     }
 };
 
 struct PairedAsr : FakeAsr {
-    std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig &) const override {
-        return std::make_unique<PairPolicy>();
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<PairSessionScheduler>(stage.params);
+    }
+};
+
+// A model whose own scheduler is not of its stage's kind: refused.
+struct MismatchedAsr : FakeAsr {
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<SimpleScheduler>(stage.params);
     }
 };
 
@@ -306,10 +307,20 @@ int main() {
         CHECK(item.error == "aborted");
         CHECK(!client.abort(id));
     }
-    // a model's own batch policy: two streams share every batch; one alone still finishes
+    // a model's own scheduler: two streams share every batch; one alone still finishes
     {
         PairedAsr model;
-        CHECK(std::string(stage_batch_policy(model, model.pipeline_config().stages[0])->name()) == "pairs");
+        CHECK(std::string(stage_scheduler(model, model.pipeline_config().stages[0])->name()) == "pair_session_scheduler");
+        FakeAsr plain;
+        CHECK(std::string(stage_scheduler(plain, plain.pipeline_config().stages[0])->name()) == "session_scheduler");
+        MismatchedAsr mismatched;
+        bool threw = false;
+        try {
+            stage_scheduler(mismatched, mismatched.pipeline_config().stages[0]);
+        } catch (const std::logic_error & e) {
+            threw = std::string(e.what()).find("does not derive from session_scheduler") != std::string::npos;
+        }
+        CHECK(threw);
         PipelineRunner runner(model);
         runner.start();
         Client client(runner);

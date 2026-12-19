@@ -1,11 +1,11 @@
 # Development
 
 For contributors: how the runtime works, where the code lives, how to add a model or a
-batch policy, and the conventions. Coding agents: see also [AGENTS.md](../AGENTS.md).
+scheduler, and the conventions. Coding agents: see also [AGENTS.md](../AGENTS.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/overview-dark.svg">
-  <img alt="vwedjat architecture: clients (OpenAI SDK, the web UI, a live microphone) call vwedjat serve; for each model a Coordinator sends requests through its stages, one thread each; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs on CPU, CUDA or Metal; results stream back the same way. Nemotron ASR has one stage, CosyVoice3 TTS three." src="images/overview-light.svg">
+  <img alt="vwedjat architecture: clients (OpenAI SDK, the web UI, a live microphone) call vwedjat serve; for each model a Coordinator sends requests through its stages, one thread each; in a stage the Scheduler keeps the requests, its subclass picks each batch and the ModelRunner runs it as ggml graphs on CPU, CUDA or Metal; results stream back the same way. Nemotron ASR has one stage, CosyVoice3 TTS three." src="images/overview-light.svg">
 </picture>
 
 ## How it works
@@ -28,8 +28,8 @@ Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts
 | `PipelineRunner` (`pipeline/runner.cpp`) | `MultiProcessPipelineRunner` | Builds the stages from `PipelineConfig`, starts and stops their threads |
 | `Coordinator` (`pipeline/coordinator.cpp`) | `Coordinator` | Request ids and state (pending → running → completed / failed / aborted); sends input to the entry stage; collects `StreamMessage` / `CompleteMessage`; broadcasts aborts |
 | `Stage` (`pipeline/stage.cpp`) | `Stage` | Inbox + scheduler + `ModelRunner` + event-loop thread; routes output to the next stage or the Coordinator |
-| `Scheduler` (`scheduling/scheduler.cpp`) | `SessionScheduler`, ... (their bookkeeping) | Request lifecycle, the same for every model: slots, input received and closed, Prefill → Decode, finish / cancel / commit |
-| `BatchPolicy` (`batch_policy.hpp`) | `SessionScheduler`, ... (their batch selection); Nemotron's `NemotronBatchEngine` | Which ready requests run together, and how long to wait for more; a default per `SchedulerKind`, or the model's own |
+| `Scheduler` (`scheduler.hpp`, `scheduling/scheduler.cpp`) | the base of sglang-omni's schedulers | Request lifecycle, the same for every stage: slots, input received and closed, Prefill → Decode, finish / cancel / commit. Abstract: a subclass picks the batches |
+| `SimpleScheduler`, `SessionScheduler`, ... (`schedulers.hpp`, `scheduling/`) | the same names | The default schedulers: which ready requests run together, and how long to wait for more. A model derives from one for its own (`NemotronSessionScheduler` in sglang-omni) |
 | `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)` |
 | `Client` (`pipeline/client.cpp`) | `Client` | What the server (or an app) calls: `submit`, `open_session` / `append_session` / `close_session`, `recv`, `abort` |
 | `serve/openai_api`, `serve/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
@@ -41,9 +41,9 @@ Each stage thread runs this loop:
 ```
 while (running) {
     messages = inbox.get_all(block = idle)     // sleeps only when there is nothing to do, or as
-                                               // long as the batch policy waits for more input
+                                               // long as the scheduler waits for more input
     process_input_requests(messages)           // new requests, input chunks, aborts
-    if (scheduler.next_batch(batch)) {         // asks the stage's BatchPolicy
+    if (scheduler.next_batch(batch)) {         // the stage's scheduler picks the batch
         outputs = model_runner.run_batch(batch, inputs)
         route(outputs)                         // next stage's inbox, or the Coordinator
         scheduler.commit(batch)
@@ -62,24 +62,36 @@ Terms:
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
   it sees `item.pos == 0`.
-- **Units:** what schedulers and batch policies count. These are PCM samples, tokens or text bytes,
+- **Units:** what schedulers count. These are PCM samples, tokens or text bytes,
   depending on the stage.
 - **Errors:** if a model runner throws, only the requests in that batch fail. The
   Coordinator aborts them in every stage, and the other requests keep running.
 
-### Batch policies
+### Schedulers
 
-A stage's `Scheduler` keeps its requests; its `BatchPolicy` picks each batch. A model
-names a default per stage (`StageConfig::scheduler`, after sglang-omni's schedulers)
-or brings its own (see "Add a batch policy"). The Coordinator above the stages routes
-requests and does not batch.
+Each stage has a scheduler. The base class, `Scheduler`, keeps the requests; its
+subclasses pick each batch. A model names a default per stage (`StageConfig::scheduler`)
+and may derive its own from that default (see "Customize a scheduler"). The
+Coordinator above the stages routes requests and does not batch.
 
-| `SchedulerKind` | Default policy | Used for | What it picks |
-|---|---|---|---|
-| `Simple` | `SimplePolicy` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order |
-| `Session` | `SessionPolicy` | Streaming ASR (cache-aware encoder) | One fixed chunk per session per step, round-robin; only same-length chunks share a batch |
-| `Omni` | `OmniPolicy` | Autoregressive LLMs | One decode token per request first, then chunked prefill with the remaining budget |
-| `StreamingVocoder` | `StreamingVocoderPolicy` | Tokens → audio | A small first chunk for low latency, bigger chunks after, round-robin |
+The defaults have sglang-omni's names, and the same hierarchy:
+
+```
+Scheduler                      request lifecycle (abstract)
+  SimpleScheduler              whole requests
+  StreamingSimpleScheduler     input streamed by the stage before
+    SessionScheduler           a stream with state, one chunk per step
+    StreamingVocoderScheduler  tokens -> audio, small first chunk
+  OmniScheduler                autoregressive: decode first, then prefill
+```
+
+| `SchedulerKind` | Default | Used for | What it picks | Hooks |
+|---|---|---|---|---|
+| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order, while they fit | `is_ready`, `fits`, `hold` |
+| `StreamingSimple` | `StreamingSimpleScheduler` | A stage fed chunk by chunk by the stage before, within one request | All the pending input of each ready request, longest wait first | `is_ready`, `step_units`, `before`, `joins`, `hold` |
+| `Session` | `SessionScheduler` | Streaming ASR (cache-aware encoder) | One fixed chunk per stream per step, round-robin; only same-length chunks share a batch; a Decode flush at the end | as `StreamingSimple` |
+| `StreamingVocoder` | `StreamingVocoderScheduler` | Tokens → audio | A small first chunk for low latency, bigger chunks after; new requests first | as `StreamingSimple`, `chunk_of` |
+| `Omni` | `OmniScheduler` | Autoregressive LLMs | One decode token per request first, then chunked prefill with the remaining budget | `prefill_units` |
 
 None of the defaults waits: a batch runs as soon as something is ready.
 
@@ -110,8 +122,8 @@ Checkpoints:
 include/vwedjat/            public API
   proto.hpp                   StagePayload, OmniRequest, RequestState, StreamItem
   config.hpp                  PipelineConfig, StageConfig, AudioChunking
-  scheduler.hpp               Scheduler, Request, ScheduleBatch, SchedulerKind, SchedulerParams
-  batch_policy.hpp            BatchPolicy, the default policies, stage_batch_policy()
+  scheduler.hpp               Scheduler (base), Request, ScheduleBatch, SchedulerKind, SchedulerParams
+  schedulers.hpp              the default schedulers and their hooks, make_scheduler(), stage_scheduler()
   model_runner.hpp            ModelRunner, ModelRunnerOutput
   model.hpp                   Model, load_model(), devices
   pipeline.hpp                PipelineRunner
@@ -121,7 +133,7 @@ include/vwedjat/            public API
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics
   layers/                     blocks shared by models: mel filterbank
-  scheduling/                 the Scheduler (request lifecycle), one file per default batch policy
+  scheduling/                 the Scheduler (request lifecycle), one file per default scheduler
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
                               downloads), webui/index.html (the page at GET /, embedded by
@@ -219,26 +231,33 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
 When two models share a block (attention, conformer, conv), move it to `src/layers/`.
 The pipeline, Client and server need no change for a new model.
 
-## Add a batch policy
+## Customize a scheduler
 
-A model that batches differently from the defaults (waits a few milliseconds for a
-fuller batch, groups requests by shape, caps the batch at the sizes a graph was
-captured for) writes its own policy in its folder; the framework does not change.
+`Scheduler`, the default schedulers and `src/scheduling/` are shared by every model:
+a model does not change them. A model that batches differently (waits a few
+milliseconds for a fuller batch, groups requests by shape, caps the batch at the sizes
+a graph was captured for) derives from its stage's default in its own folder, as
+sglang-omni's `NemotronSessionScheduler` derives from `SessionScheduler`.
 
-1. Derive from `BatchPolicy` (`<vwedjat/batch_policy.hpp>`) and implement `select()`:
-   add items to `out` from `ready`, at most one per request. To wait for more input,
-   leave `out` empty and return how long to wait at most; the stage calls again by
-   then, or as soon as input arrives. `Request::ready_since` says how long a request
-   has waited. Override `decodes()` if requests go on to Decode after their input.
-2. Return it from `Model::create_batch_policy(stage)` for the stages it applies to;
-   the others keep the default of their `SchedulerKind`.
-3. Test it in `tests/test_scheduler.cpp` with explicit times (`next_batch(batch, &wait, now)`).
+1. Derive from the default of the stage's `SchedulerKind` (`<vwedjat/schedulers.hpp>`),
+   name it `<Model><Kind>Scheduler` (`ZipformerPaddedScheduler`), and override `name()`
+   and the hooks that differ (the table above). `select()` is final: the steps stay,
+   the hooks change. `Request::ready_since` says how long a request has waited; `hold()`
+   returns how long to wait for more input.
+2. Return it from `Model::create_scheduler(stage)` for the stages it applies to; the
+   others keep their default. `stage_scheduler()` refuses one that does not derive
+   from the stage's default (`std::logic_error`).
+3. Test it with explicit times (`next_batch(batch, &wait, now)`): in
+   `tests/test_models.cpp` for a model's, in `tests/test_scheduler.cpp` for a default.
 
-The scheduler checks what a policy picks: a request that is not ready, picked twice,
-in the wrong phase, or given more units than it has pending is a `std::logic_error`.
+The base checks what a scheduler picks: a request that is not ready, picked twice, in
+the wrong phase, or given more units than it has pending is a `std::logic_error`.
 
-A policy useful to several models becomes a default: a `SchedulerKind` value, a class
-in `src/scheduling/`, and a case in `make_batch_policy()`.
+When a model needs a hook the defaults do not have, or a scheduler useful to several
+models, change `src/scheduling/` in a pull request of its own, with tests for every
+model it affects: a new default is a `SchedulerKind` value, a class in `schedulers.hpp`
+and `src/scheduling/`, and a case in `make_scheduler()`. Code owners review it
+(`.github/CODEOWNERS`).
 
 ## Port code from another project
 

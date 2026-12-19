@@ -21,7 +21,7 @@
 
 #include "models/zipformer_asr_offline/zipformer_asr_offline.hpp"
 
-#include <vwedjat/batch_policy.hpp>
+#include <vwedjat/schedulers.hpp>
 #include <vwedjat/metrics.hpp>
 #include <vwedjat/model.hpp>
 
@@ -288,31 +288,20 @@ private:
     std::unique_ptr<GraphRunner> gr_; // the greedy search on the device
 };
 
-// Whole requests in arrival order while the batch padded to its longest request stays
-// within max_batch_units samples: the encoder's memory and work follow the padded size,
-// and a short request would wait for a long one. The first request that does not fit
-// ends the batch, so a long one is not passed over.
-class PaddedPolicy : public BatchPolicy {
+// SimpleScheduler, but a request joins while the batch padded to its longest request
+// stays within max_batch_units samples: the encoder's memory and work follow the padded
+// size, and a short request would wait for a long one.
+class ZipformerPaddedScheduler : public SimpleScheduler {
 public:
-    explicit PaddedPolicy(const SchedulerParams & params) : params_(params) {}
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "zipformer_padded_scheduler"; }
 
-    const char * name() const override { return "zipformer_padded"; }
-
-    Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point, ScheduleBatch & out) override {
-        int64_t longest = 0;
-        for (const Request * r : ready) {
-            if (int(out.items.size()) >= params_.max_batch_seqs) break;
-            if (!r->input_closed) continue;
-            const int64_t padded = std::max(longest, r->n_pending) * int64_t(out.items.size() + 1);
-            if (padded > params_.max_batch_units && !out.empty()) break;
-            out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, r->n_pending});
-            longest = std::max(longest, r->n_pending);
-        }
-        return {};
+protected:
+    bool fits(const ScheduleBatch & batch, const Request & r) const override {
+        int64_t longest = r.n_pending;
+        for (const BatchItem & item : batch.items) longest = std::max(longest, item.n_units);
+        return longest * int64_t(batch.items.size() + 1) <= params().max_batch_units;
     }
-
-private:
-    const SchedulerParams params_;
 };
 
 //
@@ -350,7 +339,7 @@ public:
         SchedulerParams enc; // units: PCM samples in, encoder floats out
         enc.max_slots       = 64;
         enc.max_batch_seqs  = 16;
-        enc.max_batch_units = int64_t(240) * s_.p.sample_rate; // padded audio per batch (PaddedPolicy); a longer one runs alone
+        enc.max_batch_units = int64_t(240) * s_.p.sample_rate; // padded audio per batch (ZipformerPaddedScheduler); a longer one runs alone
         SchedulerParams dec; // units: encoder floats in, text bytes out
         dec.max_slots       = 64;
         dec.max_batch_seqs  = 64;
@@ -365,8 +354,8 @@ public:
         return config;
     }
 
-    std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig & stage) const override {
-        if (stage.name == "encoder") return std::make_unique<PaddedPolicy>(stage.params);
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        if (stage.name == "encoder") return std::make_unique<ZipformerPaddedScheduler>(stage.params);
         return nullptr;
     }
 

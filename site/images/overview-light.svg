@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-label="vwedjat architecture, with the offline Zipformer: clients call the vwedjat serve HTTP server; the model's Coordinator sends each request to the encoder stage, whose output goes to the decoder stage, one thread each; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs on CPU, CUDA or Metal; the text goes back through the Coordinator.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-label="vwedjat architecture, with the offline Zipformer: clients call the vwedjat serve HTTP server; the model's Coordinator sends each request to the encoder stage, whose output goes to the decoder stage, one thread each; in a stage the Scheduler keeps the requests, its subclass (ZipformerPaddedScheduler, SimpleScheduler) picks each batch and the ModelRunner runs it as ggml graphs on CPU, CUDA or Metal; the text goes back through the Coordinator.">
 <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#59636e"/></marker></defs>
 <rect x="330" y="18" width="240" height="56" rx="8" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
 <text x="450" y="42" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#1f2328" text-anchor="middle">OpenAI SDK · curl</text>
@@ -40,8 +40,8 @@
 <text x="269" y="512" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328" text-anchor="middle">Scheduler</text>
 <text x="269" y="530" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="middle">requests · slots</text>
 <rect x="356" y="490" width="160" height="54" rx="6" fill="#fbefff" stroke="#8250df" stroke-width="1.2"/>
-<text x="436" y="512" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328" text-anchor="middle">BatchPolicy</text>
-<text x="436" y="530" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="400" fill="#8250df" text-anchor="middle">zipformer_padded</text>
+<text x="436" y="512" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328" text-anchor="middle">picks the batch</text>
+<text x="436" y="530" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="400" fill="#8250df" text-anchor="middle">ZipformerPaddedScheduler</text>
 <line x1="336" y1="517" x2="354" y2="517" stroke="#8250df" stroke-width="1.4" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
 <polyline points="269,470 269,488" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
 <polyline points="269,544 269,566" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
@@ -59,8 +59,8 @@
 <text x="749" y="512" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328" text-anchor="middle">Scheduler</text>
 <text x="749" y="530" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="middle">requests · slots</text>
 <rect x="836" y="490" width="160" height="54" rx="6" fill="#fbefff" stroke="#8250df" stroke-width="1.2"/>
-<text x="916" y="512" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328" text-anchor="middle">BatchPolicy</text>
-<text x="916" y="530" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="400" fill="#8250df" text-anchor="middle">simple</text>
+<text x="916" y="512" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328" text-anchor="middle">picks the batch</text>
+<text x="916" y="530" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="400" fill="#8250df" text-anchor="middle">SimpleScheduler</text>
 <line x1="816" y1="517" x2="834" y2="517" stroke="#8250df" stroke-width="1.4" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
 <polyline points="749,470 749,488" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
 <polyline points="749,544 749,566" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>

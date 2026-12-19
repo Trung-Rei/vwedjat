@@ -2,6 +2,7 @@
 // their pipelines, create the clients and the app, serve, stop on shutdown.
 
 #include <vwedjat/serve.hpp>
+#include <vwedjat/schedulers.hpp>
 
 #include "serve/model_source.hpp"
 #include "serve/openai_api.hpp"
@@ -42,7 +43,7 @@ int launch_server(const ServerArgs & args) {
             std::printf("loaded %s (%s) from %s: %s\n", m.name.c_str(), m.model->arch(), path.c_str(),
                         m.model->describe().c_str());
             for (const StageConfig & s : m.runner->config().stages) {
-                std::printf("  stage %s [%s]%s\n", s.name.c_str(), stage_batch_policy(*m.model, s)->name(),
+                std::printf("  stage %s [%s]%s\n", s.name.c_str(), stage_scheduler(*m.model, s)->name(),
                             s.next.empty() ? "" : (" -> " + s.next).c_str());
             }
             if (m.chunking.enabled) {
