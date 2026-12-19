@@ -58,6 +58,30 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
         right away and can retry, instead of waiting without end. A live session on <code>/v1/realtime</code>
         holds a place for as long as it is open.</p>
 
+      <h2>Errors</h2>
+      <p>An error is OpenAI's error object, with a status and a <code>code</code> to act on:</p>
+      <pre><code class="language-json">{"error": {"message": "expected 16000 Hz audio, got 8000", "type": "invalid_request_error",
+           "param": "file", "code": "invalid_audio"}}</code></pre>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Status</th><th><code>code</code></th><th>When</th></tr></thead>
+        <tbody>
+          <tr><td>400</td><td><code>invalid_request</code></td><td>A field is missing or invalid; <code>param</code> names it</td></tr>
+          <tr><td>400</td><td><code>invalid_audio</code></td><td>Not a WAV file, or a format or sample rate the model does not take</td></tr>
+          <tr><td>400</td><td><code>audio_too_long</code></td><td>Longer than the model accepts (an hour for the offline Zipformer)</td></tr>
+          <tr><td>404</td><td><code>model_not_found</code></td><td>No loaded model serves this endpoint</td></tr>
+          <tr><td>404</td><td><code>not_found</code></td><td>No such route</td></tr>
+          <tr><td>500</td><td><code>internal_error</code></td><td>The model failed; the server log has the details, under the request id the message gives</td></tr>
+          <tr><td>501</td><td><code>not_implemented</code></td><td>The model's code for it is not written yet</td></tr>
+          <tr><td>503</td><td><code>server_busy</code></td><td>Its running and queued requests are full; <code>Retry-After</code> says when to try again</td></tr>
+          <tr><td>503</td><td><code>request_aborted</code></td><td>The server stopped the request (shutting down)</td></tr>
+        </tbody>
+      </table></div>
+      <p>A failure in the middle of a server-sent event stream is an <code>error</code> event with the same object.
+        On <code>/v1/realtime</code> every server event has an <code>event_id</code>, and an <code>error</code> event
+        names the client event it answers (<code>error.event_id</code>). A bad event (<code>invalid_event</code>,
+        <code>unsupported_event</code>, <code>invalid_audio</code>) leaves the session open; a server error ends it.
+        <code>session.update</code> is answered with the session as it is: the language and prompt are not applied yet.</p>
+
       <h2>Text to speech</h2>
       <pre><code class="language-bash">curl localhost:8080/v1/audio/speech -H &#x27;content-type: application/json&#x27; \
     -d &#x27;{&quot;model&quot;: &quot;cosyvoice-3-tts-streaming&quot;, &quot;input&quot;: &quot;Hello!&quot;, &quot;response_format&quot;: &quot;wav&quot;}&#x27; -o hello.wav</code></pre>

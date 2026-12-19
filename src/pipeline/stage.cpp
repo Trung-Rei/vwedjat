@@ -185,9 +185,10 @@ void Stage::run_batch(const ScheduleBatch & batch) {
         }
     } catch (const std::exception & e) {
         // only the requests of this batch fail; the Coordinator aborts them everywhere
+        const ErrorKind kind = dynamic_cast<const NotImplemented *>(&e) ? ErrorKind::NotImplemented : ErrorKind::Internal;
         for (const BatchItem & item : batch.items) {
             scheduler_->cancel(item.id);
-            fail(request_of_.at(item.id), name() + ": " + e.what());
+            fail(request_of_.at(item.id), name() + ": " + e.what(), kind);
         }
     }
     scheduler_->commit(batch);
@@ -226,8 +227,8 @@ void Stage::route(const std::string & request_id, const StagePayload & data, boo
     }
 }
 
-void Stage::fail(const std::string & request_id, const std::string & error) {
-    coordinator_.handle_completion({request_id, name(), false, error});
+void Stage::fail(const std::string & request_id, const std::string & error, ErrorKind kind) {
+    coordinator_.handle_completion({request_id, name(), false, error, kind});
 }
 
 } // namespace vwedjat

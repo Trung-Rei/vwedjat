@@ -9,6 +9,8 @@
 
 #include <httplib.h>
 
+#include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <deque>
 #include <exception>
@@ -29,13 +31,37 @@ void send_json(httplib::Response & res, const json & body, int status = 200) {
     res.set_content(body.dump(), "application/json");
 }
 
-void send_error(httplib::Response & res, const std::string & message, int status) {
-    send_json(res, error_response(message, status), status);
+void send_error(httplib::Response & res, const ProtocolError & e) {
+    if (e.status == 503) res.set_header("Retry-After", "1");
+    send_json(res, error_response(e), e.status);
 }
 
-// a failed request: 501 while the model code is a TODO, 500 otherwise
-void send_failure(httplib::Response & res, const std::string & error) {
-    send_error(res, error, error.find("not implemented") != std::string::npos ? 501 : 500);
+// What the client is told of a request that failed in the engine. The model's own
+// message stays in the server log: it can hold paths and library internals.
+ProtocolError failure(const std::string & request_id, const std::string & error, ErrorKind kind) {
+    switch (kind) {
+        case ErrorKind::NotImplemented:
+            return ProtocolError(error, nullptr, "not_implemented", 501);
+        case ErrorKind::Aborted:
+            return ProtocolError("the request was stopped: " + error, nullptr, "request_aborted", 503);
+        default:
+            std::fprintf(stderr, "vwedjat: request %s failed: %s\n", request_id.c_str(), error.c_str());
+            return ProtocolError("the model failed on this request (request " + request_id + "; the server log has the details)",
+                                 nullptr, "internal_error", 500);
+    }
+}
+
+void send_failure(httplib::Response & res, const std::string & request_id, const StreamItem & item) {
+    send_error(res, failure(request_id, item.error, item.error_kind));
+}
+
+// "true" / "false" (any case), "1" / "0"
+bool form_bool(const std::string & value, const char * param) {
+    std::string v;
+    for (const char c : value) v += char(std::tolower(static_cast<unsigned char>(c)));
+    if (v == "true" || v == "1") return true;
+    if (v == "false" || v == "0") return false;
+    throw ProtocolError(std::string("'") + param + "' must be true or false, got '" + value + "'", param);
 }
 
 std::string sse(const json & event) {
@@ -57,7 +83,7 @@ ServedModel * pick_model(std::vector<ServedModel> & models, bool ModelCapabiliti
 }
 
 // A place among the model's running requests (Admission), waiting for one while the
-// queue has room; null, with HTTP 503 sent, when it is full.
+// queue has room; null, with HTTP 503 (server_busy) sent, when it is full.
 std::string busy_message(const ServedModel & m) {
     return "the server is busy: " + std::to_string(m.admission->max_running()) + " requests of " + m.name +
            " running and " + std::to_string(m.admission->max_queued()) + " waiting; retry later";
@@ -66,7 +92,7 @@ std::string busy_message(const ServedModel & m) {
 std::shared_ptr<void> admit(ServedModel & m, httplib::Response * res) {
     if (!m.admission) return std::make_shared<int>(0);
     std::shared_ptr<void> place = m.admission->enter();
-    if (!place && res) send_error(*res, busy_message(m), 503);
+    if (!place && res) send_error(*res, ProtocolError(busy_message(m), nullptr, "server_busy", 503));
     return place;
 }
 
@@ -105,8 +131,8 @@ struct ChunkedTranscription {
 
     bool done() const { return next_read == spans.size(); }
 
-    // the text of the next chunk; `error` is set when it failed, and the rest is aborted
-    std::string next(std::string & error) {
+    // the text of the next chunk; `failed` is set when it failed, and the rest is aborted
+    std::string next(std::optional<ProtocolError> & failed) {
         fill();
         const size_t i = next_read++;
         if (!spans[i].has_speech) return "";
@@ -117,9 +143,9 @@ struct ChunkedTranscription {
             StreamItem item = client->recv(id);
             if (!item.error.empty()) {
                 char where[96];
-                std::snprintf(where, sizeof where, "transcription failed for chunk %zu (%.1fs-%.1fs): ", i,
+                std::snprintf(where, sizeof where, "chunk %zu (%.1fs-%.1fs): ", i,
                               double(spans[i].start) / sample_rate, double(spans[i].end) / sample_rate);
-                error = where + item.error;
+                failed = failure(id, where + item.error, item.error_kind);
                 abort();
                 return "";
             }
@@ -161,15 +187,15 @@ void send_transcript(httplib::Response & res, const std::string & text, const st
 void transcribe_chunks(std::shared_ptr<ChunkedTranscription> st, bool stream, const std::string & response_format,
                        httplib::Response & res) {
     // the first chunk before the response starts, so that a failure still gets a status code
-    std::string error;
-    std::string first = st->next(error);
-    if (!error.empty()) return send_failure(res, error);
+    std::optional<ProtocolError> failed;
+    std::string first = st->next(failed);
+    if (failed) return send_error(res, *failed);
 
     if (!stream) {
         append_transcript_part(st->text, first);
         while (!st->done()) {
-            const std::string part = st->next(error);
-            if (!error.empty()) return send_failure(res, error);
+            const std::string part = st->next(failed);
+            if (failed) return send_error(res, *failed);
             append_transcript_part(st->text, part);
         }
         return send_transcript(res, st->text, response_format);
@@ -178,23 +204,24 @@ void transcribe_chunks(std::shared_ptr<ChunkedTranscription> st, bool stream, co
     auto pending = std::make_shared<std::optional<std::string>>(std::move(first));
     res.set_chunked_content_provider("text/event-stream",
         [st, pending](size_t, httplib::DataSink & sink) {
-            std::string part, error;
+            std::string part;
+            std::optional<ProtocolError> failed;
             if (*pending) {
                 part = std::move(**pending);
                 pending->reset();
             } else {
-                part = st->next(error);
+                part = st->next(failed);
             }
             std::string out;
-            if (!error.empty()) {
-                out = sse({{"type", "error"}, {"error", {{"message", error}}}});
+            if (failed) {
+                out = sse({{"type", "error"}, {"error", error_object(*failed)}});
             } else {
                 const std::string delta = append_transcript_part(st->text, part);
                 if (!delta.empty()) out += sse({{"type", "transcript.text.delta"}, {"delta", delta}});
                 if (st->done()) out += sse({{"type", "transcript.text.done"}, {"text", st->text}});
             }
             if (!out.empty() && !sink.write(out.data(), out.size())) return false;
-            if (!error.empty() || st->done()) sink.done();
+            if (failed || st->done()) sink.done();
             return true;
         },
         [st](bool success) {
@@ -215,29 +242,33 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
     form.model           = field("model", "");
     form.language        = field("language", "");
     form.response_format = field("response_format", "json");
-    form.stream          = field("stream", "false") == "true";
 
     ServedModel *          m      = nullptr;
     Client *               client = nullptr;
     Audio                  audio;
     std::vector<ChunkSpan> spans;
     try {
+        form.stream = form_bool(field("stream", "false"), "stream");
         form.validate();
         m = pick_model(models, &ModelCapabilities::transcription, form.model);
-        if (!m) throw ProtocolError("no ASR model is loaded");
+        if (!m) throw ProtocolError("no model that transcribes audio is loaded", "model", "model_not_found", 404);
         client = m->client.get();
-        audio = decode_wav(form.file);
+        try {
+            audio = decode_wav(form.file);
+        } catch (const std::exception & e) {
+            throw ProtocolError(e.what(), "file", "invalid_audio");
+        }
         if (audio.sample_rate != int(client->model().sample_rate())) { // TODO: resample
             throw ProtocolError("expected " + std::to_string(client->model().sample_rate()) +
-                                " Hz audio, got " + std::to_string(audio.sample_rate));
+                                " Hz audio, got " + std::to_string(audio.sample_rate), "file", "invalid_audio");
         }
         const double duration = double(audio.samples.size()) / audio.sample_rate;
         if (needs_chunking(duration, m->chunking)) {
             check_total_duration(duration, m->chunking);
             spans = plan_audio_chunks(audio.samples, audio.sample_rate, m->chunking);
         }
-    } catch (const std::exception & e) {
-        return send_error(res, e.what(), 400);
+    } catch (const ProtocolError & e) {
+        return send_error(res, e);
     }
 
     std::shared_ptr<void> place = admit(*m, &res);
@@ -260,14 +291,14 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
     auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(request), {}, true, "", std::move(place)});
     st->first = client->recv(st->request_id);
     if (!st->first.error.empty()) {
-        return send_failure(res, st->first.error);
+        return send_failure(res, st->request_id, st->first);
     }
 
     if (!form.stream) {
         std::string text;
         for (;;) {
             StreamItem item = st->next();
-            if (!item.error.empty()) return send_failure(res, item.error);
+            if (!item.error.empty()) return send_failure(res, st->request_id, item);
             text += item.data.text;
             if (item.done) break;
         }
@@ -283,8 +314,9 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
                 out += sse({{"type", "transcript.text.delta"}, {"delta", item.data.text}});
             }
             if (item.done) {
-                out += item.error.empty() ? sse({{"type", "transcript.text.done"}, {"text", st->text}})
-                                          : sse({{"type", "error"}, {"error", {{"message", item.error}}}});
+                out += item.error.empty()
+                           ? sse({{"type", "transcript.text.done"}, {"text", st->text}})
+                           : sse({{"type", "error"}, {"error", error_object(failure(st->request_id, item.error, item.error_kind))}});
             }
             if (!out.empty() && !sink.write(out.data(), out.size())) return false;
             if (item.done) sink.done();
@@ -305,9 +337,9 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
     try {
         body = CreateSpeechRequest::from_json(req.body);
         m    = pick_model(models, &ModelCapabilities::speech, body.model);
-        if (!m) throw ProtocolError("no TTS model is loaded");
-    } catch (const std::exception & e) {
-        return send_error(res, e.what(), 400);
+        if (!m) throw ProtocolError("no model that speaks text is loaded", "model", "model_not_found", 404);
+    } catch (const ProtocolError & e) {
+        return send_error(res, e);
     }
     Client * client = m->client.get();
     std::shared_ptr<void> place = admit(*m, &res);
@@ -319,7 +351,7 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
     auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(request), {}, true, "", std::move(place)});
     st->first = client->recv(st->request_id);
     if (!st->first.error.empty()) {
-        return send_failure(res, st->first.error);
+        return send_failure(res, st->request_id, st->first);
     }
     const int sample_rate = int(client->model().sample_rate());
 
@@ -327,7 +359,7 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
         std::vector<float> pcm;
         for (;;) {
             StreamItem item = st->next();
-            if (!item.error.empty()) return send_failure(res, item.error);
+            if (!item.error.empty()) return send_failure(res, st->request_id, item);
             pcm.insert(pcm.end(), item.data.pcm.begin(), item.data.pcm.end());
             if (item.done) break;
         }
@@ -345,7 +377,10 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
     res.set_chunked_content_provider("audio/pcm",
         [st](size_t, httplib::DataSink & sink) {
             const StreamItem item = st->next();
-            if (!item.error.empty()) return false; // headers are sent; cut the stream
+            if (!item.error.empty()) { // headers are sent: log it and cut the stream
+                failure(st->request_id, item.error, item.error_kind);
+                return false;
+            }
             const std::string bytes = encode_pcm16(item.data.pcm);
             if (!bytes.empty() && !sink.write(bytes.data(), bytes.size())) return false;
             if (item.done) sink.done();
@@ -360,34 +395,44 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
 
 // OpenAI's Realtime transcription over a WebSocket, the part a live microphone needs:
 //   client  input_audio_buffer.append {audio: base64 PCM16}, or a binary frame of raw
-//           PCM16; input_audio_buffer.commit when the speaker is done
-//   server  transcription_session.created; conversation.item.input_audio_transcription.delta
+//           PCM16; input_audio_buffer.commit when the speaker is done; session.update
+//   server  transcription_session.created; ...updated, the session as it is (nothing a
+//           client sets is applied yet); conversation.item.input_audio_transcription.delta
 //           as text is decoded; ...completed with the whole transcript; error
-// PCM16 is mono at the model's sample rate (session.created says which), not OpenAI's
-// 24 kHz, as the server does not resample yet. One utterance per connection.
-// TODO: several utterances per connection (server VAD), and input_audio_transcription.model in session.update
+// Every server event has an event_id; an error names the client event it answers. A
+// request error (a bad event) leaves the session open; a server error (busy, the model
+// failed) ends it. PCM16 is mono at the model's sample rate (session.created says which),
+// not OpenAI's 24 kHz, as the server does not resample yet. One utterance per connection.
+// TODO: several utterances per connection (server VAD), and language / prompt in session.update
 void realtime(std::vector<ServedModel> & models, const httplib::Request & req, httplib::ws::WebSocket & ws) {
-    auto send = [&ws](const json & event) { ws.send(event.dump()); };
-    auto error = [](const std::string & message) {
-        return json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", message}}}};
+    std::atomic<uint64_t> next_event{0};
+    auto send = [&](json event) { // from this thread and the one below
+        event["event_id"] = "event_" + std::to_string(next_event++);
+        ws.send(event.dump());
+    };
+    // `client_event`: the event_id of the client event it answers, if any
+    auto error = [](const ProtocolError & e, const std::string & client_event = "") {
+        json body = error_object(e);
+        if (!client_event.empty()) body["event_id"] = client_event;
+        return json{{"type", "error"}, {"error", body}};
     };
     ServedModel * m = pick_model(models, &ModelCapabilities::realtime, req.get_param_value("model"));
     if (!m) {
-        send(error("no model that transcribes live audio is loaded"));
+        send(error(ProtocolError("no model that transcribes live audio is loaded", "model", "model_not_found", 404)));
         ws.close();
         return;
     }
     const std::shared_ptr<void> place = admit(*m, nullptr);
     if (!place) {
-        send(error(busy_message(*m)));
+        send(error(ProtocolError(busy_message(*m), nullptr, "server_busy", 503)));
         ws.close();
         return;
     }
-    Client &          client = *m->client;
-    const std::string id     = client.open_session();
-    const std::string item   = "item_" + id;
-    send({{"type", "transcription_session.created"},
-          {"session", {{"model", m->name}, {"input_audio_format", "pcm16"}, {"input_sample_rate", m->model->sample_rate()}}}});
+    Client &          client  = *m->client;
+    const std::string id      = client.open_session();
+    const std::string item    = "item_" + id;
+    const json        session = {{"model", m->name}, {"input_audio_format", "pcm16"}, {"input_sample_rate", m->model->sample_rate()}};
+    send({{"type", "transcription_session.created"}, {"session", session}});
 
     // text goes out as it is decoded, while audio keeps coming in
     std::thread out([&] {
@@ -395,7 +440,9 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
         for (;;) {
             const StreamItem it = client.recv(id);
             if (!it.error.empty()) {
-                send(error(it.error));
+                // the session is over: say why, then close, which ends the read below
+                send(error(failure(id, it.error, it.error_kind)));
+                ws.close(httplib::ws::CloseStatus::InternalError, "the model failed");
                 break;
             }
             if (!it.data.text.empty()) {
@@ -422,22 +469,46 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
     while (!committed) {
         const httplib::ws::ReadResult r = ws.read(msg);
         if (r == httplib::ws::Fail) break;
+        std::string client_event;
         try {
             if (r == httplib::ws::Binary) {
                 append(decode_pcm16(msg));
-            } else if (r == httplib::ws::Text) {
-                const json event = json::parse(msg);
-                const std::string type = event.value("type", "");
-                if (type == "input_audio_buffer.append") {
-                    append(decode_pcm16(decode_base64(event.at("audio").get<std::string>())));
-                } else if (type == "input_audio_buffer.commit") {
-                    committed = true;
-                } else if (type != "session.update" && type != "transcription_session.update") {
-                    send(error("unsupported event type '" + type + "'"));
-                }
+                continue;
             }
+            if (r != httplib::ws::Text) continue;
+            json event;
+            try {
+                event = json::parse(msg);
+            } catch (const std::exception &) {
+                throw ProtocolError("an event must be a JSON object", nullptr, "invalid_event");
+            }
+            if (!event.is_object()) throw ProtocolError("an event must be a JSON object", nullptr, "invalid_event");
+            if (event.contains("event_id") && event["event_id"].is_string()) client_event = event["event_id"];
+            if (!event.contains("type") || !event["type"].is_string()) {
+                throw ProtocolError("'type' is required", "type", "invalid_event");
+            }
+            const std::string type = event["type"];
+            if (type == "input_audio_buffer.append") {
+                if (!event.contains("audio") || !event["audio"].is_string()) {
+                    throw ProtocolError("'audio' is required: base64 PCM16", "audio", "invalid_event");
+                }
+                try {
+                    append(decode_pcm16(decode_base64(event["audio"].get<std::string>())));
+                } catch (const std::exception & e) {
+                    throw ProtocolError(e.what(), "audio", "invalid_audio");
+                }
+            } else if (type == "input_audio_buffer.commit") {
+                committed = true;
+            } else if (type == "session.update" || type == "transcription_session.update") {
+                send({{"type", type == "session.update" ? "session.updated" : "transcription_session.updated"},
+                      {"session", session}});
+            } else {
+                throw ProtocolError("unsupported event type '" + type + "'", "type", "unsupported_event");
+            }
+        } catch (const ProtocolError & e) {
+            send(error(e, client_event));
         } catch (const std::exception & e) {
-            send(error(e.what()));
+            send(error(ProtocolError(e.what(), nullptr, "invalid_event"), client_event));
         }
     }
     client.close_session(id); // committed, or the client went away: flush what was sent
@@ -446,14 +517,29 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
 }
 
 void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics) {
-    app.set_exception_handler([](const httplib::Request &, httplib::Response & res, std::exception_ptr ep) {
+    app.set_exception_handler([](const httplib::Request & req, httplib::Response & res, std::exception_ptr ep) {
+        std::string what = "unknown error";
         try {
             std::rethrow_exception(ep);
         } catch (const std::exception & e) {
-            send_error(res, e.what(), 500);
+            what = e.what();
         } catch (...) {
-            send_error(res, "unknown error", 500);
         }
+        std::fprintf(stderr, "vwedjat: %s %s failed: %s\n", req.method.c_str(), req.path.c_str(), what.c_str());
+        send_error(res, ProtocolError("the server failed on this request (the server log has the details)", nullptr,
+                                      "internal_error", 500));
+    });
+    // httplib's own answers (no such route, a malformed request) get a JSON error body too
+    app.set_error_handler([](const httplib::Request & req, httplib::Response & res) {
+        if (!res.body.empty()) return httplib::Server::HandlerResponse::Unhandled;
+        const int status = res.status;
+        if (status == 404) {
+            send_error(res, ProtocolError("no route " + req.method + " " + req.path, nullptr, "not_found", 404));
+        } else {
+            send_error(res, ProtocolError(httplib::status_message(status), nullptr,
+                                          status < 500 ? "invalid_request" : "internal_error", status));
+        }
+        return httplib::Server::HandlerResponse::Handled;
     });
 
     app.Get("/health", [](const httplib::Request &, httplib::Response & res) {

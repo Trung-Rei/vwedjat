@@ -225,7 +225,7 @@ std::unique_ptr<Model> load_cosyvoice_3_tts_streaming(ModelLoader & ml, ggml_bac
     }
     if (device) {
         // TODO: tensor names, once the converter and its format are defined
-        throw std::logic_error("cosyvoice-3-tts-streaming: weight loading is not implemented yet (load with weights = false)");
+        throw NotImplemented("cosyvoice-3-tts-streaming: weight loading is not implemented yet (load with weights = false)");
     }
     return std::make_unique<cosyvoice_3_tts_streaming::CosyVoice3>(ml);
 }

@@ -159,6 +159,8 @@ static void test_server() {
 
     const httplib::Result busy = post();
     CHECK(busy && busy->status == 503 && busy->body.find("busy") != std::string::npos);
+    CHECK(busy->get_header_value("Retry-After") == "1");
+    CHECK(busy->body.find("\"code\":\"server_busy\"") != std::string::npos);
     std::printf("refused: %s\n", busy->body.c_str());
 
     {

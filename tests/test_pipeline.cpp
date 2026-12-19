@@ -66,7 +66,7 @@ struct FakeTtsEngine : ModelRunner {
 struct FakeVocoder : ModelRunner {
     bool fail = false;
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
-        if (fail) throw std::logic_error("not implemented");
+        if (fail) throw NotImplemented("not implemented");
         std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) {
             StagePayload audio;
@@ -329,6 +329,13 @@ int main() {
         threw = false;
         try { speech(client, "efgh"); } catch (const std::runtime_error &) { threw = true; }
         CHECK(threw);
+        // the kind of failure travels with it, for the server's status code
+        OmniRequest request;
+        request.inputs.text = "ijkl";
+        const std::string id = client.submit(request);
+        StreamItem item = client.recv(id);
+        while (!item.done) item = client.recv(id);
+        CHECK(item.error == "vocoder: not implemented" && item.error_kind == ErrorKind::NotImplemented);
     }
 
     // ASR, streamed in: open_session / append_session / close_session, concurrent sessions
@@ -375,7 +382,7 @@ int main() {
         CHECK(client.abort(id));
         StreamItem item = client.recv(id);
         while (!item.done) item = client.recv(id);
-        CHECK(item.error == "aborted");
+        CHECK(item.error == "aborted" && item.error_kind == ErrorKind::Aborted);
         CHECK(!client.abort(id));
     }
     // a model's own scheduler: two streams share every batch; one alone still finishes
