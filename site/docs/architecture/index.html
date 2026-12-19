@@ -104,8 +104,8 @@
         <thead><tr><th>Scheduler</th><th>Used for</th><th>What it picks</th></tr></thead>
         <tbody>
           <tr><td><code>SimpleScheduler</code></td><td>Whole utterances, preprocessing</td><td>Closed requests in arrival order</td></tr>
+          <tr><td><code>SessionScheduler</code></td><td>Streaming ASR: live audio and uploads</td><td>Every ready request once a step, round-robin</td></tr>
           <tr><td><code>StreamingSimpleScheduler</code></td><td>Chunks from the stage before</td><td>What each request has pending, longest wait first</td></tr>
-          <tr><td><code>SessionScheduler</code></td><td>Streaming ASR</td><td>One fixed chunk per stream per step, round-robin</td></tr>
           <tr><td><code>OmniScheduler</code></td><td>Autoregressive LLMs</td><td>Decode tokens first, then chunked prefill</td></tr>
           <tr><td><code>StreamingVocoderScheduler</code></td><td>Tokens to audio</td><td>A small first chunk for latency, bigger ones after</td></tr>
         </tbody>

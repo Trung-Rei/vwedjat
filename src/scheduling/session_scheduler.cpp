@@ -1,23 +1,21 @@
 #include <vwedjat/schedulers.hpp>
 
-#include <algorithm>
+#include "scheduling/round_robin.hpp"
 
 namespace vwedjat {
 
-bool SessionScheduler::is_ready(const Request & r) const {
-    return r.phase == Phase::Decode || r.n_pending >= params().chunk || (r.input_closed && r.n_pending > 0);
+bool SessionScheduler::fits(const ScheduleBatch & batch, const Request & /*r*/, int64_t n) const {
+    return batch.n_units() + n <= params().max_batch_units;
 }
 
-int64_t SessionScheduler::step_units(const Request & r) const {
-    return std::min(params().chunk, r.n_pending);
-}
-
-bool SessionScheduler::joins(const ScheduleBatch & batch, const Request & r, int64_t n) const {
-    if (r.phase == Phase::Decode) return true;
-    for (const BatchItem & item : batch.items) {
-        if (item.phase == Phase::Prefill) return item.n_units == n; // different length: next step
-    }
-    return true;
+Clock::duration SessionScheduler::select(const std::vector<const Request *> & ready, Clock::time_point now,
+                                         ScheduleBatch & out) {
+    return round_robin(
+        ready, now, params(), out, [this](const Request & r) { return is_ready(r); },
+        [this](const Request & a, const Request & b) { return before(a, b); },
+        [this](const std::vector<const Request *> & rs, Clock::time_point t) { return hold(rs, t); },
+        [this](const Request & r) { return step_units(r); },
+        [this](const ScheduleBatch & b, const Request & r, int64_t n) { return fits(b, r, n); });
 }
 
 } // namespace vwedjat

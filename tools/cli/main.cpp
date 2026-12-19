@@ -118,6 +118,10 @@ static int inspect(int argc, char ** argv) {
     std::cout << "arch:        " << model->arch() << '\n'
               << "task:        " << to_string(model->task()) << '\n'
               << "sample_rate: " << model->sample_rate() << '\n'
+              << "serves:      ";
+    const std::vector<std::string> serves = to_strings(model->capabilities());
+    for (size_t i = 0; i < serves.size(); ++i) std::cout << (i ? ", " : "") << serves[i];
+    std::cout << '\n'
               << "details:     " << model->describe() << '\n'
               << "pipeline:\n";
     for (const auto & stage : model->pipeline_config().stages) {

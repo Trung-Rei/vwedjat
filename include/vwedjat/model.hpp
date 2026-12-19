@@ -32,6 +32,17 @@ enum class Task { ASR, TTS };
 
 const char * to_string(Task task);
 
+// What a model serves, declared by the model: the server sends each endpoint only to a
+// model that declares it.
+struct ModelCapabilities {
+    bool transcription = false; // a whole recording -> text (/v1/audio/transcriptions)
+    bool realtime      = false; // audio as it comes -> text as it is decoded (/v1/realtime)
+    bool speech        = false; // text -> audio (/v1/audio/speech)
+};
+
+// the names of those it declares, in this order: {"transcription", "realtime"}
+std::vector<std::string> to_strings(const ModelCapabilities & capabilities);
+
 // Every model implements this. Implementations live in src/models/<name>/:
 //   <name>.cpp  hparams, pipeline_config(), one ModelRunner per stage, load_<name>()
 //   <name>.hpp  Params and the model's networks
@@ -44,16 +55,17 @@ public:
     virtual Task         task() const = 0;
     virtual uint32_t     sample_rate() const = 0;
     virtual std::string  describe() const = 0;
+    virtual ModelCapabilities capabilities() const = 0;
 
-    // stages, their default schedulers and how they connect
+    // stages, the core scheduler of each and how they connect
     virtual PipelineConfig pipeline_config() const = 0;
 
     // model code for one stage of pipeline_config()
     virtual std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const = 0;
 
-    // The scheduler of one stage, when the model batches it differently: a subclass of the
-    // default of stage.scheduler (schedulers.hpp). nullptr = that default.
-    virtual std::unique_ptr<Scheduler> create_scheduler(const StageConfig & /*stage*/) const { return nullptr; }
+    // The scheduler of one stage: the model's own subclass of the core scheduler
+    // stage.scheduler names, named <Model><Stage><Core> (schedulers.hpp).
+    virtual std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const = 0;
 };
 
 struct LoadOptions {

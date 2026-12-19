@@ -63,7 +63,7 @@ json model_info(const std::string & name, const Model & model) {
                           {"next", s.next.empty() ? json(nullptr) : json(s.next)}});
     }
     return {{"id", name}, {"arch", model.arch()}, {"task", to_string(model.task())}, {"sample_rate", model.sample_rate()},
-            {"details", model.describe()}, {"stages", stages}};
+            {"capabilities", to_strings(model.capabilities())}, {"details", model.describe()}, {"stages", stages}};
 }
 
 json error_response(const std::string & message, int status) {

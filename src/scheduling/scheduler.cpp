@@ -35,7 +35,7 @@ std::unique_ptr<Scheduler> make_scheduler(SchedulerKind kind, const SchedulerPar
 
 namespace {
 
-// whether `s` is the default scheduler of `kind` or derives from it
+// whether `s` is the core scheduler of `kind` or derives from it
 bool is_kind(const Scheduler & s, SchedulerKind kind) {
     switch (kind) {
         case SchedulerKind::Simple:           return dynamic_cast<const SimpleScheduler *>(&s) != nullptr;
@@ -50,12 +50,21 @@ bool is_kind(const Scheduler & s, SchedulerKind kind) {
 } // namespace
 
 std::unique_ptr<Scheduler> stage_scheduler(const Model & model, const StageConfig & stage) {
-    std::unique_ptr<Scheduler> own = model.create_scheduler(stage);
-    if (!own) return make_scheduler(stage.scheduler, stage.params);
+    const std::unique_ptr<Scheduler> core  = make_scheduler(stage.scheduler, stage.params);
+    const std::string                where = std::string(model.arch()) + " stage " + stage.name + ": ";
+    std::unique_ptr<Scheduler>       own   = model.create_scheduler(stage);
+    if (!own) {
+        throw std::logic_error(where + "no scheduler of the model's own; Model::create_scheduler must return a "
+                               "subclass of " + core->name());
+    }
+    const std::string name = own->name();
     if (!is_kind(*own, stage.scheduler)) {
-        const std::unique_ptr<Scheduler> base = make_scheduler(stage.scheduler, stage.params);
-        throw std::logic_error(std::string(model.arch()) + " stage " + stage.name + ": scheduler '" + own->name() +
-                               "' does not derive from " + base->name() + ", the default of the stage");
+        throw std::logic_error(where + "scheduler '" + name + "' does not derive from " + core->name() +
+                               ", the core scheduler of the stage");
+    }
+    const std::string suffix = "_" + stage.name + "_" + core->name();
+    if (name.size() <= suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        throw std::logic_error(where + "scheduler '" + name + "' is not named <model>" + suffix);
     }
     return own;
 }

@@ -5,8 +5,8 @@
 //
 // Scheduler, this class, keeps the bookkeeping that is the same for every stage: slots,
 // input received and closed, phases, finish / cancel / commit. Its subclasses choose which
-// requests run together (select()): the default schedulers of schedulers.hpp, named after
-// sglang-omni's, and the subclasses models derive from those. The Stage's thread drives it:
+// requests run together (select()): the core schedulers of schedulers.hpp, named after
+// sglang-omni's, and the subclasses every model derives from those. The Stage's thread drives it:
 //
 //     ScheduleBatch batch;
 //     if (sched.next_batch(batch)) {
@@ -32,11 +32,11 @@ namespace vwedjat {
 using RequestId = int64_t;
 using Clock     = std::chrono::steady_clock;
 
-// The default scheduler of a stage (schedulers.hpp), named after sglang-omni's.
+// The core scheduler of a stage (schedulers.hpp), named after sglang-omni's.
 enum class SchedulerKind {
     Simple,           // SimpleScheduler: whole requests in arrival order (preprocessing)
     StreamingSimple,  // StreamingSimpleScheduler: input streamed by the stage before (encoder chunks)
-    Session,          // SessionScheduler: a stream with state, one chunk per step (streaming ASR)
+    Session,          // SessionScheduler: whole requests and sessions, input over time with state (streaming ASR)
     Omni,             // OmniScheduler: autoregressive, decode first, then chunked prefill (TTS LLM)
     StreamingVocoder, // StreamingVocoderScheduler: token chunks -> audio, small first chunk (TTS vocoder)
 };
@@ -81,13 +81,13 @@ struct ScheduleBatch {
     int64_t n_units() const;
 };
 
-// Limits of a stage. max_slots is the Scheduler's; the rest are read by select() of the
-// default schedulers, and of any a model writes.
+// Limits of a stage. max_slots is the Scheduler's; the rest are read by the core
+// schedulers and by the hooks models write.
 struct SchedulerParams {
     int     max_slots       = 64;   // requests alive at once (states in memory)
     int     max_batch_seqs  = 16;   // items per batch
     int64_t max_batch_units = 4096; // units per batch
-    int64_t chunk           = 1;    // Session, StreamingVocoder: units per step
+    int64_t chunk           = 1;    // StreamingVocoder, chunked sessions (streaming ASR): units per step
     int64_t first_chunk     = 0;    // StreamingVocoder: first step, 0 = same as chunk
     int64_t prefill_chunk   = 512;  // Omni: max prefill units per request per step
 };

@@ -29,7 +29,7 @@ Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts
 | `Coordinator` (`pipeline/coordinator.cpp`) | `Coordinator` | Request ids and state (pending → running → completed / failed / aborted); sends input to the entry stage; collects `StreamMessage` / `CompleteMessage`; broadcasts aborts |
 | `Stage` (`pipeline/stage.cpp`) | `Stage` | Inbox + scheduler + `ModelRunner` + event-loop thread; routes output to the next stage or the Coordinator |
 | `Scheduler` (`scheduler.hpp`, `scheduling/scheduler.cpp`) | the base of sglang-omni's schedulers | Request lifecycle, the same for every stage: slots, input received and closed, Prefill → Decode, finish / cancel / commit. Abstract: a subclass picks the batches |
-| `SimpleScheduler`, `SessionScheduler`, ... (`schedulers.hpp`, `scheduling/`) | the same names | The default schedulers: which ready requests run together, and how long to wait for more. A model derives from one for its own (`NemotronSessionScheduler` in sglang-omni) |
+| `SimpleScheduler`, `SessionScheduler`, ... (`schedulers.hpp`, `scheduling/`) | the same names | The core schedulers: which ready requests run together, and how long to wait for more. Each stage of a model runs the model's own subclass of one (`NemotronAsrSessionScheduler`; `NemotronSessionScheduler` in sglang-omni) |
 | `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)` |
 | `Client` (`pipeline/client.cpp`) | `Client` | What the server (or an app) calls: `submit`, `open_session` / `append_session` / `close_session`, `recv`, `abort` |
 | `serve/openai_api`, `serve/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
@@ -70,30 +70,42 @@ Terms:
 ### Schedulers
 
 Each stage has a scheduler. The base class, `Scheduler`, keeps the requests; its
-subclasses pick each batch. A model names a default per stage (`StageConfig::scheduler`)
-and may derive its own from that default (see "Customize a scheduler"). The
-Coordinator above the stages routes requests and does not batch.
+subclasses pick each batch. A model names the core scheduler of each stage
+(`StageConfig::scheduler`), and runs its own subclass of it there (see "Customize a
+scheduler"). The Coordinator above the stages routes requests and does not batch.
 
-The defaults have sglang-omni's names, and the same hierarchy:
+The core schedulers have sglang-omni's names, and the same hierarchy:
 
 ```
 Scheduler                      request lifecycle (abstract)
   SimpleScheduler              whole requests
+  SessionScheduler             whole requests, and sessions: input over time, state kept
   StreamingSimpleScheduler     input streamed by the stage before
-    SessionScheduler           a stream with state, one chunk per step
     StreamingVocoderScheduler  tokens -> audio, small first chunk
   OmniScheduler                autoregressive: decode first, then prefill
 ```
 
-| `SchedulerKind` | Default | Used for | What it picks | Hooks |
+In sglang-omni `SessionScheduler` derives from `SimpleScheduler`, which holds the inbox
+and the loop; here those are the `Scheduler`'s and the `Stage`'s, so it derives from
+`Scheduler` itself.
+
+| `SchedulerKind` | Core | Used for | What it picks | Hooks |
 |---|---|---|---|---|
-| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order, while they fit | `is_ready`, `fits`, `hold` |
-| `StreamingSimple` | `StreamingSimpleScheduler` | A stage fed chunk by chunk by the stage before, within one request | All the pending input of each ready request, longest wait first | `is_ready`, `step_units`, `before`, `joins`, `hold` |
-| `Session` | `SessionScheduler` | Streaming ASR (cache-aware encoder) | One fixed chunk per stream per step, round-robin; only same-length chunks share a batch; a Decode flush at the end | as `StreamingSimple` |
+| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order, until one does not fit | `is_ready`, `fits`, `hold` |
+| `Session` | `SessionScheduler` | Live input (a microphone) and uploads in one stage: streaming ASR | Every ready request once a step with what it has, longest wait first; one that does not fit waits | as `StreamingSimple`; `decodes` for a flush |
+| `StreamingSimple` | `StreamingSimpleScheduler` | A stage fed chunk by chunk by the stage before, within one request | All the pending input of each ready request, longest wait first | `is_ready`, `step_units`, `before`, `fits`, `hold` |
 | `StreamingVocoder` | `StreamingVocoderScheduler` | Tokens → audio | A small first chunk for low latency, bigger chunks after; new requests first | as `StreamingSimple`, `chunk_of` |
 | `Omni` | `OmniScheduler` | Autoregressive LLMs | One decode token per request first, then chunked prefill with the remaining budget | `prefill_units` |
 
-None of the defaults waits: a batch runs as soon as something is ready.
+None of the core schedulers waits: a batch runs as soon as something is ready.
+Streaming ASR runs a stream in fixed chunks through a cache: `scheduling/chunked_session.hpp`
+has those hooks (a full chunk, one a step, only chunks of the same length in a batch), which
+`NemotronAsrSessionScheduler` and `ZipformerStreamingAsrSessionScheduler` call, with a
+Decode flush at the end.
+
+The server sends an endpoint only to a model that declares it in `Model::capabilities()`:
+`transcription`, `realtime`, `speech`. An offline model does not declare `realtime`: its
+`SimpleScheduler` waits for all the audio, so a speaker would see no text before the commit.
 
 ### Models
 
@@ -123,7 +135,7 @@ include/vwedjat/            public API
   proto.hpp                   StagePayload, OmniRequest, RequestState, StreamItem
   config.hpp                  PipelineConfig, StageConfig, AudioChunking
   scheduler.hpp               Scheduler (base), Request, ScheduleBatch, SchedulerKind, SchedulerParams
-  schedulers.hpp              the default schedulers and their hooks, make_scheduler(), stage_scheduler()
+  schedulers.hpp              the core schedulers and their hooks, make_scheduler(), stage_scheduler()
   model_runner.hpp            ModelRunner, ModelRunnerOutput
   model.hpp                   Model, load_model(), devices
   pipeline.hpp                PipelineRunner
@@ -133,7 +145,7 @@ include/vwedjat/            public API
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics
   layers/                     blocks shared by models: mel filterbank
-  scheduling/                 the Scheduler (request lifecycle), one file per default scheduler
+  scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
                               downloads), webui/index.html (the page at GET /, embedded by
@@ -212,9 +224,12 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
        path. A value in another JSON file of the folder is `"processor_config.json:feature_extractor.n_fft"`;
        a map (vocab, language ids) is `get_str_int_map()`;
      - `matches()`;
-     - one `ModelRunner` per stage;
-     - the `Model` class, whose `pipeline_config()` lists the stages and their default batch policies and
-       whose `create_model_runner()` builds the runners. An ASR model that takes whole utterances enables
+     - one `ModelRunner` and one scheduler per stage, named `<Model><Stage>ModelRunner` and
+       `<Model><Stage><Core>` (see "Customize a scheduler");
+     - the `Model` class, whose `pipeline_config()` lists the stages and their core schedulers,
+       whose `create_scheduler()` and `create_model_runner()` build the stage's scheduler and runner,
+       and whose `capabilities()` says which endpoints it serves (`realtime` only for a model
+       that decodes audio as it comes). An ASR model that takes whole utterances enables
        `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
        them whole;
      - `load_<name>()` at the end.
@@ -233,31 +248,34 @@ The pipeline, Client and server need no change for a new model.
 
 ## Customize a scheduler
 
-`Scheduler`, the default schedulers and `src/scheduling/` are shared by every model:
-a model does not change them. A model that batches differently (waits a few
-milliseconds for a fuller batch, groups requests by shape, caps the batch at the sizes
-a graph was captured for) derives from its stage's default in its own folder, as
-sglang-omni's `NemotronSessionScheduler` derives from `SessionScheduler`.
+`Scheduler`, the core schedulers and `src/scheduling/` are shared by every model: a
+model does not change them. Every stage of a model runs a scheduler of the model's own,
+as sglang-omni's `NemotronSessionScheduler` derives from `SessionScheduler`, so that a
+model that batches differently (waits a few milliseconds for a fuller batch, groups
+requests by shape, caps the batch at the sizes a graph was captured for) changes its own
+class and nothing else.
 
-1. Derive from the default of the stage's `SchedulerKind` (`<vwedjat/schedulers.hpp>`),
-   name it `<Model><Kind>Scheduler` (`ZipformerPaddedScheduler`), and override `name()`
-   and the hooks that differ (the table above). `select()` is final: the steps stay,
-   the hooks change. `Request::ready_since` says how long a request has waited; `hold()`
-   returns how long to wait for more input.
-2. Return it from `Model::create_scheduler(stage)` for the stages it applies to; the
-   others keep their default. `stage_scheduler()` refuses one that does not derive
-   from the stage's default (`std::logic_error`).
-3. Test it with explicit times (`next_batch(batch, &wait, now)`): in
-   `tests/test_models.cpp` for a model's, in `tests/test_scheduler.cpp` for a default.
+1. In the model's `.cpp`, derive from the core scheduler of the stage's `SchedulerKind`
+   (`<vwedjat/schedulers.hpp>`) and name it `<Model><Stage><Core>`, with `name()` the
+   same in snake case: `ZipformerOfflineEncoderSimpleScheduler`,
+   `zipformer_offline_encoder_simple_scheduler`. Override the hooks that differ (the
+   table above), or none. `select()` is final: the steps stay, the hooks change.
+   `Request::ready_since` says how long a request has waited; `hold()` returns how long
+   to wait for more input.
+2. Return it from `Model::create_scheduler(stage)` for its stage. `stage_scheduler()`
+   refuses (`std::logic_error`) a stage without one, one that does not derive from the
+   stage's core scheduler, and one whose name does not end in `_<stage>_<core>`.
+3. Test it with explicit times (`next_batch(batch, &wait, now)`) in
+   `tests/test_models.cpp`, and check its name there.
 
 The base checks what a scheduler picks: a request that is not ready, picked twice, in
 the wrong phase, or given more units than it has pending is a `std::logic_error`.
 
-When a model needs a hook the defaults do not have, or a scheduler useful to several
-models, change `src/scheduling/` in a pull request of its own, with tests for every
-model it affects: a new default is a `SchedulerKind` value, a class in `schedulers.hpp`
-and `src/scheduling/`, and a case in `make_scheduler()`. Code owners review it
-(`.github/CODEOWNERS`).
+When a model needs a hook the core schedulers do not have, or a scheduler useful to
+several models, change `src/scheduling/` in a pull request of its own, with tests for
+every model it affects: a new core scheduler is a `SchedulerKind` value, a class in
+`schedulers.hpp` and `src/scheduling/`, and a case in `make_scheduler()`. Code owners
+review it (`.github/CODEOWNERS`).
 
 ## Port code from another project
 

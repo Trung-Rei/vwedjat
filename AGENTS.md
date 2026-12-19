@@ -34,11 +34,18 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 
 - Runtime concepts use sglang-omni's names (`Coordinator`, `Stage`, `ModelRunner`,
   `StagePayload`, `Scheduler`, `SimpleScheduler`, `SessionScheduler`, ...). Stage names
-  match the sglang-omni model; a model's scheduler is `<Model><Kind>Scheduler`.
+  match the sglang-omni model.
+- Every stage of a model runs a scheduler of the model's own, derived from the stage's
+  core scheduler and named `<Model><Stage><Core>` (`NemotronAsrSessionScheduler`,
+  `name()` `nemotron_asr_session_scheduler`), even when it overrides nothing yet;
+  `stage_scheduler()` refuses a missing, mis-derived or misnamed one. A model's other
+  classes take the same prefix (`NemotronAsrModelRunner`).
+- A model declares the endpoints it serves (`Model::capabilities()`); the server does not
+  infer them from the task or the schedulers.
 - The shared runtime (`include/vwedjat/`, `src/core/`, `src/scheduling/`, `src/pipeline/`)
-  does not change for one model. A model derives from its stage's default scheduler and
-  overrides hooks in its own folder; a change to the shared code is a PR of its own,
-  reviewed by the code owners (`.github/CODEOWNERS`).
+  does not change for one model. A model overrides scheduler hooks in its own folder; a
+  change to the shared code is a PR of its own, reviewed by the code owners
+  (`.github/CODEOWNERS`).
 - C++17; no warnings under `-Wall -Wextra -Wpedantic` (GCC, Clang), and it must also
   build with MSVC (CI covers Windows).
 - Errors: `std::runtime_error` for bad input and checkpoints, `std::logic_error` for code

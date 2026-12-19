@@ -1,6 +1,8 @@
 #include <vwedjat/scheduler.hpp>
 #include <vwedjat/schedulers.hpp>
 
+#include "scheduling/chunked_session.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -66,12 +68,64 @@ static void test_streaming_simple() {
     CHECK(!s->next_batch(batch)); // b and c wait for more
 }
 
-// ASR: one chunk per stream per step, round-robin, same-length chunks only
+// SessionScheduler: a session runs what has come of its input, once a step, round-robin,
+// and keeps its slot while it waits for more; an upload (input closed) runs whole. Both
+// end once their input is consumed.
 static void test_session() {
+    SchedulerParams p;
+    p.max_batch_units = 10;
+    auto s = make_scheduler(SchedulerKind::Session, p);
+
+    const RequestId live = s->submit();
+    const RequestId file = s->submit();
+    s->push_input(live, 3);
+    s->push_input(file, 6, /*close=*/true);
+
+    ScheduleBatch batch;
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 2);
+    CHECK(batch.items[0].id == live && batch.items[0].n_units == 3);
+    CHECK(batch.items[1].id == file && batch.items[1].n_units == 6);
+    s->commit(batch);
+    std::vector<Request> done = s->pop_done();
+    CHECK(done.size() == 1 && done[0].id == file); // no Decode phase
+    CHECK(!s->next_batch(batch));                  // the session waits for more input
+    CHECK(s->find(live) && s->find(live)->n_past == 3);
+
+    // `other` has not run yet: it goes first, and `live` would make 11 units: next step
+    const RequestId other = s->submit();
+    s->push_input(live, 9);
+    s->push_input(other, 2);
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 1 && batch.items[0].id == other);
+    s->commit(batch);
+    s->push_input(live, 1, /*close=*/true);
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 1 && batch.items[0].id == live && batch.items[0].pos == 3 && batch.items[0].n_units == 10);
+    s->commit(batch);
+    done = s->pop_done();
+    CHECK(done.size() == 1 && done[0].id == live && done[0].n_past == 13);
+}
+
+// The scheduler of a streaming ASR model, from the chunked_session hooks.
+struct TestAsrSessionScheduler : SessionScheduler {
+    using SessionScheduler::SessionScheduler;
+    const char * name() const override { return "test_asr_session_scheduler"; }
+    bool    decodes() const override { return true; }
+    bool    is_ready(const Request & r) const override { return chunked_session::is_ready(r, params().chunk); }
+    int64_t step_units(const Request & r) const override { return chunked_session::step_units(r, params().chunk); }
+    bool    fits(const ScheduleBatch & batch, const Request & r, int64_t n) const override {
+        return chunked_session::same_length(batch, r, n) && SessionScheduler::fits(batch, r, n);
+    }
+};
+
+// streaming ASR: one chunk per stream per step, round-robin, same-length chunks only,
+// then Decode items flush a stream until the runner finishes it
+static void test_chunked_session() {
     SchedulerParams p;
     p.chunk          = 4;
     p.max_batch_seqs = 2;
-    auto s = make_scheduler(SchedulerKind::Session, p);
+    auto s = std::make_unique<TestAsrSessionScheduler>(p);
 
     const RequestId a = s->submit();
     const RequestId b = s->submit();
@@ -185,7 +239,7 @@ static void test_slots() {
     CHECK(s->submit() >= 0);
 }
 
-// every default scheduler's name is the sglang-omni class name in snake case
+// every core scheduler's name is the sglang-omni class name in snake case
 static void test_names() {
     const std::pair<SchedulerKind, const char *> names[] = {
         {SchedulerKind::Simple, "simple_scheduler"},
@@ -197,7 +251,7 @@ static void test_names() {
     for (const auto & kv : names) CHECK(std::string(make_scheduler(kv.first)->name()) == kv.second);
 }
 
-// A model changes a default scheduler through its hooks only: here SimpleScheduler waits
+// A model changes a core scheduler through its hooks only: here SimpleScheduler waits
 // up to 5 ms for a second request, and StreamingSimpleScheduler takes at most 2 units a step.
 struct PairsOrWait : SimpleScheduler {
     using SimpleScheduler::SimpleScheduler;
@@ -293,7 +347,7 @@ static void test_custom_scheduler() {
     CHECK(s.next_batch(batch, &wait, t0 + milliseconds(12)) && batch.items.size() == 3);
     s.commit(batch);
 
-    // the default schedulers never hold a batch back
+    // the core schedulers never hold a batch back
     auto session = make_scheduler(SchedulerKind::Session);
     wait = milliseconds(1);
     CHECK(!session->next_batch(batch, &wait) && wait == Clock::duration::zero());
@@ -339,6 +393,7 @@ int main() {
     test_simple();
     test_streaming_simple();
     test_session();
+    test_chunked_session();
     test_omni();
     test_streaming_vocoder();
     test_slots();

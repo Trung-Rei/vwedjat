@@ -2,8 +2,8 @@
 
 namespace vwedjat {
 
-bool SimpleScheduler::fits(const ScheduleBatch & batch, const Request & r) const {
-    return batch.n_units() + r.n_pending <= params().max_batch_units;
+bool SimpleScheduler::fits(const ScheduleBatch & batch, const Request & /*r*/, int64_t n) const {
+    return batch.n_units() + n <= params().max_batch_units;
 }
 
 Clock::duration SimpleScheduler::select(const std::vector<const Request *> & candidates, Clock::time_point now,
@@ -18,7 +18,7 @@ Clock::duration SimpleScheduler::select(const std::vector<const Request *> & can
 
     for (const Request * r : ready) {
         if (int(out.items.size()) >= params().max_batch_seqs) break;
-        if (!out.empty() && !fits(out, *r)) break;
+        if (!out.empty() && !fits(out, *r, r->n_pending)) break;
         out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, r->n_pending});
     }
     return {};
