@@ -14,6 +14,7 @@ Clock::duration SessionScheduler::select(const std::vector<const Request *> & re
         ready, now, params(), out, [this](const Request & r) { return is_ready(r); },
         [this](const Request & a, const Request & b) { return before(a, b); },
         [this](const std::vector<const Request *> & rs, Clock::time_point t) { return hold(rs, t); },
+        [this](const std::vector<const Request *> & rs) { plan(rs); },
         [this](const Request & r) { return step_units(r); },
         [this](const ScheduleBatch & b, const Request & r, int64_t n) { return fits(b, r, n); });
 }

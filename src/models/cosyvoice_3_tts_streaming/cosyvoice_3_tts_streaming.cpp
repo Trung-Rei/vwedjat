@@ -82,7 +82,7 @@ public:
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         for (const auto & item : batch.items) {
-            if (item.phase == Phase::Prefill && item.pos == 0) {
+            if (slots_.is_new(item.slot, item.id)) {
                 llm_.reset_slot(item.slot);
             }
         }
@@ -106,7 +106,8 @@ public:
     }
 
 private:
-    Llm llm_;
+    Llm          llm_;
+    SlotRequests slots_;
 };
 
 // Chunks of speech tokens in, PCM out; item.slot holds the Flow / HiFT causal state.
@@ -118,7 +119,7 @@ public:
         std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) { // TODO: batch the items in one graph
             const auto & item = batch.items[i];
-            if (item.pos == 0) {
+            if (slots_.is_new(item.slot, item.id)) {
                 flow_.reset_slot(item.slot);
                 hift_.reset_slot(item.slot);
             }
@@ -130,8 +131,9 @@ public:
     }
 
 private:
-    Flow flow_;
-    HiFT hift_;
+    Flow         flow_;
+    HiFT         hift_;
+    SlotRequests slots_;
 };
 
 //

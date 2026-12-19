@@ -16,6 +16,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 
 - Configure hangs at `GGML_MACHINE_SUPPORTS_...`: add `-DGGML_NATIVE=OFF`.
 - Offline: `-DVWEDJAT_GGML_SOURCE_DIR=<ggml checkout>`.
+- CUDA builds replay recorded graphs (CUDA graphs). `-DGGML_CUDA_GRAPHS=OFF` at configure or
+  `GGML_CUDA_DISABLE_GRAPHS=1` at run time turns it off; `GGML_CUDA_GRAPH_DEBUG=1` logs what is recorded.
 - Checkpoints go in `models/` (git-ignored), or are downloaded by `--model user/name` to
   the Hugging Face cache (`~/.cache/huggingface/hub`). The real-checkpoint tests load every
   weight of both formats and compare them:
@@ -28,13 +30,17 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   VWEDJAT_TEST_NEMOTRON_SAFETENSORS=$D VWEDJAT_TEST_NEMOTRON_WAV=speech.wav ctest --preset cpu-debug
   ```
 
-  Other Nemotron GGUFs on Hugging Face use other schemas and do not load.
+  The tests that run the model need a GPU (they take minutes on a CPU): they use the first
+  GPU, or `VWEDJAT_TEST_NEMOTRON_DEVICE=<name from vwedjat devices>`, and are skipped without
+  one. The weight comparison runs anywhere. Other Nemotron GGUFs on Hugging Face use other
+  schemas and do not load.
 
 ## Conventions
 
 - Runtime concepts use sglang-omni's names (`Coordinator`, `Stage`, `ModelRunner`,
   `StagePayload`, `Scheduler`, `SimpleScheduler`, `SessionScheduler`, ...). Stage names
-  match the sglang-omni model.
+  match the sglang-omni model, unless a model is split into more stages than there
+  (Nemotron: `features`, `encoder`, `decoder`).
 - Every stage of a model runs a scheduler of the model's own, derived from the stage's
   core scheduler and named `<Model><Stage><Core>` (`NemotronAsrSessionScheduler`,
   `name()` `nemotron_asr_session_scheduler`), even when it overrides nothing yet;
@@ -49,7 +55,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 - C++17; no warnings under `-Wall -Wextra -Wpedantic` (GCC, Clang), and it must also
   build with MSVC (CI covers Windows).
 - Errors: `std::runtime_error` for bad input and checkpoints, `std::logic_error` for code
-  not implemented yet. Messages name the file, the tensor or key, and both values.
+  not implemented yet and for a caller that breaks a contract (a bug, not bad data).
+  Messages name the file, the tensor or key, and both values.
 - Unfinished code is `// TODO: <what is missing>`.
 - Measure with the framework, not ad hoc timers: time model steps with `metrics::Span`
   (`<vwedjat/metrics.hpp>`), and report numbers from `vwedjat bench`. New runtime metrics
@@ -59,7 +66,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 - The engine takes and returns mono float PCM. WAV and HTTP stay in `src/serve/`.
 - Every change keeps `ctest` green and adds tests next to the feature
   (`tests/test_<area>.cpp`). Tests that need a real checkpoint are skipped unless a
-  `VWEDJAT_TEST_*` variable names it.
+  `VWEDJAT_TEST_*` variable names it, and those that run the model are also skipped
+  unless there is a GPU.
 - A block shared by two models moves to `src/layers/`.
 
 ## Models and weights
@@ -117,6 +125,11 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **Planar Q8.** A converter can store encoder Q8_0 tensors in a planar layout for custom
   CUDA kernels: same type tag, different bytes. Only `asr.encoder.q8_layout = block_q8_0`
   works with stock ggml.
+- **The CPU and CUDA quantize activations for quantized weights.** ggml's `mul_mat` with a
+  Q8 weight rounds the other operand to 8 bits per block of 32 (CPU, and CUDA's `mmq` /
+  `mmvq` kernels), so a last-bit difference upstream (another build, another batch size)
+  can move an encoder output, by a few percent or for one chunk by half, and change a
+  borderline word. Float weights do not: compare tensors there.
 - **Mel hop length** comes from `asr.preprocessor.window_stride` (seconds), not a constant.
 - **`asr.rnnt.prompt_dictionary`** holds `"lang:id"` aliases (`en-US:0`, `en:0`,
   `auto:101`), 121 entries for 128 prompt ids; it is not one language per id.
