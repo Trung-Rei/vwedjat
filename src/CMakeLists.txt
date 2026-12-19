@@ -1,5 +1,6 @@
 add_library(vwedjat STATIC
     core/backend.cpp
+    core/cpu.cpp
     core/graph.cpp
     core/metrics.cpp
     core/model_loader.cpp

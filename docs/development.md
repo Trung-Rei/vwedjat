@@ -61,7 +61,7 @@ Terms:
   its own stages), which becomes the next stage's input.
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
-  it sees `item.pos == 0`.
+  it sees a request id the slot did not hold before (`SlotRequests`).
 - **Units:** what schedulers count. These are PCM samples, tokens or text bytes,
   depending on the stage.
 - **Errors:** if a model runner throws, only the requests in that batch fail. The
@@ -97,15 +97,24 @@ and the loop; here those are the `Scheduler`'s and the `Stage`'s, so it derives 
 |---|---|---|---|---|
 | `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order, until one does not fit | `is_ready`, `fits`, `hold` |
 | `Session` | `SessionScheduler` | Live input (a microphone) and uploads in one stage: streaming ASR | Every ready request once a step with what it has, longest wait first; one that does not fit waits | as `StreamingSimple`; `decodes` for a flush |
-| `StreamingSimple` | `StreamingSimpleScheduler` | A stage fed chunk by chunk by the stage before, within one request | All the pending input of each ready request, longest wait first | `is_ready`, `step_units`, `before`, `fits`, `hold` |
+| `StreamingSimple` | `StreamingSimpleScheduler` | A stage fed chunk by chunk by the stage before, within one request | All the pending input of each ready request, longest wait first | `is_ready`, `step_units`, `before`, `fits`, `hold`, `plan` |
 | `StreamingVocoder` | `StreamingVocoderScheduler` | Tokens → audio | A small first chunk for low latency, bigger chunks after; new requests first | as `StreamingSimple`, `chunk_of` |
 | `Omni` | `OmniScheduler` | Autoregressive LLMs | One decode token per request first, then chunked prefill with the remaining budget | `prefill_units` |
 
 None of the core schedulers waits: a batch runs as soon as something is ready.
-Streaming ASR runs a stream in fixed chunks through a cache: `scheduling/chunked_session.hpp`
-has those hooks (a full chunk, one a step, only chunks of the same length in a batch), which
-`NemotronAsrSessionScheduler` and `ZipformerStreamingAsrSessionScheduler` call, with a
-Decode flush at the end.
+`plan()` sees a step's ready requests before any is sized, for a scheduler that shares a
+step between them (Nemotron's encoder gives each uploaded file the same power of two of
+chunks).
+Streaming ASR that runs a stream in fixed chunks through a cache has those hooks in
+`scheduling/chunked_session.hpp` (a full chunk, one a step, only chunks of the same length
+in a batch): `ZipformerStreamingAsrSessionScheduler` calls them, with a Decode flush at
+the end.
+
+A scheduler sees a `Request`, not the runner's state. When the shape of an item depends
+on that state, the runner groups the batch itself in `run_batch()` and runs one graph
+per group: Nemotron's streams have different numbers of chunks waiting, which only
+its runner knows. `vwedjat_stage_batch_size` then counts the scheduler's batch, which
+can be more than one graph.
 
 The server sends an endpoint only to a model that declares it in `Model::capabilities()`:
 `transcription`, `realtime`, `speech`. An offline model does not declare `realtime`: its
@@ -115,10 +124,15 @@ The server sends an endpoint only to a model that declares it in `Model::capabil
 
 | Model | Pipeline | Network files |
 |---|---|---|
-| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `asr` [session] | `encoder.cpp`, `decoder.cpp` |
+| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
-The stage names are the same as in sglang-omni's `nemotron3_5_asr` and `fun_cosyvoice3`.
+CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
+Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
+the CPU work of the first and the last does not hold back the encoder's thread. sglang-omni
+also has a second model path for uploaded files, which encodes a whole file in one call. Here a
+file and a live stream take the same path: a stream that has several chunks waiting gives up to
+32 of them to one encoder call, and the caches carry it into the next.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -147,7 +161,8 @@ include/vwedjat/            public API
   serve.hpp                   ServerArgs, launch_server()
   metrics.hpp                 Prometheus counters / gauges / histograms, Span, Chrome trace
 src/
-  core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics
+  core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
+                              the CPU count for compute threads (affinity and cgroup quota)
   layers/                     blocks shared by models: mel filterbank
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
@@ -164,7 +179,7 @@ tools/cli/                    the vwedjat command: serve, bench, inspect, device
 tools/convert/                checkpoint converters (Python)
 benchmarks/                   accuracy and capacity of a running server over HTTP (Python):
                               datasets, WER, load modes, report; test_benchmarks.py
-tests/                        scheduler, pipeline (threaded), model loading, layers, WAV, metrics, downloads
+tests/                        scheduler, pipeline (threaded), model loading, graphs, layers, CPU count, WAV, metrics, downloads
 examples/monitoring/          Prometheus + Grafana with the vwedjat dashboard
 examples/vkong/               build, benchmark and serve on a rented GPU
 cmake/                        ggml, nlohmann_json, cpp-httplib (+ OpenSSL), embed.cmake
@@ -229,7 +244,11 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
        a map (vocab, language ids) is `get_str_int_map()`;
      - `matches()`;
      - one `ModelRunner` and one scheduler per stage, named `<Model><Stage>ModelRunner` and
-       `<Model><Stage><Core>` (see "Customize a scheduler");
+       `<Model><Stage><Core>` (see "Customize a scheduler"). A runner runs its graphs with a `GraphRunner` (`core/graph.hpp`).
+       A runner that repeats a few graph shapes gives each a key in `begin(key, max_nodes)`:
+       a key keeps its own graph memory, which a CUDA graph needs to be replayed, and its
+       graph stays allocated: while `generation(key)` is unchanged it is computed again
+       without building it. The memory adds up over the keys (`bytes()`, `release()`);
      - the `Model` class, whose `pipeline_config()` lists the stages and their core schedulers,
        whose `create_scheduler()` and `create_model_runner()` build the stage's scheduler and runner,
        and whose `capabilities()` says which endpoints it serves (`realtime` only for a model

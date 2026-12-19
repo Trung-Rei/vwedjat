@@ -162,9 +162,8 @@ public:
         for (size_t i = 0; i < batch.items.size(); ++i) {
             const BatchItem & item = batch.items[i];
             Stream & st = streams_.at(size_t(item.slot));
-            if (st.id != item.id) { // a new stream in this slot
+            if (slots_.is_new(item.slot, item.id)) {
                 st = Stream{};
-                st.id = item.id;
                 encoder_->reset_slot(item.slot);
                 decoder_->reset_slot(item.slot);
             }
@@ -185,7 +184,6 @@ public:
 
 private:
     struct Stream {
-        RequestId          id = -1;
         std::vector<float> audio;          // samples the front end still needs
         int64_t            audio_base = 0; // stream index of audio[0]
         int64_t            n_samples = 0;  // samples received
@@ -245,6 +243,7 @@ private:
     std::unique_ptr<Encoder>     encoder_;
     std::unique_ptr<Decoder>     decoder_;
     std::vector<Stream>          streams_;
+    SlotRequests                 slots_;
     std::vector<float>           enc_;
 };
 

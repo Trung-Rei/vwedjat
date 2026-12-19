@@ -24,8 +24,12 @@ if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcriptions
     target_compile_definitions(test_zipformer PRIVATE VWEDJAT_TEST_HAS_WAV)
 endif()
 target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
+vwedjat_test(test_graph)
+target_include_directories(test_graph PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/graph.hpp
 vwedjat_test(test_layers)
 target_include_directories(test_layers PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/
+vwedjat_test(test_cpu "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(test_cpu PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/cpu.hpp
 
 if (TARGET vwedjat_serve) # server-side code: WAV
     add_executable(test_audio test_audio.cpp)

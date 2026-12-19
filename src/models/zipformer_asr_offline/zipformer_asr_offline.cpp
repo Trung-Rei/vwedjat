@@ -25,6 +25,7 @@
 #include <vwedjat/metrics.hpp>
 #include <vwedjat/model.hpp>
 
+#include "core/cpu.hpp"
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
 
@@ -142,7 +143,7 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::
 // fn(i) for i < n, spread over the hardware threads; rethrows the first error
 template <typename Fn>
 void parallel_for(size_t n, Fn fn) {
-    const size_t n_threads = std::min<size_t>(n, std::max(1u, std::thread::hardware_concurrency()));
+    const size_t n_threads = std::min<size_t>(n, size_t(effective_cpu_count()));
     if (n_threads <= 1) {
         for (size_t i = 0; i < n; ++i) fn(i);
         return;
@@ -268,7 +269,7 @@ private:
     void search_on_threads(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs,
                            std::vector<std::vector<int32_t>> & tokens) {
         const size_t n = batch.items.size(), J = s_.p.joiner_dim;
-        const size_t n_threads = std::min<size_t>(n, std::max(1u, std::thread::hardware_concurrency()));
+        const size_t n_threads = std::min<size_t>(n, size_t(effective_cpu_count()));
         parallel_for(n_threads, [&](size_t k) {
             std::vector<int> slots, frames;
             std::vector<const float *> enc;

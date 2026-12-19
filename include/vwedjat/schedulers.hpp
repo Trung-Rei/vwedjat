@@ -91,6 +91,9 @@ protected:
     virtual Clock::duration hold(const std::vector<const Request *> & /*ready*/, Clock::time_point /*now*/) const {
         return {};
     }
+    // called once a step with the ready requests, in before() order, before step_units()
+    // and fits(): a scheduler that shares a step between its requests works it out here
+    virtual void plan(const std::vector<const Request *> & /*ready*/) {}
 
 private:
     Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point now,
@@ -120,6 +123,9 @@ protected:
     virtual Clock::duration hold(const std::vector<const Request *> & /*ready*/, Clock::time_point /*now*/) const {
         return {};
     }
+    // called once a step with the ready requests, in before() order, before step_units()
+    // and fits(): a scheduler that shares a step between its requests works it out here
+    virtual void plan(const std::vector<const Request *> & /*ready*/) {}
 
 private:
     Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point now,

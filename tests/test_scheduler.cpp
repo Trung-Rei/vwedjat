@@ -268,6 +268,34 @@ struct TwoAtATime : StreamingSimpleScheduler {
     int64_t step_units(const Request & r) const override { return std::min<int64_t>(2, r.n_pending); }
 };
 
+// plan() sees a step's ready requests before any of them is sized: here 6 units shared
+// evenly, so that a request's share depends on how many others run with it.
+struct SharedBudget : StreamingSimpleScheduler {
+    using StreamingSimpleScheduler::StreamingSimpleScheduler;
+    const char * name() const override { return "shared_budget_scheduler"; }
+    void plan(const std::vector<const Request *> & ready) override { share = std::max<int64_t>(1, 6 / int64_t(ready.size())); ++plans; }
+    int64_t step_units(const Request & r) const override { return std::min(share, r.n_pending); }
+    int64_t share = 0;
+    int     plans = 0;
+};
+
+static void test_plan() {
+    SharedBudget s(SchedulerParams{});
+    const RequestId a = s.submit();
+    s.push_input(a, 10);
+    ScheduleBatch batch;
+    CHECK(s.next_batch(batch) && batch.items.size() == 1 && batch.items[0].n_units == 6); // alone: all 6
+    s.commit(batch);
+    const RequestId b = s.submit();
+    const RequestId c = s.submit();
+    s.push_input(b, 10);
+    s.push_input(c, 10);
+    CHECK(s.next_batch(batch) && batch.items.size() == 3);
+    for (const BatchItem & item : batch.items) CHECK(item.n_units == 2); // three share the 6
+    CHECK(s.plans == 2);
+    (void)a; (void)b; (void)c;
+}
+
 static void test_hooks() {
     using std::chrono::milliseconds;
     const Clock::time_point t0 = Clock::now();
@@ -399,6 +427,7 @@ int main() {
     test_slots();
     test_names();
     test_hooks();
+    test_plan();
     test_custom_scheduler();
     test_broken_scheduler();
     return 0;

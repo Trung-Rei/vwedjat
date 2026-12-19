@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -78,6 +79,8 @@ struct Params {
     // mel frames the encoder reads per step: the causal first chunk, then overlap + new frames
     int64_t first_chunk_mel() const { return 1 + int64_t(subsampling) * right_context; }
     int64_t chunk_mel() const { return pre_encode_cache + chunk_frames(); }
+    // zero mel frames in front of a stream, which make its first chunk as long as the others
+    int64_t first_pad() const { return chunk_mel() - first_chunk_mel(); }
     // mel bins left after the subsampling convs (stride 2 each, causal padding)
     int64_t sub_bins() const;
 };
@@ -135,6 +138,11 @@ struct Shared {
     std::map<std::string, int32_t> prompt_ids; // "en-US" -> prompt id; ids have aliases
 };
 
+// Fills `s` from a checkpoint: the hparams, and with a device the weights on it, the
+// filterbank, the vocab and the prompts. Refuses the variants the code does not
+// implement. `weights` owns the tensors.
+void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights);
+
 // Log-mel spectrogram on the CPU, as NeMo's FilterbankFeatures without normalization:
 // pre-emphasis, centered STFT (n_fft / 2 zeros each side), Hann window centered in
 // n_fft, power spectrum, mel filterbank, log(x + guard).
@@ -156,38 +164,83 @@ private:
     std::vector<int>                  fb_begin_, fb_end_; // nonzero span of each filter
 };
 
-// Cache-aware FastConformer, one chunk of one stream per call. Keeps the attention
-// K/V and conv caches of `max_slots` streams on the device.
+// One stream's chunk for the encoder.
+struct EncoderInput {
+    int           slot         = 0;
+    const float * mel          = nullptr; // the chunk's mel frames, n_mels each
+    int           cache_filled = 0;       // encoder frames already in this slot's cache
+    int           prompt       = -1;      // language prompt id, -1 for none
+    bool          first        = false;   // mel starts with the stream's first chunk: first_pad() zero frames, then its frames
+};
+
+// The relative shift of Transformer-XL (NeMo's rel_shift), for keys oldest first. scores
+// [n_pos, n_frames, r]: column i holds frame i's scores for n_pos keys in a row, oldest first;
+// a frame's keys start a row after those of the frame before, frame 0's at row 1. Returns
+// [n_keys, n_frames, r] with the scores at their keys' rows, without those past the last
+// key; the other pairs get a zero or a neighbour's score, for a mask to drop.
+// n_keys >= n_pos.
+ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys);
+
+// Cache-aware FastConformer, the same number of chunks of each of several streams per call.
+// Keeps the attention K/V and conv caches of `max_slots` streams on the device; a call takes
+// up to `max_batch` of them.
 class Encoder {
 public:
-    Encoder(const Shared & s, GraphRunner & gr, int max_slots);
+    Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batch);
     ~Encoder();
     Encoder(const Encoder &) = delete;
     Encoder & operator=(const Encoder &) = delete;
 
-    // mel: n_frames frames of n_mels (first_chunk_mel() for the stream's first chunk,
-    // else chunk_mel()). cache_filled: encoder frames already in this slot's cache.
-    // prompt: language prompt id, -1 for none. out: chunk_enc() joint-projected
-    // frames of joint_dim floats.
-    void forward(int slot, const float * mel, int n_frames, int cache_filled, int prompt,
-                 std::vector<float> & out);
+    // One graph for the items' chunks; the streams can be at different points. At most one
+    // item per slot. n_chunks: chunks of each item, chunk_mel() mel frames every
+    // chunk_frames() from item.mel; the weights are read once for all of them, and a chunk
+    // gives what it gives in a call of its own, up to rounding. out: for item i,
+    // n_chunks * chunk_enc() joint-projected frames of joint_dim floats from
+    // i * n_chunks * chunk_enc() * joint_dim.
+    void forward(const std::vector<EncoderInput> & items, std::vector<float> & out, int n_chunks = 1);
 
-    void reset_slot(int slot); // a new stream starts in this slot
+    // A new stream starts in this slot. ring_block: the block of the attention cache its first
+    // chunk goes to. Every position gives the same stream up to rounding; streams start at 0 so
+    // that a stream repeats exactly.
+    void reset_slot(int slot, int ring_block = 0);
 
 private:
     void precompute();
+    void build(int64_t B, int64_t N, bool fuse, uint64_t key);
 
     const Shared &        s_;
     GraphRunner &         gr_;
     int                   max_slots_;
+    int                   max_batch_;          // items in one forward()
+    struct Graph {                             // the allocated graph of a shape
+        uint64_t      key        = 0;
+        uint64_t      generation = 0;          // the runner's, for the key, when it was allocated
+        uint64_t      used       = 0;          // the call that last ran it
+        ggml_cgraph * gf         = nullptr;
+        ggml_tensor * mel_in = nullptr, * mask = nullptr, * slots = nullptr;
+        ggml_tensor * k_rows = nullptr, * v_rows = nullptr, * pos_ids = nullptr; // the items' places in their rings
+        ggml_tensor * sub_mask[2] = {nullptr, nullptr};                          // zeroes the history of first chunks
+        ggml_tensor * onehot = nullptr, * proj = nullptr;
+    };
+    std::map<uint64_t, Graph> graphs_;
+    uint64_t                  calls_ = 0;
     ggml_context *        ctx_ = nullptr;      // state tensors
     ggml_backend_buffer_t buf_ = nullptr;      // on the weights' device
     struct LayerState {
-        ggml_tensor * k, * v;                  // [n_embd, left_context, max_slots] projected keys / values
+        ggml_tensor * k, * v;                  // [n_embd, kv, max_slots] projected keys / values of the last kv = left_context +
+                                               // chunk frames, a ring of chunks; a slot's row is [head_dim, kv, n_head] for k,
+                                               // [kv, head_dim, n_head] for v
         ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots] depthwise conv inputs
         ggml_tensor * pos;                     // [head_dim, rows, n_head] linear_pos(pos_emb window), chunk-invariant
     };
     std::vector<LayerState> state_;
+    std::vector<int>        block_;            // per slot: the ring block its next chunk overwrites
+};
+
+// One slot's encoder frames for the decoder.
+struct DecoderInput {
+    int           slot = 0;
+    const float * enc  = nullptr; // joint-projected encoder frames, joint_dim each
 };
 
 // RNNT predictor + joint, greedy decode. Predictor state per slot, on the CPU.
@@ -195,8 +248,9 @@ class Decoder {
 public:
     Decoder(const Shared & s, GraphRunner & gr, int max_slots);
 
-    // enc: n_frames joint-projected encoder frames. Returns the tokens to show.
-    std::vector<int32_t> greedy(int slot, const float * enc, int n_frames);
+    // n_frames encoder frames of each item, at most one item per slot. Returns, per item,
+    // the tokens to show.
+    std::vector<std::vector<int32_t>> greedy(const std::vector<DecoderInput> & items, int n_frames);
 
     // tokens -> text, SentencePiece style ("▁" starts a word); language tags dropped,
     // single spaces, none at the start or (so far) the end of the stream
@@ -216,13 +270,27 @@ private:
         bool    space       = false;       // a space is due before the next character
     };
 
-    void predict(Slot & st);
-    void joint_argmax(const float * enc, int n_frames, const float * pred, int32_t * ids);
+    void predict(const std::vector<Slot *> & slots);
+    void joint_argmax(const float * enc, const float * pred, int n, int32_t * ids);
     bool show(Slot & st, int32_t token) const;
+
+    struct PredictorGraph {
+        uint64_t                   generation = 0;
+        ggml_cgraph *              gf = nullptr;
+        ggml_tensor *              tok = nullptr, * state = nullptr, * pred = nullptr;
+        std::vector<ggml_tensor *> outs;
+    };
+    struct JointGraph {
+        uint64_t      generation = 0;
+        ggml_cgraph * gf = nullptr;
+        ggml_tensor * e = nullptr, * g = nullptr, * best = nullptr;
+    };
 
     const Shared &    s_;
     GraphRunner &     gr_;
     std::vector<Slot> slots_;
+    std::map<int64_t, PredictorGraph> predictor_graphs_; // by batch size
+    std::map<int, JointGraph>         joint_graphs_;     // by number of frames
 };
 
 } // namespace nemotron_3_5_asr_streaming
