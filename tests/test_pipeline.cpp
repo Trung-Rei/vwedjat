@@ -1,9 +1,11 @@
 // Runs real pipelines (one thread per stage) with fake model runners, through the Client:
 // a CosyVoice3-shaped TTS pipeline and a streaming ASR one.
 
-#include <vwedjat/batch_policy.hpp>
+#include <vwedjat/schedulers.hpp>
 #include <vwedjat/client.hpp>
 #include <vwedjat/pipeline.hpp>
+
+#include "scheduling/chunked_session.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -75,6 +77,19 @@ struct FakeVocoder : ModelRunner {
     }
 };
 
+struct FakeTtsPreprocessingSimpleScheduler : SimpleScheduler {
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "fake_tts_preprocessing_simple_scheduler"; }
+};
+struct FakeTtsTtsEngineOmniScheduler : OmniScheduler {
+    using OmniScheduler::OmniScheduler;
+    const char * name() const override { return "fake_tts_tts_engine_omni_scheduler"; }
+};
+struct FakeTtsVocoderStreamingVocoderScheduler : StreamingVocoderScheduler {
+    using StreamingVocoderScheduler::StreamingVocoderScheduler;
+    const char * name() const override { return "fake_tts_vocoder_streaming_vocoder_scheduler"; }
+};
+
 struct FakeTts : Model {
     bool vocoder_fails = false;
 
@@ -82,6 +97,7 @@ struct FakeTts : Model {
     Task         task() const override { return Task::TTS; }
     uint32_t     sample_rate() const override { return 24000; }
     std::string  describe() const override { return ""; }
+    ModelCapabilities capabilities() const override { return {false, false, true}; }
     PipelineConfig pipeline_config() const override {
         SchedulerParams voc;
         voc.first_chunk = 2;
@@ -91,6 +107,11 @@ struct FakeTts : Model {
             {"tts_engine",    SchedulerKind::Omni,             {},  "vocoder"},
             {"vocoder",       SchedulerKind::StreamingVocoder, voc, ""},
         }};
+    }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        if (stage.name == "preprocessing") return std::make_unique<FakeTtsPreprocessingSimpleScheduler>(stage.params);
+        if (stage.name == "tts_engine") return std::make_unique<FakeTtsTtsEngineOmniScheduler>(stage.params);
+        return std::make_unique<FakeTtsVocoderStreamingVocoderScheduler>(stage.params);
     }
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
         if (stage.name == "preprocessing") return std::make_unique<FakePreprocessing>();
@@ -126,48 +147,99 @@ struct FakeAsrRunner : ModelRunner {
     }
 };
 
+// a streaming ASR model's scheduler: one chunk a step, then a flush
+struct FakeAsrSessionScheduler : SessionScheduler {
+    using SessionScheduler::SessionScheduler;
+    const char * name() const override { return "fake_asr_session_scheduler"; }
+    bool    decodes() const override { return true; }
+    bool    is_ready(const Request & r) const override { return chunked_session::is_ready(r, params().chunk); }
+    int64_t step_units(const Request & r) const override { return chunked_session::step_units(r, params().chunk); }
+    bool    fits(const ScheduleBatch & batch, const Request & r, int64_t n) const override {
+        return chunked_session::same_length(batch, r, n) && SessionScheduler::fits(batch, r, n);
+    }
+};
+
 struct FakeAsr : Model {
     const char * arch() const override { return "fake-asr"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return 16000; }
     std::string  describe() const override { return ""; }
+    ModelCapabilities capabilities() const override { return {true, true, false}; }
     PipelineConfig pipeline_config() const override {
         SchedulerParams p;
         p.chunk = 4;
         return {{{"asr", SchedulerKind::Session, p, ""}}};
+    }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<FakeAsrSessionScheduler>(stage.params);
     }
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
         return std::make_unique<FakeAsrRunner>();
     }
 };
 
-// A model that brings its own batch policy: streams run in pairs, and a stream alone
+// A model whose scheduler changes more hooks: streams run in pairs, and a stream alone
 // waits up to 200 ms for a partner.
-struct PairPolicy : BatchPolicy {
-    const char * name() const override { return "pairs"; }
-    bool decodes() const override { return true; } // the session flush, as the default policy
-    Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point now, ScheduleBatch & out) override {
-        std::vector<const Request *> go;
-        for (const Request * r : ready) {
-            if (r->phase == Phase::Decode || r->n_pending >= 4 || (r->input_closed && r->n_pending > 0)) go.push_back(r);
-        }
-        if (go.empty()) return {};
-        const Clock::time_point deadline = go[0]->ready_since + std::chrono::milliseconds(200);
-        if (go.size() < 2 && now < deadline) return deadline - now;
-        for (size_t i = 0; i < go.size() && i < 2; ++i) {
-            const Request * r = go[i];
-            if (r->phase == Phase::Decode) out.items.push_back({r->id, r->slot, Phase::Decode, r->n_past, 1});
-            else out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, std::min<int64_t>(4, r->n_pending)});
-        }
-        return {};
+struct PairedAsrSessionScheduler : FakeAsrSessionScheduler {
+    using FakeAsrSessionScheduler::FakeAsrSessionScheduler;
+    const char * name() const override { return "paired_asr_session_scheduler"; }
+    bool fits(const ScheduleBatch & batch, const Request & r, int64_t n) const override {
+        return batch.items.size() < 2 && FakeAsrSessionScheduler::fits(batch, r, n);
+    }
+    Clock::duration hold(const std::vector<const Request *> & ready, Clock::time_point now) const override {
+        Clock::time_point oldest = ready[0]->ready_since;
+        for (const Request * r : ready) oldest = std::min(oldest, r->ready_since);
+        const Clock::time_point deadline = oldest + std::chrono::milliseconds(200);
+        return ready.size() < 2 && now < deadline ? deadline - now : Clock::duration::zero();
     }
 };
 
 struct PairedAsr : FakeAsr {
-    std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig &) const override {
-        return std::make_unique<PairPolicy>();
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<PairedAsrSessionScheduler>(stage.params);
     }
 };
+
+// Refused: a model without a scheduler of its own, one whose scheduler is not of its
+// stage's kind, and one whose scheduler's name does not say the stage and the kind.
+struct NoSchedulerAsr : FakeAsr {
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig &) const override { return nullptr; }
+};
+struct MismatchedAsrSimpleScheduler : SimpleScheduler {
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "mismatched_asr_simple_scheduler"; }
+};
+struct MismatchedAsr : FakeAsr {
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<MismatchedAsrSimpleScheduler>(stage.params);
+    }
+};
+struct MisnamedScheduler : SessionScheduler {
+    using SessionScheduler::SessionScheduler;
+    const char * name() const override { return "pair_scheduler"; }
+};
+struct MisnamedAsr : FakeAsr {
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<MisnamedScheduler>(stage.params);
+    }
+};
+
+// built from default params, not the stage's (max_slots 64, chunk 1 instead of 4)
+struct DefaultParamsAsr : FakeAsr {
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig &) const override {
+        return std::make_unique<FakeAsrSessionScheduler>(SchedulerParams{});
+    }
+};
+
+// what stage_scheduler throws for `model`; empty when it does not
+static std::string refusal(const Model & model) {
+    try {
+        stage_scheduler(model, model.pipeline_config().stages[0]);
+    } catch (const std::logic_error & e) {
+        return e.what();
+    }
+    return "";
+}
 
 // whole output of a request; throws when it fails
 static StagePayload collect(Client & client, const std::string & id) {
@@ -306,10 +378,15 @@ int main() {
         CHECK(item.error == "aborted");
         CHECK(!client.abort(id));
     }
-    // a model's own batch policy: two streams share every batch; one alone still finishes
+    // a model's own scheduler: two streams share every batch; one alone still finishes
     {
         PairedAsr model;
-        CHECK(std::string(stage_batch_policy(model, model.pipeline_config().stages[0])->name()) == "pairs");
+        CHECK(std::string(stage_scheduler(model, model.pipeline_config().stages[0])->name()) == "paired_asr_session_scheduler");
+        CHECK(refusal(FakeAsr{}).empty());
+        CHECK(refusal(NoSchedulerAsr{}).find("no scheduler of the model's own") != std::string::npos);
+        CHECK(refusal(MismatchedAsr{}).find("does not derive from session_scheduler") != std::string::npos);
+        CHECK(refusal(MisnamedAsr{}).find("'pair_scheduler' is not named <model>_asr_session_scheduler") != std::string::npos);
+        CHECK(refusal(DefaultParamsAsr{}).find("has chunk 1, the stage's 4; build it from stage.params") != std::string::npos);
         PipelineRunner runner(model);
         runner.start();
         Client client(runner);

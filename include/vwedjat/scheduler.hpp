@@ -1,11 +1,12 @@
 #pragma once
 
-// Per-stage request scheduler (sglang_omni/scheduling/): the lifecycle of the requests
-// a stage holds. Every pipeline stage owns one; the Coordinator above routes requests
-// between stages and does not batch. The scheduler keeps the bookkeeping that is the
-// same for every model (slots, input received and closed, phases, finish / cancel /
-// commit) and asks its BatchPolicy (batch_policy.hpp), which the model may choose per
-// stage, which requests run together. The Stage's thread drives it:
+// Per-stage request scheduler (sglang_omni/scheduling/). Every pipeline stage owns one;
+// the Coordinator above routes requests between stages and does not batch.
+//
+// Scheduler, this class, keeps the bookkeeping that is the same for every stage: slots,
+// input received and closed, phases, finish / cancel / commit. Its subclasses choose which
+// requests run together (select()): the core schedulers of schedulers.hpp, named after
+// sglang-omni's, and the subclasses every model derives from those. The Stage's thread drives it:
 //
 //     ScheduleBatch batch;
 //     if (sched.next_batch(batch)) {
@@ -31,14 +32,13 @@ namespace vwedjat {
 using RequestId = int64_t;
 using Clock     = std::chrono::steady_clock;
 
-class BatchPolicy;
-
-// The default batch policy of a stage, named after sglang-omni's schedulers.
+// The core scheduler of a stage (schedulers.hpp), named after sglang-omni's.
 enum class SchedulerKind {
-    Simple,           // whole requests in arrival order (preprocessing)
-    Session,          // streaming input with state per session: one chunk per step (ASR)
-    Omni,             // autoregressive: decode first, then chunked prefill (TTS LLM)
-    StreamingVocoder, // token chunks -> audio, small first chunk for low latency (TTS vocoder)
+    Simple,           // SimpleScheduler: whole requests in arrival order (preprocessing)
+    StreamingSimple,  // StreamingSimpleScheduler: input streamed by the stage before (encoder chunks)
+    Session,          // SessionScheduler: whole requests and sessions, input over time with state (streaming ASR)
+    Omni,             // OmniScheduler: autoregressive, decode first, then chunked prefill (TTS LLM)
+    StreamingVocoder, // StreamingVocoderScheduler: token chunks -> audio, small first chunk (TTS vocoder)
 };
 
 const char * to_string(SchedulerKind kind);
@@ -81,34 +81,34 @@ struct ScheduleBatch {
     int64_t n_units() const;
 };
 
-// Limits of a stage. max_slots is the scheduler's; the rest are read by the batch
-// policies (the default ones, and any a model writes).
+// Limits of a stage. max_slots is the Scheduler's; the rest are read by the core
+// schedulers and by the hooks models write.
 struct SchedulerParams {
     int     max_slots       = 64;   // requests alive at once (states in memory)
     int     max_batch_seqs  = 16;   // items per batch
-    int64_t max_batch_units = 0;    // Simple, Omni, StreamingVocoder: units per batch, 0 = no limit;
-                                    // a model sets it for a stage whose batch cost grows with its units
-    int64_t chunk           = 1;    // Session, StreamingVocoder: units per step
+    int64_t max_batch_units = 4096; // units per batch
+    int64_t chunk           = 1;    // StreamingVocoder, chunked sessions (streaming ASR): units per step
     int64_t first_chunk     = 0;    // StreamingVocoder: first step, 0 = same as chunk
     int64_t prefill_chunk   = 512;  // Omni: max prefill units per request per step
 };
 
 class Scheduler {
 public:
-    Scheduler(const SchedulerParams & params, std::unique_ptr<BatchPolicy> policy);
-    ~Scheduler();
+    virtual ~Scheduler();
     Scheduler(const Scheduler &) = delete;
     Scheduler & operator=(const Scheduler &) = delete;
 
-    const BatchPolicy & policy() const { return *policy_; }
+    // shown in `inspect`, /model_info and the server log
+    virtual const char * name() const = 0;
+    const SchedulerParams & params() const { return params_; }
 
     RequestId submit(Clock::time_point now = Clock::now());   // -1 when every slot is taken
     bool push_input(RequestId id, int64_t n_units, bool close = false, Clock::time_point now = Clock::now());
     bool finish(RequestId id);                                // stage reached its end
     bool cancel(RequestId id);
 
-    // false when nothing runs now. `wait`, when given, is set to how long the policy
-    // asks to wait for more input before it is called again (0: no wait).
+    // false when nothing runs now. `wait`, when given, is set to how long select() asks
+    // to wait for more input before it is called again (0: no wait).
     bool next_batch(ScheduleBatch & out, Clock::duration * wait = nullptr, Clock::time_point now = Clock::now());
     void commit(const ScheduleBatch & batch, Clock::time_point now = Clock::now()); // apply the results of next_batch
 
@@ -116,19 +116,29 @@ public:
     const Request * find(RequestId id) const;
     size_t n_active() const { return requests_.size(); }
 
+protected:
+    explicit Scheduler(const SchedulerParams & params);
+
+    // whether a request goes on to Phase::Decode once its input is consumed (it ends otherwise)
+    virtual bool decodes() const { return false; }
+
+    // Fill `out` from `ready`: the requests that are not in a running batch, by id
+    // (arrival order); at most one item per request, Prefill items no longer than the
+    // request's n_pending. To hold back for more input, leave `out` empty and return how
+    // long to wait at most; the stage calls again by then, or earlier when input arrives.
+    // Otherwise return zero. next_batch() checks what it picked.
+    virtual Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point now,
+                                   ScheduleBatch & out) = 0;
+
 private:
     void update(Request & req); // move to the next phase or retire
 
     const SchedulerParams          params_;
-    std::unique_ptr<BatchPolicy>   policy_;
     std::map<RequestId, Request>   requests_;
     std::vector<Request>           done_;
     std::vector<int>               free_slots_;
     RequestId                      next_id_ = 0;
     int64_t                        step_    = 0;
 };
-
-// a scheduler with the default policy of `kind`
-std::unique_ptr<Scheduler> make_scheduler(SchedulerKind kind, const SchedulerParams & params = {});
 
 } // namespace vwedjat

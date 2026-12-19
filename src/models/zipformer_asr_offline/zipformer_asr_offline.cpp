@@ -5,7 +5,7 @@
 //
 // Offline Zipformer2 transducer (icefall egs/librispeech/ASR/zipformer, non-causal).
 //
-// Pipeline:  encoder [zipformer_padded] -> decoder [simple]
+// Pipeline:  encoder [simple] -> decoder [simple]
 //            encoder: PCM -> Kaldi fbank -> encoder (whole utterances, a batch padded to its
 //                     longest) -> encoder frames; the fbank runs in the graph on CUDA
 //            decoder: encoder frames -> greedy search -> text
@@ -21,10 +21,11 @@
 
 #include "models/zipformer_asr_offline/zipformer_asr_offline.hpp"
 
-#include <vwedjat/batch_policy.hpp>
+#include <vwedjat/schedulers.hpp>
 #include <vwedjat/metrics.hpp>
 #include <vwedjat/model.hpp>
 
+#include "core/cpu.hpp"
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
 
@@ -142,7 +143,7 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::
 // fn(i) for i < n, spread over the hardware threads; rethrows the first error
 template <typename Fn>
 void parallel_for(size_t n, Fn fn) {
-    const size_t n_threads = std::min<size_t>(n, std::max(1u, std::thread::hardware_concurrency()));
+    const size_t n_threads = std::min<size_t>(n, size_t(effective_cpu_count()));
     if (n_threads <= 1) {
         for (size_t i = 0; i < n; ++i) fn(i);
         return;
@@ -174,9 +175,9 @@ bool all_on_device(ggml_backend_dev_t dev) {
 
 // Stage "encoder". Each item is the whole PCM of one request (the stage's input is
 // closed). Output: its encoder frames (joiner_dim floats each) as features.
-class EncoderModelRunner : public ModelRunner {
+class ZipformerOfflineEncoderModelRunner : public ModelRunner {
 public:
-    explicit EncoderModelRunner(const Shared & s) : fbank_(s.p) {
+    explicit ZipformerOfflineEncoderModelRunner(const Shared & s) : fbank_(s.p) {
         if (!s.device) return; // loaded without weights: run_batch fails
         gr_       = std::make_unique<GraphRunner>(s.device);
         encoder_  = std::make_unique<Encoder>(s, *gr_);
@@ -224,9 +225,9 @@ private:
 // Stage "decoder". Each item is the encoder frames of one request; output: its text.
 // Greedy search on the device (all_on_device), or on the CPU threads, each thread's share
 // of the batch in one pass per frame.
-class DecoderModelRunner : public ModelRunner {
+class ZipformerOfflineDecoderModelRunner : public ModelRunner {
 public:
-    DecoderModelRunner(const Shared & s, int max_slots) : s_(s) {
+    ZipformerOfflineDecoderModelRunner(const Shared & s, int max_slots) : s_(s) {
         if (!s.device) return; // loaded without weights: run_batch fails
         decoder_ = std::make_unique<Decoder>(s, max_slots);
         if (all_on_device(s.device)) gr_ = std::make_unique<GraphRunner>(s.device);
@@ -268,7 +269,7 @@ private:
     void search_on_threads(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs,
                            std::vector<std::vector<int32_t>> & tokens) {
         const size_t n = batch.items.size(), J = s_.p.joiner_dim;
-        const size_t n_threads = std::min<size_t>(n, std::max(1u, std::thread::hardware_concurrency()));
+        const size_t n_threads = std::min<size_t>(n, size_t(effective_cpu_count()));
         parallel_for(n_threads, [&](size_t k) {
             std::vector<int> slots, frames;
             std::vector<const float *> enc;
@@ -288,46 +289,48 @@ private:
     std::unique_ptr<GraphRunner> gr_; // the greedy search on the device
 };
 
-// Whole requests in arrival order while the batch padded to its longest request stays
-// within max_batch_units samples: the encoder's memory and work follow the padded size,
-// and a short request would wait for a long one. The first request that does not fit
-// ends the batch, so a long one is not passed over.
-class PaddedPolicy : public BatchPolicy {
+//
+// schedulers
+//
+
+// encoder: a request joins while the batch padded to its longest request stays within
+// max_batch_units samples: the encoder's memory and work follow the padded size, and a
+// short request would wait for a long one.
+class ZipformerOfflineEncoderSimpleScheduler : public SimpleScheduler {
 public:
-    explicit PaddedPolicy(const SchedulerParams & params) : params_(params) {}
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "zipformer_offline_encoder_simple_scheduler"; }
 
-    const char * name() const override { return "zipformer_padded"; }
-
-    Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point, ScheduleBatch & out) override {
-        int64_t longest = 0;
-        for (const Request * r : ready) {
-            if (int(out.items.size()) >= params_.max_batch_seqs) break;
-            if (!r->input_closed) continue;
-            const int64_t padded = std::max(longest, r->n_pending) * int64_t(out.items.size() + 1);
-            if (padded > params_.max_batch_units && !out.empty()) break;
-            out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, r->n_pending});
-            longest = std::max(longest, r->n_pending);
-        }
-        return {};
+protected:
+    bool fits(const ScheduleBatch & batch, const Request & /*r*/, int64_t n) const override {
+        int64_t longest = n;
+        for (const BatchItem & item : batch.items) longest = std::max(longest, item.n_units);
+        return longest * int64_t(batch.items.size() + 1) <= params().max_batch_units;
     }
+};
 
-private:
-    const SchedulerParams params_;
+// decoder: the greedy search takes its frames unpadded, so SimpleScheduler's budget suits it
+class ZipformerOfflineDecoderSimpleScheduler : public SimpleScheduler {
+public:
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "zipformer_offline_decoder_simple_scheduler"; }
 };
 
 //
 // model
 //
 
-class ZipformerAsr : public Model {
+class ZipformerOffline : public Model {
 public:
-    ZipformerAsr(ModelLoader & ml, ggml_backend_dev_t device) : n_tensors_(ml.tensors().size()) {
+    ZipformerOffline(ModelLoader & ml, ggml_backend_dev_t device) : n_tensors_(ml.tensors().size()) {
         load(ml, device, s_, weights_);
     }
 
     const char * arch() const override { return "zipformer-asr-offline"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return s_.p.sample_rate; }
+    // whole utterances only: under realtime a speaker would see no text before the commit
+    ModelCapabilities capabilities() const override { return {true, false, false}; } // transcription, realtime, speech
 
     std::string describe() const override {
         const Params & p = s_.p;
@@ -350,7 +353,7 @@ public:
         SchedulerParams enc; // units: PCM samples in, encoder floats out
         enc.max_slots       = 64;
         enc.max_batch_seqs  = 16;
-        enc.max_batch_units = int64_t(240) * s_.p.sample_rate; // padded audio per batch (PaddedPolicy); a longer one runs alone
+        enc.max_batch_units = int64_t(240) * s_.p.sample_rate; // padded audio per batch (the encoder's scheduler); a longer one runs alone
         SchedulerParams dec; // units: encoder floats in, text bytes out
         dec.max_slots       = 64;
         dec.max_batch_seqs  = 64;
@@ -365,14 +368,15 @@ public:
         return config;
     }
 
-    std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig & stage) const override {
-        if (stage.name == "encoder") return std::make_unique<PaddedPolicy>(stage.params);
-        return nullptr;
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        if (stage.name == "encoder") return std::make_unique<ZipformerOfflineEncoderSimpleScheduler>(stage.params);
+        if (stage.name == "decoder") return std::make_unique<ZipformerOfflineDecoderSimpleScheduler>(stage.params);
+        throw std::invalid_argument("zipformer-asr-offline has no stage " + stage.name);
     }
 
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
-        if (stage.name == "encoder") return std::make_unique<EncoderModelRunner>(s_);
-        if (stage.name == "decoder") return std::make_unique<DecoderModelRunner>(s_, stage.params.max_slots);
+        if (stage.name == "encoder") return std::make_unique<ZipformerOfflineEncoderModelRunner>(s_);
+        if (stage.name == "decoder") return std::make_unique<ZipformerOfflineDecoderModelRunner>(s_, stage.params.max_slots);
         throw std::invalid_argument("zipformer-asr-offline has no stage " + stage.name);
     }
 
@@ -392,7 +396,7 @@ void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_p
 } // namespace zipformer_asr_offline
 
 std::unique_ptr<Model> load_zipformer_asr_offline(ModelLoader & ml, ggml_backend_dev_t device) {
-    return zipformer_asr_offline::matches(ml) ? std::make_unique<zipformer_asr_offline::ZipformerAsr>(ml, device) : nullptr;
+    return zipformer_asr_offline::matches(ml) ? std::make_unique<zipformer_asr_offline::ZipformerOffline>(ml, device) : nullptr;
 }
 
 } // namespace vwedjat

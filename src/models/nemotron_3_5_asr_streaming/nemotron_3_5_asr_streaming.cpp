@@ -1,6 +1,6 @@
 // Nemotron 3.5 ASR Streaming 0.6B: cache-aware FastConformer encoder + RNNT head.
 //
-// Pipeline:  features [nemotron_frames] -> encoder [nemotron_frames] -> decoder [nemotron_frames]
+// Pipeline:  features [session] -> encoder [streaming_simple] -> decoder [streaming_simple]
 //            PCM chunk -> mel frames -> Encoder (cache per slot) -> Decoder (RNNT greedy) -> text
 //
 // Checkpoints, both in https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b:
@@ -13,9 +13,9 @@
 
 #include "models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.hpp"
 
-#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/metrics.hpp>
 #include <vwedjat/model.hpp>
+#include <vwedjat/schedulers.hpp>
 
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
@@ -23,7 +23,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <stdexcept>
+#include <utility>
 
 namespace vwedjat {
 namespace nemotron_3_5_asr_streaming {
@@ -289,107 +291,116 @@ namespace {
 // units: an encoder chunk is complete (first_chunk_mel() - 1) * hop_length + n_fft / 2
 // samples into a stream and every chunk_samples() from there, so a front end that waited
 // for whole chunks of samples would hold each chunk back by the rest of one. Once the input
-// is consumed, one Decode item flushes the stream.
-class FramesPolicy : public BatchPolicy {
+// is consumed, one Decode item flushes the stream. A batch is bounded by max_batch_seqs
+// alone: a stream costs one item whatever its step holds.
+class NemotronFeaturesSessionScheduler : public SessionScheduler {
 public:
-    explicit FramesPolicy(const SchedulerParams & params) : params_(params) {}
+    using SessionScheduler::SessionScheduler;
+    const char * name() const override { return "nemotron_features_session_scheduler"; }
 
-    const char * name() const override { return "nemotron_frames"; }
-    bool decodes() const override { return true; }
-
-    Clock::duration select(const std::vector<const Request *> & candidates, Clock::time_point,
-                           ScheduleBatch & out) override {
-        std::vector<const Request *> ready;
-        for (const Request * r : candidates) {
-            if (r->phase == Phase::Decode || r->n_pending > 0) ready.push_back(r);
-        }
-        // longest wait first; never-run streams have last_step = -1
-        std::stable_sort(ready.begin(), ready.end(), [](const Request * a, const Request * b) {
-            return a->last_step < b->last_step;
-        });
-        for (const Request * r : ready) {
-            if (int(out.items.size()) >= params_.max_batch_seqs) break;
-            if (r->phase == Phase::Decode) {
-                out.items.push_back({r->id, r->slot, Phase::Decode, r->n_past, 1});
-            } else {
-                out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, std::min(params_.chunk, r->n_pending)});
-            }
-        }
-        return {};
-    }
-
-private:
-    const SchedulerParams params_;
+protected:
+    bool    decodes() const override { return true; }
+    int64_t step_units(const Request & r) const override { return std::min(params().chunk, r.n_pending); }
+    bool    fits(const ScheduleBatch &, const Request &, int64_t) const override { return true; }
 };
 
-// The encoder's and the decoder's policy. A round is what a stream that arrives meanwhile
-// waits for, and what the streams in it wait for before their output moves on, so a round
-// is kept to about one call: the streams with at most a chunk waiting (live streams) all
-// run and come first, and the others (uploaded files) share `round` chunks, the same power
-// of two each and at most `chunk` units of a stream, on whole chunks so that they fill one
-// call. What a file does not get stays with the scheduler for the next round. A stream's
-// chunk k is complete at first + k * step units.
-class ChunksPolicy : public BatchPolicy {
+// The rounds of the encoder and the decoder. A round is what a stream that arrives
+// meanwhile waits for, and what the streams in it wait for before their output moves on,
+// so a round is kept to about one call: the streams with at most a chunk waiting (live
+// streams) all run and come first, and the others (uploaded files) share `round` chunks,
+// the same power of two each and at most `chunk` units of a stream, on whole chunks so
+// that they fill one call. What a file does not get stays with the scheduler for the next
+// round. A stream's chunk k is complete at first + k * step units.
+class ChunkRounds {
 public:
-    ChunksPolicy(const SchedulerParams & params, int64_t first, int64_t step, int64_t round)
-        : params_(params), first_(first), step_(step), round_(round) {}
+    ChunkRounds(int64_t first, int64_t step, int64_t round) : first_(first), step_(step), round_(round) {}
 
-    const char * name() const override { return "nemotron_chunks"; }
-    bool decodes() const override { return true; }
+    // chunks complete in what waits, past those that ran
+    int64_t waiting(const Request & r) const {
+        return r.phase == Phase::Decode ? 0 : chunks(r.n_past + r.n_pending) - chunks(r.n_past);
+    }
 
-    Clock::duration select(const std::vector<const Request *> & candidates, Clock::time_point,
-                           ScheduleBatch & out) override {
-        struct Ready {
-            const Request * r;
-            int64_t         done, waiting; // chunks complete in what ran, and in what waits
-        };
-        std::vector<Ready> ready;
-        for (const Request * r : candidates) {
-            if (r->phase != Phase::Decode && r->n_pending == 0) continue;
-            const int64_t done = chunks(r->n_past);
-            ready.push_back({r, done, r->phase == Phase::Decode ? 0 : chunks(r->n_past + r->n_pending) - done});
-        }
-        // at most a chunk first, then longest wait first; never-run streams have last_step = -1
-        std::stable_sort(ready.begin(), ready.end(), [](const Ready & a, const Ready & b) {
-            if ((a.waiting > 1) != (b.waiting > 1)) return b.waiting > 1;
-            return a.r->last_step < b.r->last_step;
-        });
-        if (int(ready.size()) > params_.max_batch_seqs) ready.resize(size_t(params_.max_batch_seqs));
+    // at most a chunk first, then longest wait first; never-run streams have last_step = -1
+    bool before(const Request & a, const Request & b) const {
+        if ((waiting(a) > 1) != (waiting(b) > 1)) return waiting(b) > 1;
+        return a.last_step < b.last_step;
+    }
 
+    void plan(const std::vector<const Request *> & ready, const SchedulerParams & params) {
+        units_.clear();
+        const size_t n = std::min(ready.size(), size_t(params.max_batch_seqs));
         int64_t files = 0;
-        for (const Ready & x : ready) files += x.waiting > 1;
-        int64_t share = params_.chunk / step_;
+        for (size_t i = 0; i < n; ++i) files += waiting(*ready[i]) > 1;
+        int64_t share = params.chunk / step_;
         if (files > 0) {
             while (share > 1 && share * files > round_) share /= 2;
             files = std::min(files, std::max<int64_t>(round_, 1)); // more files than chunks: the longest waiting
         }
-        for (const Ready & x : ready) {
-            const Request * r = x.r;
-            if (r->phase == Phase::Decode) {
-                out.items.push_back({r->id, r->slot, Phase::Decode, r->n_past, 1});
-            } else if (x.waiting <= 1) {
-                out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, r->n_pending});
+        for (size_t i = 0; i < n; ++i) {
+            const Request & r = *ready[i];
+            const int64_t   w = waiting(r);
+            if (r.phase == Phase::Decode) {
+                units_[r.id] = 1;
+            } else if (w <= 1) {
+                units_[r.id] = r.n_pending;
             } else if (files-- > 0) {
                 // all of it, or up to the end of chunk done + share - 1
-                const int64_t units = x.waiting <= share ? r->n_pending : first_ + (x.done + share - 1) * step_ - r->n_past;
-                out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, units});
+                units_[r.id] = w <= share ? r.n_pending : first_ + (chunks(r.n_past) + share - 1) * step_ - r.n_past;
             }
         }
-        return {};
     }
+
+    int64_t units(const Request & r) const { return units_.at(r.id); }
+    bool    planned(const Request & r) const { return units_.count(r.id) != 0; }
 
 private:
     int64_t chunks(int64_t units) const { return units >= first_ ? (units - first_) / step_ + 1 : 0; }
 
-    const SchedulerParams params_;
-    const int64_t         first_, step_, round_;
+    const int64_t                first_, step_, round_;
+    std::map<RequestId, int64_t> units_; // this step's
+};
+
+// The encoder's: mel frames in, `chunk` the frames of the most chunks one call takes.
+class NemotronEncoderStreamingSimpleScheduler : public StreamingSimpleScheduler {
+public:
+    NemotronEncoderStreamingSimpleScheduler(const SchedulerParams & params, ChunkRounds rounds)
+        : StreamingSimpleScheduler(params), rounds_(std::move(rounds)) {}
+    const char * name() const override { return "nemotron_encoder_streaming_simple_scheduler"; }
+
+protected:
+    bool    decodes() const override { return true; }
+    bool    before(const Request & a, const Request & b) const override { return rounds_.before(a, b); }
+    void    plan(const std::vector<const Request *> & ready) override { rounds_.plan(ready, params()); }
+    int64_t step_units(const Request & r) const override { return rounds_.units(r); }
+    bool    fits(const ScheduleBatch &, const Request & r, int64_t) const override { return rounds_.planned(r); }
+
+private:
+    ChunkRounds rounds_;
+};
+
+// The decoder's: encoder frames in, the same rounds.
+class NemotronDecoderStreamingSimpleScheduler : public StreamingSimpleScheduler {
+public:
+    NemotronDecoderStreamingSimpleScheduler(const SchedulerParams & params, ChunkRounds rounds)
+        : StreamingSimpleScheduler(params), rounds_(std::move(rounds)) {}
+    const char * name() const override { return "nemotron_decoder_streaming_simple_scheduler"; }
+
+protected:
+    bool    decodes() const override { return true; }
+    bool    before(const Request & a, const Request & b) const override { return rounds_.before(a, b); }
+    void    plan(const std::vector<const Request *> & ready) override { rounds_.plan(ready, params()); }
+    int64_t step_units(const Request & r) const override { return rounds_.units(r); }
+    bool    fits(const ScheduleBatch &, const Request & r, int64_t) const override { return rounds_.planned(r); }
+
+private:
+    ChunkRounds rounds_;
 };
 
 // PCM in, mel frames out: only the frames whose window lies on real samples. The first
 // frames see n_fft / 2 zeros in front, as torch.stft(center=True).
-class FeaturesModelRunner : public ModelRunner {
+class NemotronFeaturesModelRunner : public ModelRunner {
 public:
-    FeaturesModelRunner(const Shared & s, const SchedulerParams & params)
+    NemotronFeaturesModelRunner(const Shared & s, const SchedulerParams & params)
         : s_(s), streams_(size_t(params.max_slots)) {
         if (!s.device) return; // loaded without weights: run_batch fails
         features_ = std::make_unique<Features>(s);
@@ -471,9 +482,9 @@ constexpr int kRoundChunks = 32, kDecodeChunks = 8;
 // NeMo's cache-aware geometry: chunk_mel() frames that overlap the previous chunk by
 // pre_encode_cache. A stream's first chunk has first_chunk_mel() frames; zero frames in
 // front make it as long as the others, so that it shares their calls.
-class EncoderModelRunner : public ModelRunner {
+class NemotronEncoderModelRunner : public ModelRunner {
 public:
-    EncoderModelRunner(const Shared & s, const SchedulerParams & params) : s_(s), streams_(size_t(params.max_slots)) {
+    NemotronEncoderModelRunner(const Shared & s, const SchedulerParams & params) : s_(s), streams_(size_t(params.max_slots)) {
         if (!s.device) return; // loaded without weights: run_batch fails
         gr_      = std::make_unique<GraphRunner>(s.device);
         encoder_ = std::make_unique<Encoder>(s, *gr_, params.max_slots, params.max_batch_seqs);
@@ -606,9 +617,9 @@ private:
 };
 
 // Encoder frames in, text out: chunk_enc() frames of every stream per decoding pass.
-class DecoderModelRunner : public ModelRunner {
+class NemotronDecoderModelRunner : public ModelRunner {
 public:
-    DecoderModelRunner(const Shared & s, const SchedulerParams & params) : s_(s) {
+    NemotronDecoderModelRunner(const Shared & s, const SchedulerParams & params) : s_(s) {
         if (!s.device) return; // loaded without weights: run_batch fails
         // one thread: the graphs are a few small products, and a second full pool would
         // take the CPUs from the encoder's while both stages run
@@ -670,15 +681,16 @@ private:
 // model
 //
 
-class NemotronAsr : public Model {
+class Nemotron : public Model {
 public:
-    NemotronAsr(ModelLoader & ml, ggml_backend_dev_t device) : n_tensors_(ml.tensors().size()) {
+    Nemotron(ModelLoader & ml, ggml_backend_dev_t device) : n_tensors_(ml.tensors().size()) {
         load(ml, device, s_, weights_);
     }
 
     const char * arch() const override { return "nemotron-3.5-asr-streaming"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return s_.p.sample_rate; }
+    ModelCapabilities capabilities() const override { return {true, true, false}; } // transcription, realtime, speech
 
     std::string describe() const override {
         const Params & p = s_.p;
@@ -704,28 +716,31 @@ public:
         encoder.chunk  = kMaxChunks * p.chunk_frames() * p.n_mels;  // the runner regroups frames into the encoder's chunks
         decoder.chunk  = kDecodeChunks * p.chunk_enc() * p.joint_dim;
         return {{
-            {"features", SchedulerKind::Session, features, "encoder"},
-            {"encoder",  SchedulerKind::Session, encoder,  "decoder"},
-            {"decoder",  SchedulerKind::Session, decoder,  ""},
+            {"features", SchedulerKind::Session,         features, "encoder"},
+            {"encoder",  SchedulerKind::StreamingSimple, encoder,  "decoder"},
+            {"decoder",  SchedulerKind::StreamingSimple, decoder,  ""},
         }};
     }
 
-    std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig & stage) const override {
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
         const Params & p = s_.p;
+        if (stage.name == "features") return std::make_unique<NemotronFeaturesSessionScheduler>(stage.params);
         if (stage.name == "encoder") {
-            return std::make_unique<ChunksPolicy>(stage.params, p.first_chunk_mel() * p.n_mels, p.chunk_frames() * p.n_mels, kRoundChunks);
+            return std::make_unique<NemotronEncoderStreamingSimpleScheduler>(
+                stage.params, ChunkRounds(p.first_chunk_mel() * p.n_mels, p.chunk_frames() * p.n_mels, kRoundChunks));
         }
         if (stage.name == "decoder") {
             const int64_t step = p.chunk_enc() * p.joint_dim;
-            return std::make_unique<ChunksPolicy>(stage.params, step, step, stage.params.max_batch_seqs * int64_t(kDecodeChunks));
+            return std::make_unique<NemotronDecoderStreamingSimpleScheduler>(
+                stage.params, ChunkRounds(step, step, stage.params.max_batch_seqs * int64_t(kDecodeChunks)));
         }
-        return std::make_unique<FramesPolicy>(stage.params);
+        throw std::invalid_argument("nemotron-3.5-asr-streaming has no stage " + stage.name);
     }
 
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
-        if (stage.name == "features") return std::make_unique<FeaturesModelRunner>(s_, stage.params);
-        if (stage.name == "encoder")  return std::make_unique<EncoderModelRunner>(s_, stage.params);
-        if (stage.name == "decoder")  return std::make_unique<DecoderModelRunner>(s_, stage.params);
+        if (stage.name == "features") return std::make_unique<NemotronFeaturesModelRunner>(s_, stage.params);
+        if (stage.name == "encoder")  return std::make_unique<NemotronEncoderModelRunner>(s_, stage.params);
+        if (stage.name == "decoder")  return std::make_unique<NemotronDecoderModelRunner>(s_, stage.params);
         throw std::invalid_argument("nemotron-3.5-asr-streaming has no stage " + stage.name);
     }
 
@@ -744,7 +759,7 @@ const std::vector<ModelLoader::NameRule> & hf_tensor_names() {
 } // namespace nemotron_3_5_asr_streaming
 
 std::unique_ptr<Model> load_nemotron_3_5_asr_streaming(ModelLoader & ml, ggml_backend_dev_t device) {
-    return nemotron_3_5_asr_streaming::matches(ml) ? std::make_unique<nemotron_3_5_asr_streaming::NemotronAsr>(ml, device) : nullptr;
+    return nemotron_3_5_asr_streaming::matches(ml) ? std::make_unique<nemotron_3_5_asr_streaming::Nemotron>(ml, device) : nullptr;
 }
 
 } // namespace vwedjat

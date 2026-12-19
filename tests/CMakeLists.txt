@@ -5,7 +5,9 @@ function(vwedjat_test name)
 endfunction()
 
 vwedjat_test(test_scheduler)
+target_include_directories(test_scheduler PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: scheduling/chunked_session.hpp
 vwedjat_test(test_pipeline)
+target_include_directories(test_pipeline PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: scheduling/chunked_session.hpp
 vwedjat_test(test_models "${CMAKE_CURRENT_BINARY_DIR}")
 vwedjat_test(test_weights "${CMAKE_CURRENT_BINARY_DIR}")
 vwedjat_test(test_metrics "${CMAKE_CURRENT_BINARY_DIR}")

@@ -109,12 +109,21 @@ struct GatedRunner : ModelRunner {
     }
 };
 
+struct GatedAsrSimpleScheduler : SimpleScheduler {
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "gated_asr_simple_scheduler"; }
+};
+
 struct GatedAsr : Model {
     const char * arch() const override { return "gated-asr"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return 16000; }
     std::string  describe() const override { return ""; }
+    ModelCapabilities capabilities() const override { return {true, false, false}; }
     PipelineConfig pipeline_config() const override { return {{{"asr", SchedulerKind::Simple, SchedulerParams{}, ""}}}; }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<GatedAsrSimpleScheduler>(stage.params);
+    }
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
         return std::make_unique<GatedRunner>();
     }

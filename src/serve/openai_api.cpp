@@ -43,12 +43,13 @@ std::string sse(const json & event) {
 }
 
 // The model named in the request (by its served name or its architecture) when it
-// serves this task, otherwise the first one that does, so clients sending
+// declares this capability, otherwise the first one that does, so clients sending
 // "whisper-1" or "tts-1" still work.
-ServedModel * pick_model(std::vector<ServedModel> & models, Task task, const std::string & name) {
+ServedModel * pick_model(std::vector<ServedModel> & models, bool ModelCapabilities::*capability,
+                         const std::string & name) {
     ServedModel * first = nullptr;
     for (auto & m : models) {
-        if (m.model->task() != task) continue;
+        if (!(m.model->capabilities().*capability)) continue;
         if (name == m.name || name == m.model->arch()) return &m;
         if (!first) first = &m;
     }
@@ -222,7 +223,7 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
     std::vector<ChunkSpan> spans;
     try {
         form.validate();
-        m = pick_model(models, Task::ASR, form.model);
+        m = pick_model(models, &ModelCapabilities::transcription, form.model);
         if (!m) throw ProtocolError("no ASR model is loaded");
         client = m->client.get();
         audio = decode_wav(form.file);
@@ -303,7 +304,7 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
     ServedModel * m = nullptr;
     try {
         body = CreateSpeechRequest::from_json(req.body);
-        m    = pick_model(models, Task::TTS, body.model);
+        m    = pick_model(models, &ModelCapabilities::speech, body.model);
         if (!m) throw ProtocolError("no TTS model is loaded");
     } catch (const std::exception & e) {
         return send_error(res, e.what(), 400);
@@ -370,9 +371,9 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
     auto error = [](const std::string & message) {
         return json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", message}}}};
     };
-    ServedModel * m = pick_model(models, Task::ASR, req.get_param_value("model"));
+    ServedModel * m = pick_model(models, &ModelCapabilities::realtime, req.get_param_value("model"));
     if (!m) {
-        send(error("no ASR model is loaded"));
+        send(error("no model that transcribes live audio is loaded"));
         ws.close();
         return;
     }

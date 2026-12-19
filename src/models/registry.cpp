@@ -41,6 +41,14 @@ const char * to_string(Task task) {
     return task == Task::ASR ? "asr" : "tts";
 }
 
+std::vector<std::string> to_strings(const ModelCapabilities & capabilities) {
+    std::vector<std::string> names;
+    if (capabilities.transcription) names.push_back("transcription");
+    if (capabilities.realtime) names.push_back("realtime");
+    if (capabilities.speech) names.push_back("speech");
+    return names;
+}
+
 std::unique_ptr<Model> load_model(const std::string & path, const LoadOptions & opts) {
     const auto start = std::chrono::steady_clock::now();
     const auto ml = ModelLoader::open(path);

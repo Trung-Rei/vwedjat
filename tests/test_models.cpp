@@ -1,6 +1,6 @@
 // Writes tiny checkpoints in both formats and checks that each loads into the right model.
 
-#include <vwedjat/batch_policy.hpp>
+#include <vwedjat/schedulers.hpp>
 #include <vwedjat/model.hpp>
 #include <vwedjat/pipeline.hpp>
 
@@ -58,6 +58,13 @@ static std::string write_nemotron_gguf(const fs::path & dir) {
     return path;
 }
 
+// the scheduler of each stage, by name: the model's own, <model>_<stage>_<core>
+static std::vector<std::string> scheduler_names(const Model & m) {
+    std::vector<std::string> names;
+    for (const StageConfig & stage : m.pipeline_config().stages) names.push_back(stage_scheduler(m, stage)->name());
+    return names;
+}
+
 static void check_nemotron(const Model & m) {
     CHECK(std::string(m.arch()) == "nemotron-3.5-asr-streaming");
     CHECK(m.task() == Task::ASR);
@@ -68,14 +75,19 @@ static void check_nemotron(const Model & m) {
     CHECK(config.stages[1].name == "encoder"  && config.stages[1].next == "decoder");
     CHECK(config.stages[2].name == "decoder"  && config.stages[2].next.empty());
     CHECK(config.stages[0].params.chunk == 32 * 16 * 160); // 32 chunks of (1 + 1) * 8 mel frames of 160 samples
-    CHECK(std::string(stage_batch_policy(m, config.stages[2])->name()) == "nemotron_chunks");
+    CHECK(config.stages[0].scheduler == SchedulerKind::Session);
+    CHECK(config.stages[1].scheduler == SchedulerKind::StreamingSimple && config.stages[2].scheduler == SchedulerKind::StreamingSimple);
+    CHECK(scheduler_names(m) == (std::vector<std::string>{"nemotron_features_session_scheduler",
+                                                          "nemotron_encoder_streaming_simple_scheduler",
+                                                          "nemotron_decoder_streaming_simple_scheduler"}));
+    CHECK(m.capabilities().transcription && m.capabilities().realtime && !m.capabilities().speech);
 
     // the front end runs on the samples it has: an encoder chunk is complete before a whole
     // chunk of samples is in (the first one 9 mel frames, 8 * 160 + 256 samples, into the
     // stream), and waiting for the rest would delay a live stream's text
     {
-        Scheduler front(config.stages[0].params, stage_batch_policy(m, config.stages[0]));
-        CHECK(std::string(front.policy().name()) == "nemotron_frames");
+        const auto front_ptr = stage_scheduler(m, config.stages[0]);
+        Scheduler & front = *front_ptr;
         const RequestId id = front.submit();
         ScheduleBatch batch;
         CHECK(!front.next_batch(batch));
@@ -97,8 +109,8 @@ static void check_nemotron(const Model & m) {
     // the encoder runs a stream on the frames it has: waiting for a whole chunk of them
     // would delay a live stream. Its first chunk is 9 mel frames, the others 16 more each.
     const SchedulerParams & enc = config.stages[1].params;
-    Scheduler s(enc, stage_batch_policy(m, config.stages[1]));
-    CHECK(std::string(s.policy().name()) == "nemotron_chunks");
+    const auto s_ptr = stage_scheduler(m, config.stages[1]);
+    Scheduler & s = *s_ptr;
     const int64_t chunk = enc.chunk / 32, frame = chunk / 16; // a stream gives a call up to 32 chunks
     CHECK(chunk * 32 == enc.chunk && frame * 16 == chunk);
     std::vector<RequestId> ids;
@@ -160,7 +172,8 @@ static void check_nemotron(const Model & m) {
     // the decoder takes 8 chunks of a stream a round: its rounds cost by their longest item
     {
         const SchedulerParams & dec = config.stages[2].params;
-        Scheduler d(dec, stage_batch_policy(m, config.stages[2]));
+        const auto d_ptr = stage_scheduler(m, config.stages[2]);
+        Scheduler & d = *d_ptr;
         const int64_t step = dec.chunk / 8;
         const RequestId a = d.submit(), b = d.submit();
         d.push_input(a, 20 * step);
@@ -225,6 +238,9 @@ int main(int argc, char ** argv) {
         *load_model(write_safetensors_dir(dir / "zipformer_streaming", zipformer_config(true)), header_only),
         "zipformer-asr-streaming");
     CHECK(streaming.stages.size() == 1);
+    CHECK(scheduler_names(*load_model((dir / "zipformer_streaming").string(), header_only)) ==
+          std::vector<std::string>{"zipformer_streaming_asr_session_scheduler"});
+    CHECK(load_model((dir / "zipformer_streaming").string(), header_only)->capabilities().realtime);
     CHECK(streaming.stages[0].name == "asr" && streaming.stages[0].scheduler == SchedulerKind::Session);
     CHECK(streaming.stages[0].params.chunk == 32 * 160); // 2 * chunk_size fbank frames of 160 samples
     CHECK(!streaming.audio_chunking.enabled); // a stream takes its audio as it comes
@@ -235,36 +251,36 @@ int main(int argc, char ** argv) {
     CHECK(offline_config.stages[0].name == "encoder" && offline_config.stages[0].next == "decoder");
     CHECK(offline_config.stages[1].name == "decoder" && offline_config.stages[1].next.empty());
     CHECK(offline_config.stages[0].scheduler == SchedulerKind::Simple && offline_config.stages[1].scheduler == SchedulerKind::Simple);
-    CHECK(std::string(stage_batch_policy(*offline, offline_config.stages[1])->name()) == "simple");
+    CHECK(scheduler_names(*offline) == (std::vector<std::string>{"zipformer_offline_encoder_simple_scheduler",
+                                                                 "zipformer_offline_decoder_simple_scheduler"}));
+    CHECK(offline->capabilities().transcription && !offline->capabilities().realtime); // waits for whole utterances
     CHECK(offline_config.audio_chunking.enabled); // the server splits long uploads into utterances
     const SchedulerParams params = offline_config.stages[0].params;
     {
         // the offline stage batches whole requests while the batch padded to its longest fits
-        const auto policy = stage_batch_policy(*offline, offline_config.stages[0]);
-        CHECK(std::string(policy->name()) == "zipformer_padded");
         const int64_t s = 16000, budget = params.max_batch_units;
         CHECK(budget == 240 * s);
-        std::vector<Request> reqs(5);
         const int64_t secs[5] = {40, 80, 40, 100, 4};
-        for (int i = 0; i < 5; ++i) {
-            reqs[size_t(i)].id = i;
-            reqs[size_t(i)].slot = i;
-            reqs[size_t(i)].n_pending = secs[i] * s;
-            reqs[size_t(i)].input_closed = true;
-        }
-        reqs[0].input_closed = false; // still receiving: not ready
-        std::vector<const Request *> ready;
-        for (const Request & r : reqs) ready.push_back(&r);
-        ScheduleBatch batch;
-        policy->select(ready, Clock::now(), batch);
+        auto batch_of = [&](int64_t second) {
+            const auto sched = stage_scheduler(*offline, offline_config.stages[0]);
+            CHECK(std::string(sched->name()) == "zipformer_offline_encoder_simple_scheduler");
+            for (int i = 0; i < 5; ++i) {
+                const RequestId id = sched->submit();
+                CHECK(id == i);
+                // the first is still receiving: not ready
+                sched->push_input(id, (i == 1 ? second : secs[i]) * s, /*close=*/i != 0);
+            }
+            ScheduleBatch batch;
+            CHECK(sched->next_batch(batch));
+            return batch;
+        };
         // 80 s, then 40 s (2 x 80 = 160 s), then 100 s would make 3 x 100 = 300 s: the batch
         // ends there, the 4 s request after it waits rather than pass the 100 s one
+        ScheduleBatch batch = batch_of(80);
         CHECK(batch.items.size() == 2 && batch.items[0].id == 1 && batch.items[1].id == 2);
         CHECK(batch.items[0].n_units == 80 * s && batch.items[0].pos == 0);
         // a request longer than the budget runs alone
-        reqs[1].n_pending = 300 * s;
-        batch = {};
-        policy->select(ready, Clock::now(), batch);
+        batch = batch_of(300);
         CHECK(batch.items.size() == 1 && batch.items[0].id == 1);
     }
 
@@ -281,6 +297,10 @@ int main(int argc, char ** argv) {
     CHECK(config.stages[0].scheduler == SchedulerKind::Simple           && config.stages[0].next == "tts_engine");
     CHECK(config.stages[1].scheduler == SchedulerKind::Omni             && config.stages[1].next == "vocoder");
     CHECK(config.stages[2].scheduler == SchedulerKind::StreamingVocoder && config.stages[2].next.empty());
+    CHECK(scheduler_names(*tts) == (std::vector<std::string>{"cosyvoice3_preprocessing_simple_scheduler",
+                                                             "cosyvoice3_tts_engine_omni_scheduler",
+                                                             "cosyvoice3_vocoder_streaming_vocoder_scheduler"}));
+    CHECK(tts->capabilities().speech && !tts->capabilities().transcription && !tts->capabilities().realtime);
     PipelineRunner runner(*tts);
 
     // unknown format
