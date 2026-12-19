@@ -1,5 +1,7 @@
 #include "serve/protocol.hpp"
 
+#include <vwedjat/schedulers.hpp>
+
 namespace vwedjat::serve {
 
 using nlohmann::json;
@@ -57,11 +59,11 @@ json model_card(const std::string & name, const Model & model) {
 json model_info(const std::string & name, const Model & model) {
     json stages = json::array();
     for (const StageConfig & s : model.pipeline_config().stages) {
-        stages.push_back({{"name", s.name}, {"batch_policy", stage_batch_policy(model, s)->name()},
+        stages.push_back({{"name", s.name}, {"scheduler", stage_scheduler(model, s)->name()},
                           {"next", s.next.empty() ? json(nullptr) : json(s.next)}});
     }
     return {{"id", name}, {"arch", model.arch()}, {"task", to_string(model.task())}, {"sample_rate", model.sample_rate()},
-            {"details", model.describe()}, {"stages", stages}};
+            {"capabilities", to_strings(model.capabilities())}, {"details", model.describe()}, {"stages", stages}};
 }
 
 json error_response(const std::string & message, int status) {

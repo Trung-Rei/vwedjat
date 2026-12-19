@@ -1,11 +1,15 @@
-#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/scheduler.hpp>
+#include <vwedjat/schedulers.hpp>
 
+#include "scheduling/chunked_session.hpp"
+
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 using namespace vwedjat;
 
@@ -32,12 +36,96 @@ static void test_simple() {
     CHECK(s->pop_done().size() == 1);
 }
 
-// ASR: one chunk per stream per step, round-robin, same-length chunks only
+// encoder chunks from the stage before: each step, all that came of every stream; a
+// stream ends once closed and consumed, without a Decode phase
+static void test_streaming_simple() {
+    SchedulerParams p;
+    p.max_batch_units = 10;
+    auto s = make_scheduler(SchedulerKind::StreamingSimple, p);
+
+    const RequestId a = s->submit();
+    const RequestId b = s->submit();
+    const RequestId c = s->submit();
+    s->push_input(a, 3);
+    s->push_input(b, 6);
+    s->push_input(c, 2);
+
+    ScheduleBatch batch;
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 2); // c would make 11 units
+    CHECK(batch.items[0].id == a && batch.items[0].n_units == 3);
+    CHECK(batch.items[1].id == b && batch.items[1].n_units == 6);
+    s->commit(batch);
+
+    // c has not run yet: it goes first
+    s->push_input(a, 1, /*close=*/true);
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 2 && batch.items[0].id == c && batch.items[1].id == a);
+    CHECK(batch.items[1].pos == 3 && batch.items[1].n_units == 1);
+    s->commit(batch);
+    const std::vector<Request> done = s->pop_done();
+    CHECK(done.size() == 1 && done[0].id == a && done[0].n_past == 4);
+    CHECK(!s->next_batch(batch)); // b and c wait for more
+}
+
+// SessionScheduler: a session runs what has come of its input, once a step, round-robin,
+// and keeps its slot while it waits for more; an upload (input closed) runs whole. Both
+// end once their input is consumed.
 static void test_session() {
+    SchedulerParams p;
+    p.max_batch_units = 10;
+    auto s = make_scheduler(SchedulerKind::Session, p);
+
+    const RequestId live = s->submit();
+    const RequestId file = s->submit();
+    s->push_input(live, 3);
+    s->push_input(file, 6, /*close=*/true);
+
+    ScheduleBatch batch;
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 2);
+    CHECK(batch.items[0].id == live && batch.items[0].n_units == 3);
+    CHECK(batch.items[1].id == file && batch.items[1].n_units == 6);
+    s->commit(batch);
+    std::vector<Request> done = s->pop_done();
+    CHECK(done.size() == 1 && done[0].id == file); // no Decode phase
+    CHECK(!s->next_batch(batch));                  // the session waits for more input
+    CHECK(s->find(live) && s->find(live)->n_past == 3);
+
+    // `other` has not run yet: it goes first, and `live` would make 11 units: next step
+    const RequestId other = s->submit();
+    s->push_input(live, 9);
+    s->push_input(other, 2);
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 1 && batch.items[0].id == other);
+    s->commit(batch);
+    s->push_input(live, 1, /*close=*/true);
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 1 && batch.items[0].id == live && batch.items[0].pos == 3 && batch.items[0].n_units == 10);
+    s->commit(batch);
+    done = s->pop_done();
+    CHECK(done.size() == 1 && done[0].id == live && done[0].n_past == 13);
+}
+
+// The scheduler of a streaming ASR model, from the chunked_session hooks.
+struct TestAsrSessionScheduler : SessionScheduler {
+    using SessionScheduler::SessionScheduler;
+    const char * name() const override { return "test_asr_session_scheduler"; }
+    bool    decodes() const override { return true; }
+    bool    is_ready(const Request & r) const override { return chunked_session::is_ready(r, params().chunk); }
+    int64_t step_units(const Request & r) const override { return chunked_session::step_units(r, params().chunk); }
+    bool    fits(const ScheduleBatch & batch, const Request & r, int64_t n) const override {
+        return chunked_session::same_length(batch, r, n) && SessionScheduler::fits(batch, r, n);
+    }
+};
+
+// streaming ASR: one chunk per stream per step, round-robin, same-length chunks only,
+// then Decode items flush a stream until the runner finishes it
+static void test_chunked_session() {
     SchedulerParams p;
     p.chunk          = 4;
     p.max_batch_seqs = 2;
-    auto s = make_scheduler(SchedulerKind::Session, p);
+    auto s = std::make_unique<TestAsrSessionScheduler>(p);
 
     const RequestId a = s->submit();
     const RequestId b = s->submit();
@@ -151,10 +239,67 @@ static void test_slots() {
     CHECK(s->submit() >= 0);
 }
 
-// A policy written outside the framework, as a model would: run once `n` requests have
+// every core scheduler's name is the sglang-omni class name in snake case
+static void test_names() {
+    const std::pair<SchedulerKind, const char *> names[] = {
+        {SchedulerKind::Simple, "simple_scheduler"},
+        {SchedulerKind::StreamingSimple, "streaming_simple_scheduler"},
+        {SchedulerKind::Session, "session_scheduler"},
+        {SchedulerKind::Omni, "omni_scheduler"},
+        {SchedulerKind::StreamingVocoder, "streaming_vocoder_scheduler"},
+    };
+    for (const auto & kv : names) CHECK(std::string(make_scheduler(kv.first)->name()) == kv.second);
+}
+
+// A model changes a core scheduler through its hooks only: here SimpleScheduler waits
+// up to 5 ms for a second request, and StreamingSimpleScheduler takes at most 2 units a step.
+struct PairsOrWait : SimpleScheduler {
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "pairs_or_wait_scheduler"; }
+    Clock::duration hold(const std::vector<const Request *> & ready, Clock::time_point now) const override {
+        const Clock::time_point deadline = ready[0]->ready_since + std::chrono::milliseconds(5);
+        return ready.size() < 2 && now < deadline ? deadline - now : Clock::duration::zero();
+    }
+};
+
+struct TwoAtATime : StreamingSimpleScheduler {
+    using StreamingSimpleScheduler::StreamingSimpleScheduler;
+    const char * name() const override { return "two_at_a_time_scheduler"; }
+    int64_t step_units(const Request & r) const override { return std::min<int64_t>(2, r.n_pending); }
+};
+
+static void test_hooks() {
+    using std::chrono::milliseconds;
+    const Clock::time_point t0 = Clock::now();
+    PairsOrWait s(SchedulerParams{});
+    const RequestId a = s.submit(t0);
+    s.push_input(a, 4, /*close=*/true, t0);
+    ScheduleBatch batch;
+    Clock::duration wait;
+    CHECK(!s.next_batch(batch, &wait, t0 + milliseconds(1)) && wait == milliseconds(4));
+    const RequestId b = s.submit(t0 + milliseconds(2));
+    s.push_input(b, 4, /*close=*/true, t0 + milliseconds(2));
+    CHECK(s.next_batch(batch, &wait, t0 + milliseconds(2)) && batch.items.size() == 2);
+    s.commit(batch);
+    CHECK(s.pop_done().size() == 2);
+    const RequestId c = s.submit(t0);
+    s.push_input(c, 4, /*close=*/true, t0);
+    CHECK(s.next_batch(batch, &wait, t0 + milliseconds(5)) && batch.items.size() == 1); // waited long enough
+
+    TwoAtATime t(SchedulerParams{});
+    const RequestId d = t.submit();
+    t.push_input(d, 5, /*close=*/true);
+    for (int64_t n : {2, 2, 1}) {
+        CHECK(t.next_batch(batch) && batch.items[0].n_units == n);
+        t.commit(batch);
+    }
+    CHECK(t.pop_done().size() == 1);
+}
+
+// A scheduler written from Scheduler itself, to test the base: run once `n` requests have
 // input, or once the oldest of them has waited `max_wait`.
-struct FillOrWait : BatchPolicy {
-    FillOrWait(size_t n, Clock::duration max_wait) : n(n), max_wait(max_wait) {}
+struct FillOrWait : Scheduler {
+    FillOrWait(size_t n, Clock::duration max_wait) : Scheduler(SchedulerParams{}), n(n), max_wait(max_wait) {}
     const char * name() const override { return "fill_or_wait"; }
     Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point now, ScheduleBatch & out) override {
         std::vector<const Request *> with_input;
@@ -175,11 +320,11 @@ struct FillOrWait : BatchPolicy {
     Clock::duration max_wait;
 };
 
-static void test_custom_policy() {
+static void test_custom_scheduler() {
     using std::chrono::milliseconds;
     const Clock::time_point t0 = Clock::now();
-    Scheduler s(SchedulerParams{}, std::make_unique<FillOrWait>(3, milliseconds(10)));
-    CHECK(std::string(s.policy().name()) == "fill_or_wait");
+    FillOrWait s(3, milliseconds(10));
+    CHECK(std::string(s.name()) == "fill_or_wait");
 
     const RequestId a = s.submit(t0);
     const RequestId b = s.submit(t0);
@@ -202,16 +347,15 @@ static void test_custom_policy() {
     CHECK(s.next_batch(batch, &wait, t0 + milliseconds(12)) && batch.items.size() == 3);
     s.commit(batch);
 
-    // the default policies never hold a batch back
+    // the core schedulers never hold a batch back
     auto session = make_scheduler(SchedulerKind::Session);
-    CHECK(std::string(session->policy().name()) == "session");
     wait = milliseconds(1);
     CHECK(!session->next_batch(batch, &wait) && wait == Clock::duration::zero());
 }
 
-// What a policy picks is checked, so a wrong one cannot corrupt the bookkeeping.
-struct Broken : BatchPolicy {
-    explicit Broken(int mode) : mode(mode) {}
+// What a scheduler picks is checked, so a wrong one cannot corrupt the bookkeeping.
+struct Broken : Scheduler {
+    explicit Broken(int mode) : Scheduler(SchedulerParams{}), mode(mode) {}
     const char * name() const override { return "broken"; }
     Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point, ScheduleBatch & out) override {
         const Request * r = ready.at(0);
@@ -224,10 +368,10 @@ struct Broken : BatchPolicy {
     int mode;
 };
 
-static void test_broken_policy() {
+static void test_broken_scheduler() {
     const char * expected[] = {"is not ready", "units", "twice", "slot or phase"};
     for (int mode = 0; mode < 4; ++mode) {
-        Scheduler s(SchedulerParams{}, std::make_unique<Broken>(mode));
+        Broken s(mode);
         s.push_input(s.submit(), 4);
         ScheduleBatch batch;
         bool threw = false;
@@ -239,17 +383,23 @@ static void test_broken_policy() {
         CHECK(threw);
     }
     bool threw = false;
-    try { Scheduler s(SchedulerParams{}, nullptr); } catch (const std::invalid_argument &) { threw = true; }
+    SchedulerParams zero;
+    zero.max_slots = 0;
+    try { SimpleScheduler s(zero); } catch (const std::invalid_argument &) { threw = true; }
     CHECK(threw);
 }
 
 int main() {
     test_simple();
+    test_streaming_simple();
     test_session();
+    test_chunked_session();
     test_omni();
     test_streaming_vocoder();
     test_slots();
-    test_custom_policy();
-    test_broken_policy();
+    test_names();
+    test_hooks();
+    test_custom_scheduler();
+    test_broken_scheduler();
     return 0;
 }

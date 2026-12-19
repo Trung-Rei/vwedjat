@@ -1,5 +1,5 @@
 // GET /v1/realtime: live transcription over a WebSocket. Without a checkpoint, the error
-// when no ASR model is served. With VWEDJAT_TEST_NEMOTRON=<.gguf or folder> and
+// when no model that transcribes live audio is served (none, or an offline one). With VWEDJAT_TEST_NEMOTRON=<.gguf or folder> and
 // VWEDJAT_TEST_NEMOTRON_WAV=<16 kHz WAV>, the WAV sent in 100 ms frames gives text before
 // it is committed, and the deltas add up to the final transcript (and to
 // VWEDJAT_TEST_NEMOTRON_TEXT when set).
@@ -66,15 +66,59 @@ static json next_event(httplib::ws::WebSocketClient & ws) {
     return json::parse(msg);
 }
 
-static void test_no_model() {
-    std::vector<ServedModel> none;
-    with_server(none, [](int port) {
-        httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(port) + "/v1/realtime");
+// an offline ASR model: transcription only
+struct WholeAsrRunner : ModelRunner {
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> &) override {
+        std::vector<ModelRunnerOutput> out;
+        for (const auto & item : batch.items) out.push_back({item.id, StagePayload{}, true});
+        return out;
+    }
+};
+
+struct WholeAsrSimpleScheduler : SimpleScheduler {
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "whole_asr_simple_scheduler"; }
+};
+
+struct WholeAsr : Model {
+    const char * arch() const override { return "whole-asr"; }
+    Task         task() const override { return Task::ASR; }
+    uint32_t     sample_rate() const override { return 16000; }
+    std::string  describe() const override { return ""; }
+    ModelCapabilities capabilities() const override { return {true, false, false}; }
+    PipelineConfig pipeline_config() const override { return {{{"asr", SchedulerKind::Simple, SchedulerParams{}, ""}}}; }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<WholeAsrSimpleScheduler>(stage.params);
+    }
+    std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
+        return std::make_unique<WholeAsrRunner>();
+    }
+};
+
+static void expect_refused(std::vector<ServedModel> & models, const std::string & query) {
+    with_server(models, [&](int port) {
+        httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(port) + "/v1/realtime" + query);
         CHECK(ws.connect());
         const json event = next_event(ws);
         CHECK(event["type"] == "error");
-        CHECK(event["error"]["message"] == "no ASR model is loaded");
+        CHECK(event["error"]["message"] ==
+              "no model that transcribes live audio is loaded");
     });
+}
+
+static void test_no_model() {
+    std::vector<ServedModel> none;
+    expect_refused(none, "");
+
+    std::vector<ServedModel> offline(1);
+    offline[0].name   = "whole";
+    offline[0].model  = std::make_unique<WholeAsr>();
+    offline[0].runner = std::make_unique<PipelineRunner>(*offline[0].model);
+    offline[0].runner->start();
+    offline[0].client = std::make_unique<Client>(*offline[0].runner);
+    expect_refused(offline, "?model=whole");
+    offline[0].client.reset();
+    offline[0].runner->stop();
 }
 
 static void test_nemotron(const char * model_path, const char * wav_path) {

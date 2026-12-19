@@ -17,7 +17,7 @@ namespace vwedjat {
 
 struct StageConfig {
     std::string     name;
-    SchedulerKind   scheduler; // default batch policy; Model::create_batch_policy may replace it
+    SchedulerKind   scheduler; // core scheduler; Model::create_scheduler returns the stage's, derived from it
     SchedulerParams params;
     std::string     next; // empty = terminal stage, its output goes to the client
 };

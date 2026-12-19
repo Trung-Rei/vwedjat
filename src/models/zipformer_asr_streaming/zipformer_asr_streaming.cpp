@@ -19,9 +19,11 @@
 
 #include <vwedjat/metrics.hpp>
 #include <vwedjat/model.hpp>
+#include <vwedjat/schedulers.hpp>
 
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
+#include "scheduling/chunked_session.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -145,9 +147,9 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::
 // Each item is PCM of one stream; item.slot picks that stream's state. Fbank frames
 // come as their windows fill; an encoder step runs whenever window_frames() are
 // buffered. Output: the text decoded from the item.
-class AsrModelRunner : public ModelRunner {
+class ZipformerStreamingAsrModelRunner : public ModelRunner {
 public:
-    AsrModelRunner(const Shared & s, int max_slots) : s_(s), fbank_(s.p), streams_(size_t(max_slots)) {
+    ZipformerStreamingAsrModelRunner(const Shared & s, int max_slots) : s_(s), fbank_(s.p), streams_(size_t(max_slots)) {
         if (!s.device) return; // loaded without weights: run_batch fails
         gr_      = std::make_unique<GraphRunner>(s.device);
         encoder_ = std::make_unique<Encoder>(s, *gr_, max_slots);
@@ -247,12 +249,33 @@ private:
 };
 
 //
+// schedulers
+//
+
+// asr: a stream runs one chunk a step through the encoder cache in its slot. Once its
+// input ends, Decode items flush the audio the encoder's lookahead still holds, until the
+// runner calls finish().
+class ZipformerStreamingAsrSessionScheduler : public SessionScheduler {
+public:
+    using SessionScheduler::SessionScheduler;
+    const char * name() const override { return "zipformer_streaming_asr_session_scheduler"; }
+
+protected:
+    bool    decodes() const override { return true; }
+    bool    is_ready(const Request & r) const override { return chunked_session::is_ready(r, params().chunk); }
+    int64_t step_units(const Request & r) const override { return chunked_session::step_units(r, params().chunk); }
+    bool    fits(const ScheduleBatch & batch, const Request & r, int64_t n) const override {
+        return chunked_session::same_length(batch, r, n) && SessionScheduler::fits(batch, r, n);
+    }
+};
+
+//
 // model
 //
 
-class ZipformerAsr : public Model {
+class ZipformerStreaming : public Model {
 public:
-    ZipformerAsr(ModelLoader & ml, ggml_backend_dev_t device) : n_tensors_(ml.tensors().size()) {
+    ZipformerStreaming(ModelLoader & ml, ggml_backend_dev_t device) : n_tensors_(ml.tensors().size()) {
         s_.p = load_params(ml);
         if (device) {
             load_weights(ml, device, s_, weights_);
@@ -262,6 +285,7 @@ public:
     const char * arch() const override { return "zipformer-asr-streaming"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return s_.p.sample_rate; }
+    ModelCapabilities capabilities() const override { return {true, true, false}; } // transcription, realtime, speech
 
     std::string describe() const override {
         const Params & p = s_.p;
@@ -287,8 +311,13 @@ public:
         }};
     }
 
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        if (stage.name == "asr") return std::make_unique<ZipformerStreamingAsrSessionScheduler>(stage.params);
+        throw std::invalid_argument("zipformer-asr-streaming has no stage " + stage.name);
+    }
+
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
-        if (stage.name == "asr") return std::make_unique<AsrModelRunner>(s_, stage.params.max_slots);
+        if (stage.name == "asr") return std::make_unique<ZipformerStreamingAsrModelRunner>(s_, stage.params.max_slots);
         throw std::invalid_argument("zipformer-asr-streaming has no stage " + stage.name);
     }
 
@@ -302,7 +331,7 @@ private:
 } // namespace zipformer_asr_streaming
 
 std::unique_ptr<Model> load_zipformer_asr_streaming(ModelLoader & ml, ggml_backend_dev_t device) {
-    return zipformer_asr_streaming::matches(ml) ? std::make_unique<zipformer_asr_streaming::ZipformerAsr>(ml, device) : nullptr;
+    return zipformer_asr_streaming::matches(ml) ? std::make_unique<zipformer_asr_streaming::ZipformerStreaming>(ml, device) : nullptr;
 }
 
 } // namespace vwedjat

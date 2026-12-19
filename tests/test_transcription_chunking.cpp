@@ -163,16 +163,25 @@ struct LengthRunner : ModelRunner {
     }
 };
 
+struct LengthAsrSimpleScheduler : SimpleScheduler {
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "length_asr_simple_scheduler"; }
+};
+
 struct LengthAsr : Model {
     AudioChunking chunking;
     const char * arch() const override { return "length-asr"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return kRate; }
     std::string  describe() const override { return ""; }
+    ModelCapabilities capabilities() const override { return {true, false, false}; }
     PipelineConfig pipeline_config() const override {
         PipelineConfig config{{{"asr", SchedulerKind::Simple, SchedulerParams{}, ""}}};
         config.audio_chunking = chunking;
         return config;
+    }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<LengthAsrSimpleScheduler>(stage.params);
     }
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
         return std::make_unique<LengthRunner>();

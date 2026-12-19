@@ -1,24 +1,21 @@
 // The request lifecycle every stage shares: slots, input, phases, commit. Which
-// requests run together is the BatchPolicy's choice.
+// requests run together is select()'s choice, in the subclasses.
 
-#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/model.hpp>
 #include <vwedjat/scheduler.hpp>
-
-#include "scheduling/omni_policy.hpp"
-#include "scheduling/session_policy.hpp"
-#include "scheduling/simple_policy.hpp"
-#include "scheduling/streaming_vocoder_policy.hpp"
+#include <vwedjat/schedulers.hpp>
 
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace vwedjat {
 
 const char * to_string(SchedulerKind kind) {
     switch (kind) {
         case SchedulerKind::Simple:           return "simple";
+        case SchedulerKind::StreamingSimple:  return "streaming_simple";
         case SchedulerKind::Session:          return "session";
         case SchedulerKind::Omni:             return "omni";
         case SchedulerKind::StreamingVocoder: return "streaming_vocoder";
@@ -26,23 +23,76 @@ const char * to_string(SchedulerKind kind) {
     return "unknown";
 }
 
-std::unique_ptr<BatchPolicy> make_batch_policy(SchedulerKind kind, const SchedulerParams & params) {
+std::unique_ptr<Scheduler> make_scheduler(SchedulerKind kind, const SchedulerParams & params) {
     switch (kind) {
-        case SchedulerKind::Simple:           return std::make_unique<SimplePolicy>(params);
-        case SchedulerKind::Session:          return std::make_unique<SessionPolicy>(params);
-        case SchedulerKind::Omni:             return std::make_unique<OmniPolicy>(params);
-        case SchedulerKind::StreamingVocoder: return std::make_unique<StreamingVocoderPolicy>(params);
+        case SchedulerKind::Simple:           return std::make_unique<SimpleScheduler>(params);
+        case SchedulerKind::StreamingSimple:  return std::make_unique<StreamingSimpleScheduler>(params);
+        case SchedulerKind::Session:          return std::make_unique<SessionScheduler>(params);
+        case SchedulerKind::Omni:             return std::make_unique<OmniScheduler>(params);
+        case SchedulerKind::StreamingVocoder: return std::make_unique<StreamingVocoderScheduler>(params);
     }
     throw std::invalid_argument("unknown scheduler kind");
 }
 
-std::unique_ptr<BatchPolicy> stage_batch_policy(const Model & model, const StageConfig & stage) {
-    std::unique_ptr<BatchPolicy> policy = model.create_batch_policy(stage);
-    return policy ? std::move(policy) : make_batch_policy(stage.scheduler, stage.params);
+namespace {
+
+// whether `s` is the core scheduler of `kind` or derives from it
+bool is_kind(const Scheduler & s, SchedulerKind kind) {
+    switch (kind) {
+        case SchedulerKind::Simple:           return dynamic_cast<const SimpleScheduler *>(&s) != nullptr;
+        case SchedulerKind::StreamingSimple:  return dynamic_cast<const StreamingSimpleScheduler *>(&s) != nullptr;
+        case SchedulerKind::Session:          return dynamic_cast<const SessionScheduler *>(&s) != nullptr;
+        case SchedulerKind::Omni:             return dynamic_cast<const OmniScheduler *>(&s) != nullptr;
+        case SchedulerKind::StreamingVocoder: return dynamic_cast<const StreamingVocoderScheduler *>(&s) != nullptr;
+    }
+    return false;
 }
 
-std::unique_ptr<Scheduler> make_scheduler(SchedulerKind kind, const SchedulerParams & params) {
-    return std::make_unique<Scheduler>(params, make_batch_policy(kind, params));
+// the first field in which `a` differs from `b`, with both values; empty when none does
+std::string params_difference(const SchedulerParams & a, const SchedulerParams & b) {
+    const std::pair<const char *, std::pair<int64_t, int64_t>> fields[] = {
+        {"max_slots", {a.max_slots, b.max_slots}},
+        {"max_batch_seqs", {a.max_batch_seqs, b.max_batch_seqs}},
+        {"max_batch_units", {a.max_batch_units, b.max_batch_units}},
+        {"chunk", {a.chunk, b.chunk}},
+        {"first_chunk", {a.first_chunk, b.first_chunk}},
+        {"prefill_chunk", {a.prefill_chunk, b.prefill_chunk}},
+    };
+    for (const auto & f : fields) {
+        if (f.second.first != f.second.second) {
+            return std::string(f.first) + " " + std::to_string(f.second.first) + ", the stage's " +
+                   std::to_string(f.second.second);
+        }
+    }
+    return "";
+}
+
+} // namespace
+
+std::unique_ptr<Scheduler> stage_scheduler(const Model & model, const StageConfig & stage) {
+    const std::unique_ptr<Scheduler> core  = make_scheduler(stage.scheduler, stage.params);
+    const std::string                where = std::string(model.arch()) + " stage " + stage.name + ": ";
+    std::unique_ptr<Scheduler>       own   = model.create_scheduler(stage);
+    if (!own) {
+        throw std::logic_error(where + "no scheduler of the model's own; Model::create_scheduler must return a "
+                               "subclass of " + core->name());
+    }
+    const std::string name = own->name();
+    if (!is_kind(*own, stage.scheduler)) {
+        throw std::logic_error(where + "scheduler '" + name + "' does not derive from " + core->name() +
+                               ", the core scheduler of the stage");
+    }
+    const std::string suffix = "_" + stage.name + "_" + core->name();
+    if (name.size() <= suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        throw std::logic_error(where + "scheduler '" + name + "' is not named <model>" + suffix);
+    }
+    // the runner sizes its states by stage.params: a scheduler with more slots would hand
+    // out one the runner does not have
+    const std::string differs = params_difference(own->params(), stage.params);
+    if (!differs.empty()) {
+        throw std::logic_error(where + "scheduler '" + name + "' has " + differs + "; build it from stage.params");
+    }
+    return own;
 }
 
 int64_t ScheduleBatch::n_units() const {
@@ -53,11 +103,7 @@ int64_t ScheduleBatch::n_units() const {
     return n;
 }
 
-Scheduler::Scheduler(const SchedulerParams & params, std::unique_ptr<BatchPolicy> policy)
-    : params_(params), policy_(std::move(policy)) {
-    if (!policy_) {
-        throw std::invalid_argument("Scheduler: no batch policy");
-    }
+Scheduler::Scheduler(const SchedulerParams & params) : params_(params) {
     if (params.max_slots <= 0 || params.max_batch_seqs <= 0 || params.max_batch_units <= 0 ||
         params.chunk <= 0 || params.first_chunk < 0 || params.prefill_chunk <= 0) {
         throw std::invalid_argument("invalid SchedulerParams");
@@ -130,13 +176,13 @@ bool Scheduler::next_batch(ScheduleBatch & out, Clock::duration * wait, Clock::t
             ready.push_back(&kv.second);
         }
     }
-    const Clock::duration hold = policy_->select(ready, now, out);
+    const Clock::duration hold = select(ready, now, out);
 
-    // a policy a model writes must not break the bookkeeping: check what it picked
+    // a scheduler a model writes must not break the bookkeeping: check what it picked
     std::set<RequestId> seen;
     for (const BatchItem & item : out.items) {
         const auto it = requests_.find(item.id);
-        const std::string what = std::string("BatchPolicy '") + policy_->name() + "': request " + std::to_string(item.id);
+        const std::string what = std::string("Scheduler '") + name() + "': request " + std::to_string(item.id);
         if (it == requests_.end() || it->second.busy) throw std::logic_error(what + " is not ready");
         if (!seen.insert(item.id).second) throw std::logic_error(what + " is in the batch twice");
         if (item.slot != it->second.slot || item.phase != it->second.phase) {
@@ -190,7 +236,7 @@ const Request * Scheduler::find(RequestId id) const {
 
 void Scheduler::update(Request & req) {
     if (req.phase == Phase::Prefill && req.input_closed && req.n_pending == 0) {
-        if (policy_->decodes()) {
+        if (decodes()) {
             req.phase = Phase::Decode;
         } else {
             req.finished = true;

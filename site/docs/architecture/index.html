@@ -34,7 +34,7 @@
       <p class="lead">A model in vwedjat is a pipeline of stages. Each stage has its own thread, its own scheduler and
         its own batching, so every part of a model batches the way that suits it.</p>
       <figure class="figure-wide">
-        <img src="../../images/overview-light.svg" alt="vwedjat architecture, with the offline Zipformer: clients call vwedjat serve; the model's Coordinator sends each request to the encoder stage, whose output goes to the decoder stage, one thread each; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs.">
+        <img src="../../images/overview-light.svg" alt="vwedjat architecture, with the offline Zipformer: clients call vwedjat serve; the model's Coordinator sends each request to the encoder stage, whose output goes to the decoder stage, one thread each; in a stage the Scheduler keeps the requests, its subclass picks each batch and the ModelRunner runs it as ggml graphs.">
       </figure>
 
       <h2>The idea</h2>
@@ -43,7 +43,7 @@
           frontend, a language model and a vocoder. Each part becomes a stage.</li>
         <li><strong>One thread per stage.</strong> Stages run at the same time: while one stage works on a batch, the
           one before it already prepares the next. A stage hands its output straight to the next stage's inbox.</li>
-        <li><strong>Batching per stage.</strong> Each stage has a scheduler and a batch policy of its own. An encoder
+        <li><strong>Batching per stage.</strong> Each stage has a scheduler of its own. An encoder
           batches whole utterances, a language model batches decode steps, a vocoder batches small chunks first for
           latency.</li>
         <li><strong>Requests, not models, are scheduled.</strong> A Coordinator per model tracks each request through
@@ -82,9 +82,8 @@
         <tbody>
           <tr><td><strong>Server</strong></td><td>The OpenAI routes over HTTP, SSE and WebSocket; admission per model.</td></tr>
           <tr><td><strong>Coordinator</strong></td><td>One per model: request ids and states, input to the first stage, output back to the server, aborts. It does not batch.</td></tr>
-          <tr><td><strong>Stage</strong></td><td>One thread with an inbox, a Scheduler, a BatchPolicy and a ModelRunner.</td></tr>
-          <tr><td><strong>Scheduler</strong></td><td>The requests of a stage: slots, input received, closed or not. The same for every model.</td></tr>
-          <tr><td><strong>BatchPolicy</strong></td><td>Which ready requests run together: a default per kind of stage, or the model's own.</td></tr>
+          <tr><td><strong>Stage</strong></td><td>One thread with an inbox, a scheduler and a ModelRunner.</td></tr>
+          <tr><td><strong>Scheduler</strong></td><td>The requests of a stage (slots, input received, closed or not) and which of them run together. A default per kind of stage; a model derives its own from it.</td></tr>
           <tr><td><strong>ModelRunner</strong></td><td>The model's code for the stage: <code>run_batch(batch, inputs)</code> as ggml graphs.</td></tr>
         </tbody>
       </table></div>
@@ -93,26 +92,27 @@
       <pre><code class="language-cpp">while (running) {
     messages = inbox.get_all(block = idle)     // sleeps only when there is nothing to do
     process_input_requests(messages)           // new requests, input chunks, aborts
-    if (scheduler.next_batch(batch)) {         // asks the stage&#x27;s BatchPolicy
+    if (scheduler.next_batch(batch)) {         // the stage&#x27;s scheduler picks the batch
         outputs = model_runner.run_batch(batch, inputs)
         route(outputs)                         // next stage, or the Coordinator
         scheduler.commit(batch)
     }
 }</code></pre>
 
-      <h2>Batch policies</h2>
+      <h2>Schedulers</h2>
       <div class="table-scroll"><table>
-        <thead><tr><th>Kind</th><th>Used for</th><th>What it picks</th></tr></thead>
+        <thead><tr><th>Scheduler</th><th>Used for</th><th>What it picks</th></tr></thead>
         <tbody>
-          <tr><td><code>Simple</code></td><td>Whole utterances, preprocessing</td><td>Closed requests in arrival order</td></tr>
-          <tr><td><code>Session</code></td><td>Streaming ASR</td><td>One fixed chunk per session per step, round-robin</td></tr>
-          <tr><td><code>Omni</code></td><td>Autoregressive LLMs</td><td>Decode tokens first, then chunked prefill</td></tr>
-          <tr><td><code>StreamingVocoder</code></td><td>Tokens to audio</td><td>A small first chunk for latency, bigger ones after</td></tr>
+          <tr><td><code>SimpleScheduler</code></td><td>Whole utterances, preprocessing</td><td>Closed requests in arrival order</td></tr>
+          <tr><td><code>SessionScheduler</code></td><td>Streaming ASR: live audio and uploads</td><td>Every ready request once a step, round-robin</td></tr>
+          <tr><td><code>StreamingSimpleScheduler</code></td><td>Chunks from the stage before</td><td>What each request has pending, longest wait first</td></tr>
+          <tr><td><code>OmniScheduler</code></td><td>Autoregressive LLMs</td><td>Decode tokens first, then chunked prefill</td></tr>
+          <tr><td><code>StreamingVocoderScheduler</code></td><td>Tokens to audio</td><td>A small first chunk for latency, bigger ones after</td></tr>
         </tbody>
       </table></div>
 
       <p>The <a href="https://github.com/dotieuthien/vwedjat/blob/main/docs/development.md">developer guide</a> has the
-        code layout and how to add a model or a batch policy.</p>
+        code layout and how to add a model or customize a scheduler.</p>
       <nav class="pager" data-docs-pager></nav>
     </article>
     <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>

@@ -8,3 +8,4 @@
 #include <vwedjat/model_runner.hpp>
 #include <vwedjat/pipeline.hpp>
 #include <vwedjat/proto.hpp>
+#include <vwedjat/schedulers.hpp>

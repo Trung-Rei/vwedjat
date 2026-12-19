@@ -2,7 +2,7 @@
 
 Instructions for coding agents (and a short checklist for humans). `docs/development.md`
 is the source of truth for the layout, the runtime ("How it works") and the recipes
-("Add a model", "Add a batch policy"); read the parts you touch rather than relying on this
+("Add a model", "Customize a scheduler"); read the parts you touch rather than relying on this
 summary. `README.md` is for users: keep it to what they need to build and run.
 
 ## Commands
@@ -33,7 +33,19 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 ## Conventions
 
 - Runtime concepts use sglang-omni's names (`Coordinator`, `Stage`, `ModelRunner`,
-  `StagePayload`, `Scheduler`, `BatchPolicy`). Stage names match the sglang-omni model.
+  `StagePayload`, `Scheduler`, `SimpleScheduler`, `SessionScheduler`, ...). Stage names
+  match the sglang-omni model.
+- Every stage of a model runs a scheduler of the model's own, derived from the stage's
+  core scheduler and named `<Model><Stage><Core>` (`NemotronAsrSessionScheduler`,
+  `name()` `nemotron_asr_session_scheduler`), even when it overrides nothing yet;
+  `stage_scheduler()` refuses a missing, mis-derived or misnamed one. A model's other
+  classes take the same prefix (`NemotronAsrModelRunner`).
+- A model declares the endpoints it serves (`Model::capabilities()`); the server does not
+  infer them from the task or the schedulers.
+- The shared runtime (`include/vwedjat/`, `src/core/`, `src/scheduling/`, `src/pipeline/`)
+  does not change for one model. A model overrides scheduler hooks in its own folder; a
+  change to the shared code is a PR of its own, reviewed by the code owners
+  (`.github/CODEOWNERS`).
 - C++17; no warnings under `-Wall -Wextra -Wpedantic` (GCC, Clang), and it must also
   build with MSVC (CI covers Windows).
 - Errors: `std::runtime_error` for bad input and checkpoints, `std::logic_error` for code

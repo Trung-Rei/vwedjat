@@ -1,0 +1,7 @@
+# The shared runtime: a change here affects every model, so its owners review it.
+# A model's own code (src/models/<name>/) needs no owner review.
+/include/vwedjat/  @dotieuthien
+/src/core/         @dotieuthien
+/src/scheduling/   @dotieuthien
+/src/pipeline/     @dotieuthien
+/.github/          @dotieuthien

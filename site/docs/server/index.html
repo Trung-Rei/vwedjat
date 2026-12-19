@@ -48,7 +48,8 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
       <h2>Live transcription</h2>
       <p>Open a WebSocket to <code>/v1/realtime</code>, send <code>input_audio_buffer.append</code> (base64 PCM16, or
         binary frames of raw PCM16) at the model's rate, then <code>input_audio_buffer.commit</code>. You receive
-        <code>conversation.item.input_audio_transcription.delta</code> as you speak and <code>.completed</code> at the end.</p>
+        <code>conversation.item.input_audio_transcription.delta</code> as you speak and <code>.completed</code> at the end.
+        It takes a streaming model only (Nemotron, the streaming Zipformer); an offline one transcribes uploads.</p>
 
       <h2>Load control</h2>
       <p>Each model takes up to <code>--max-running-requests</code> requests in its pipeline at once (256 by default).
