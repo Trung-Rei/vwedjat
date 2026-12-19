@@ -6,9 +6,16 @@
 #include <vwedjat/proto.hpp>
 #include <vwedjat/scheduler.hpp>
 
+#include <stdexcept>
 #include <vector>
 
 namespace vwedjat {
+
+// Thrown by model code that is not written yet. The request fails as NotImplemented
+// (HTTP 501); any other exception fails it as Internal (HTTP 500).
+struct NotImplemented : std::logic_error {
+    using std::logic_error::logic_error;
+};
 
 // What one batch item produced.
 struct ModelRunnerOutput {
@@ -24,7 +31,7 @@ public:
     // inputs[i] holds the batch.items[i].n_units input units (empty for Decode items).
     // item.pos == 0 marks a new request in item.slot: reset that slot's state.
     // Return one output per item. Throwing fails the requests of the batch;
-    // std::logic_error means "not implemented".
+    // NotImplemented means the code for it is not written yet.
     virtual std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch,
                                                      const std::vector<StagePayload> & inputs) = 0;
 };

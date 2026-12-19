@@ -112,7 +112,7 @@ bool Coordinator::abort(const std::string & request_id) {
     if (it == requests_.end() || ended(it->second->state)) {
         return false;
     }
-    end(*it->second, request_id, RequestState::Aborted, "aborted");
+    end(*it->second, request_id, RequestState::Aborted, "aborted", ErrorKind::Aborted);
     return true;
 }
 
@@ -151,7 +151,7 @@ void Coordinator::handle_completion(const CompleteMessage & msg) {
         it->second->items.push_back({{}, true, ""});
         it->second->cv.notify_all();
     } else {
-        end(*it->second, msg.request_id, RequestState::Failed, msg.error);
+        end(*it->second, msg.request_id, RequestState::Failed, msg.error, msg.error_kind);
     }
 }
 
@@ -159,15 +159,16 @@ void Coordinator::fail_pending_requests(const std::string & error) {
     std::lock_guard<std::mutex> lock(mu_);
     for (auto & [id, info] : requests_) {
         if (!ended(info->state)) {
-            end(*info, id, RequestState::Failed, error);
+            end(*info, id, RequestState::Failed, error, ErrorKind::Aborted);
         }
     }
 }
 
-void Coordinator::end(RequestInfo & info, const std::string & request_id, RequestState state, const std::string & error) {
+void Coordinator::end(RequestInfo & info, const std::string & request_id, RequestState state, const std::string & error,
+                      ErrorKind kind) {
     info.state = state;
     count_end(info, state);
-    info.items.push_back({{}, true, error});
+    info.items.push_back({{}, true, error, kind});
     info.cv.notify_all();
     for (Stage * stage : stages_) {
         stage->submit({request_id, IncomingMessage::Type::Abort, {}});

@@ -36,11 +36,20 @@ enum class RequestState { Pending, Running, Completed, Failed, Aborted };
 
 const char * to_string(RequestState state);
 
+// Why a request failed, for the server's status code
+enum class ErrorKind {
+    None,
+    Aborted,        // Client::abort(), or the pipeline stopped
+    NotImplemented, // the model's code for it is not written yet (NotImplemented)
+    Internal,       // any other exception from the model's code
+};
+
 // One piece of a request's output, as the client receives it.
 struct StreamItem {
     StagePayload data;          // output of the terminal stage
     bool         done = false;  // last item of the request
     std::string  error;         // set when the request failed or was aborted; done is then true
+    ErrorKind    error_kind = ErrorKind::None;
 };
 
 } // namespace vwedjat

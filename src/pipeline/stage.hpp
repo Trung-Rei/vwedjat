@@ -62,7 +62,7 @@ private:
 
     // output of a request: to the next stage, or to the Coordinator when terminal
     void route(const std::string & request_id, const StagePayload & data, bool done);
-    void fail(const std::string & request_id, const std::string & error);
+    void fail(const std::string & request_id, const std::string & error, ErrorKind kind);
 
     struct Waiting { // no free slot yet
         StagePayload data;

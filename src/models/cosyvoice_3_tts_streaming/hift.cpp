@@ -12,7 +12,7 @@ std::vector<float> HiFT::forward(int slot, const std::vector<float> & mel) {
     (void) slot;
     (void) mel;
     // TODO: F0 predictor, source module, upsampling convs; keep the causal tail per slot
-    throw std::logic_error("cosyvoice-3-tts-streaming: HiFT::forward not implemented");
+    throw NotImplemented("cosyvoice-3-tts-streaming: HiFT::forward not implemented");
 }
 
 void HiFT::reset_slot(int slot) {

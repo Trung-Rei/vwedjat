@@ -75,7 +75,8 @@ private:
     void count_end(const RequestInfo & info, RequestState state); // with the final state set
 
     // with mu_ held: end the request, abort it in every stage
-    void end(RequestInfo & info, const std::string & request_id, RequestState state, const std::string & error);
+    void end(RequestInfo & info, const std::string & request_id, RequestState state, const std::string & error,
+             ErrorKind kind);
 
     double                                              sample_rate_;
     Metrics                                             metrics_;

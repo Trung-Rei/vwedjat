@@ -1,7 +1,7 @@
 #pragma once
 
 // Request and response schemas of the OpenAI-compatible API (sglang_omni/serve/protocol.py).
-// Parsing validates the request; errors throw ProtocolError, answered with HTTP 400.
+// Parsing validates the request; errors throw ProtocolError, answered with its status.
 
 #include <vwedjat/model.hpp>
 
@@ -12,8 +12,26 @@
 
 namespace vwedjat::serve {
 
+// An error answered to the client, with OpenAI's error object (error_object()). `code`
+// says what went wrong to a program, `param` which field when one is at fault.
+//   400 invalid_request   a field is missing or invalid
+//   400 invalid_audio     not a WAV file, a format or sample rate the model does not take
+//   400 audio_too_long    past the model's limit
+//   404 model_not_found   no loaded model serves this endpoint
+//   404 not_found         no such route
+//   501 not_implemented   the model's code for it is not written yet
+//   500 internal_error    the model failed; the server log has the details
+//   503 server_busy       the model's running and queued requests are full (Retry-After)
+//   503 request_aborted   the server stopped the request (shutting down)
+// and on /v1/realtime, sent as error events: invalid_event, unsupported_event.
 struct ProtocolError : std::runtime_error {
-    using std::runtime_error::runtime_error;
+    explicit ProtocolError(const std::string & message, const char * param = nullptr,
+                           const char * code = "invalid_request", int status = 400)
+        : std::runtime_error(message), status(status), code(code), param(param ? param : "") {}
+
+    int         status;
+    std::string code;
+    std::string param; // empty: none
 };
 
 // POST /v1/audio/speech, JSON body
@@ -42,7 +60,14 @@ struct SpeechToTextForm {
 nlohmann::json model_card(const std::string & name, const Model & model);
 nlohmann::json model_info(const std::string & name, const Model & model);
 
-// {"error": {"message", "type", "code"}}
-nlohmann::json error_response(const std::string & message, int status);
+// {"message", "type", "param", "code"}: type is invalid_request_error below status 500 and
+// server_error from 500; param is null when no field is at fault
+nlohmann::json error_object(const std::string & message, int status, const std::string & code,
+                            const std::string & param = "");
+nlohmann::json error_object(const ProtocolError & e);
+// {"error": error_object(...)}, the body of an HTTP error
+nlohmann::json error_response(const std::string & message, int status, const std::string & code,
+                              const std::string & param = "");
+nlohmann::json error_response(const ProtocolError & e);
 
 } // namespace vwedjat::serve

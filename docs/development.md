@@ -65,7 +65,11 @@ Terms:
 - **Units:** what schedulers count. These are PCM samples, tokens or text bytes,
   depending on the stage.
 - **Errors:** if a model runner throws, only the requests in that batch fail. The
-  Coordinator aborts them in every stage, and the other requests keep running.
+  Coordinator aborts them in every stage, and the other requests keep running. The
+  client's last `StreamItem` carries the message and an `ErrorKind`: `NotImplemented`
+  when the runner threw `NotImplemented`, `Internal` for any other exception, `Aborted`
+  for an abort. The server answers 501, 500 and 503 for them (`serve/protocol.hpp` lists
+  every status and code it answers).
 
 ### Schedulers
 
@@ -288,8 +292,8 @@ that the file was modified.
 
 - Follow sglang-omni's names for runtime concepts.
 - C++17. Build cleanly with `-Wall -Wextra -Wpedantic`.
-- Errors: throw `std::runtime_error` for bad input and checkpoints, and `std::logic_error`
-  for code that is not implemented yet.
+- Errors: throw `std::runtime_error` for bad input and checkpoints, `NotImplemented` for
+  code that is not written yet, and `std::logic_error` for a caller that breaks a contract.
 - Every change keeps `ctest` green. Add tests next to the feature.
 - Unfinished code is a `// TODO:` that says what is missing.
 

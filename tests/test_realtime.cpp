@@ -100,9 +100,10 @@ static void expect_refused(std::vector<ServedModel> & models, const std::string 
         httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(port) + "/v1/realtime" + query);
         CHECK(ws.connect());
         const json event = next_event(ws);
-        CHECK(event["type"] == "error");
-        CHECK(event["error"]["message"] ==
-              "no model that transcribes live audio is loaded");
+        CHECK(event["type"] == "error" && event["event_id"].is_string());
+        CHECK(event["error"]["message"] == "no model that transcribes live audio is loaded");
+        CHECK(event["error"]["type"] == "invalid_request_error" && event["error"]["code"] == "model_not_found");
+        CHECK(event["error"]["param"] == "model");
     });
 }
 
@@ -119,6 +120,108 @@ static void test_no_model() {
     expect_refused(offline, "?model=whole");
     offline[0].client.reset();
     offline[0].runner->stop();
+}
+
+// A live ASR model: "a" per chunk; a sample above 0.9 makes the model fail.
+struct LiveRunner : ModelRunner {
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < batch.items.size(); ++i) {
+            for (float x : inputs[i].pcm) {
+                if (x > 0.9f) throw std::runtime_error("live: a sample out of range");
+            }
+            StagePayload text;
+            text.text = "a";
+            out.push_back({batch.items[i].id, text, false});
+        }
+        return out;
+    }
+};
+
+struct LiveAsrSessionScheduler : SessionScheduler {
+    using SessionScheduler::SessionScheduler;
+    const char * name() const override { return "live_asr_session_scheduler"; }
+};
+
+struct LiveAsr : Model {
+    const char * arch() const override { return "live-asr"; }
+    Task         task() const override { return Task::ASR; }
+    uint32_t     sample_rate() const override { return 16000; }
+    std::string  describe() const override { return ""; }
+    ModelCapabilities capabilities() const override { return {true, true, false}; }
+    PipelineConfig pipeline_config() const override { return {{{"asr", SchedulerKind::Session, SchedulerParams{}, ""}}}; }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<LiveAsrSessionScheduler>(stage.params);
+    }
+    std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
+        return std::make_unique<LiveRunner>();
+    }
+};
+
+static std::string append_event(float value) {
+    return json{{"type", "input_audio_buffer.append"}, {"audio", base64(encode_pcm16(std::vector<float>(1600, value)))}}.dump();
+}
+
+// A bad event is answered with an error that names it, and the session goes on; a session
+// update is answered with the session as it is; the model failing ends the session.
+static void test_events() {
+    std::vector<ServedModel> models(1);
+    models[0].name   = "live";
+    models[0].model  = std::make_unique<LiveAsr>();
+    models[0].runner = std::make_unique<PipelineRunner>(*models[0].model);
+    models[0].runner->start();
+    models[0].client = std::make_unique<Client>(*models[0].runner);
+    with_server(models, [](int port) {
+        const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/v1/realtime";
+        {
+            httplib::ws::WebSocketClient ws(url);
+            CHECK(ws.connect());
+            json event = next_event(ws);
+            CHECK(event["type"] == "transcription_session.created");
+            const std::string created_id = event["event_id"];
+
+            CHECK(ws.send(json{{"type", "transcription_session.update"}, {"event_id", "c1"},
+                               {"session", {{"input_audio_transcription", {{"language", "vi"}}}}}}.dump()));
+            event = next_event(ws);
+            CHECK(event["type"] == "transcription_session.updated" && event["event_id"] != created_id);
+            CHECK(event["session"]["model"] == "live" && !event["session"].contains("input_audio_transcription"));
+
+            auto expect_error = [&](const std::string & sent, const char * code, const json & param, const char * id) {
+                CHECK(ws.send(sent));
+                const json e = next_event(ws);
+                CHECK(e["type"] == "error" && e["error"]["type"] == "invalid_request_error");
+                CHECK(e["error"]["code"] == code && e["error"]["param"] == param);
+                CHECK(id ? e["error"]["event_id"] == id : !e["error"].contains("event_id"));
+            };
+            expect_error("not json", "invalid_event", nullptr, nullptr);
+            expect_error(json{{"type", "nope"}, {"event_id", "c2"}}.dump(), "unsupported_event", "type", "c2");
+            expect_error(json{{"type", "input_audio_buffer.append"}, {"event_id", "c3"}}.dump(), "invalid_event", "audio", "c3");
+            expect_error(json{{"type", "input_audio_buffer.append"}, {"audio", "@@"}}.dump(), "invalid_audio", "audio", nullptr);
+
+            // still a working session
+            CHECK(ws.send(append_event(0.1f)));
+            CHECK(ws.send(json{{"type", "input_audio_buffer.commit"}}.dump()));
+            for (;;) {
+                event = next_event(ws);
+                if (event["type"] == "conversation.item.input_audio_transcription.completed") break;
+                CHECK(event["type"] == "conversation.item.input_audio_transcription.delta");
+            }
+            CHECK(event["transcript"] == "a");
+        }
+        {
+            httplib::ws::WebSocketClient ws(url);
+            CHECK(ws.connect());
+            CHECK(next_event(ws)["type"] == "transcription_session.created");
+            CHECK(ws.send(append_event(0.95f)));
+            const json e = next_event(ws);
+            CHECK(e["type"] == "error" && e["error"]["type"] == "server_error" && e["error"]["code"] == "internal_error");
+            CHECK(e["error"]["message"].get<std::string>().find("out of range") == std::string::npos); // in the server log
+            std::string msg;
+            CHECK(ws.read(msg) == httplib::ws::Fail); // the server closed the session
+        }
+    });
+    models[0].client.reset();
+    models[0].runner->stop();
 }
 
 static void test_nemotron(const char * model_path, const char * wav_path) {
@@ -182,6 +285,7 @@ static void test_nemotron(const char * model_path, const char * wav_path) {
 
 int main() {
     test_no_model();
+    test_events();
     const char * model = std::getenv("VWEDJAT_TEST_NEMOTRON");
     const char * wav   = std::getenv("VWEDJAT_TEST_NEMOTRON_WAV");
     if (model && wav) {

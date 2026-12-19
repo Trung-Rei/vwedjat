@@ -20,7 +20,7 @@ CreateSpeechRequest CreateSpeechRequest::from_json(const std::string & body) {
     CreateSpeechRequest req;
     auto str = [&](const char * key, std::string & out) {
         if (j.contains(key) && !j[key].is_null()) {
-            if (!j[key].is_string()) throw ProtocolError(std::string("'") + key + "' must be a string");
+            if (!j[key].is_string()) throw ProtocolError(std::string("'") + key + "' must be a string", key);
             out = j[key].get<std::string>();
         }
     };
@@ -29,25 +29,25 @@ CreateSpeechRequest CreateSpeechRequest::from_json(const std::string & body) {
     str("voice", req.voice);
     str("response_format", req.response_format);
     if (j.contains("stream") && !j["stream"].is_null()) {
-        if (!j["stream"].is_boolean()) throw ProtocolError("'stream' must be a boolean");
+        if (!j["stream"].is_boolean()) throw ProtocolError("'stream' must be a boolean", "stream");
         req.stream = j["stream"].get<bool>();
     }
 
     if (req.input.empty()) {
-        throw ProtocolError("'input' is required");
+        throw ProtocolError("'input' is required", "input");
     }
     if (req.response_format != "wav" && req.response_format != "pcm") {
-        throw ProtocolError("response_format must be wav or pcm"); // TODO: mp3, opus, flac
+        throw ProtocolError("response_format must be wav or pcm", "response_format"); // TODO: mp3, opus, flac
     }
     return req;
 }
 
 void SpeechToTextForm::validate() const {
     if (file.empty()) {
-        throw ProtocolError("'file' is required (multipart/form-data)");
+        throw ProtocolError("'file' is required (multipart/form-data)", "file");
     }
     if (response_format != "json" && response_format != "text") {
-        throw ProtocolError("response_format must be json or text"); // TODO: verbose_json, srt, vtt
+        throw ProtocolError("response_format must be json or text", "response_format"); // TODO: verbose_json, srt, vtt
     }
 }
 
@@ -66,9 +66,23 @@ json model_info(const std::string & name, const Model & model) {
             {"capabilities", to_strings(model.capabilities())}, {"details", model.describe()}, {"stages", stages}};
 }
 
-json error_response(const std::string & message, int status) {
-    const char * type = status < 500 ? "invalid_request_error" : "server_error";
-    return {{"error", {{"message", message}, {"type", type}, {"code", nullptr}}}};
+json error_object(const std::string & message, int status, const std::string & code, const std::string & param) {
+    return {{"message", message},
+            {"type", status < 500 ? "invalid_request_error" : "server_error"},
+            {"param", param.empty() ? json(nullptr) : json(param)},
+            {"code", code}};
+}
+
+json error_object(const ProtocolError & e) {
+    return error_object(e.what(), e.status, e.code, e.param);
+}
+
+json error_response(const std::string & message, int status, const std::string & code, const std::string & param) {
+    return {{"error", error_object(message, status, code, param)}};
+}
+
+json error_response(const ProtocolError & e) {
+    return {{"error", error_object(e)}};
 }
 
 } // namespace vwedjat::serve
