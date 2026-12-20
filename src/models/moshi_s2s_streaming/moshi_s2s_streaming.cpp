@@ -5,7 +5,7 @@
 //
 // Moshi, full-duplex speech-to-speech (kyutai/moshiko-pytorch-bf16, moshika-*): the
 // user's audio goes in as it is spoken, the assistant's audio and text come out at the
-// same 12.5 Hz frame rate. Greedy decoding.
+// same 12.5 Hz frame rate. Tokens are sampled as Moshi's LMGen does (Sampling).
 //
 // Pipeline:
 //   mimi_encoder [session]  PCM 24 kHz, 1920 samples per frame -> 8 user codes
@@ -28,6 +28,7 @@
 #include "core/model_loader.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <memory>
 #include <stdexcept>
 
@@ -121,6 +122,10 @@ const Key kTokens        {"tokenizer.ggml.tokens",         nullptr};
 
 // Each slot of the lm stage holds Params::kv_bytes() of K/V (3000 MiB for Moshi 7B).
 constexpr int kMaxSlots = 2;
+
+// Every stream starts its draws from this seed: the same input gives the same output.
+// TODO: a seed per request, once request params reach the stages.
+constexpr uint64_t kSeed = 299792458;
 
 bool matches(const ModelLoader & ml) {
     return ml.format() == Format::GGUF && ml.get_str(kArch, "") == "moshi";
@@ -227,7 +232,8 @@ private:
 class LmModelRunner : public ModelRunner {
 public:
     LmModelRunner(const Shared & s, int max_slots)
-        : aligners_(size_t(max_slots), FrameAligner(int(s.p.dep_q), int32_t(s.p.text_card), int32_t(s.p.card))) {
+        : aligners_(size_t(max_slots), FrameAligner(int(s.p.dep_q), int32_t(s.p.text_card), int32_t(s.p.card))),
+          rngs_(size_t(max_slots)) {
         if (!s.device) return;
         gr_ = std::make_unique<GraphRunner>(s.device);
         lm_ = std::make_unique<Lm>(s, *gr_, max_slots);
@@ -240,14 +246,18 @@ public:
             const BatchItem & item = batch.items[i];
             FrameAligner & aligner = aligners_.at(size_t(item.slot));
             // The K/V needs no reset: a step reads only the positions this stream wrote.
-            if (item.pos == 0) aligner.reset();
+            std::mt19937_64 & rng = rngs_.at(size_t(item.slot));
+            if (item.pos == 0) {
+                aligner.reset();
+                rng.seed(kSeed);
+            }
             if (item.phase == Phase::Decode) {
                 out.push_back({item.id, {}, true});
                 continue;
             }
             const std::vector<int32_t> & tokens = aligner.input(inputs[i].tokens);
             StagePayload frame;
-            frame.tokens = aligner.commit(lm_->step(item.slot, aligner.position(), tokens));
+            frame.tokens = aligner.commit(lm_->step(item.slot, aligner.position(), tokens, rng));
             out.push_back({item.id, std::move(frame), false});
         }
         return out;
@@ -255,6 +265,7 @@ public:
 
 private:
     std::vector<FrameAligner>    aligners_;
+    std::vector<std::mt19937_64> rngs_;
     std::unique_ptr<GraphRunner> gr_;
     std::unique_ptr<Lm>          lm_;
 };
@@ -328,7 +339,8 @@ public:
                           std::to_string(p.dep_dim) + ", " + std::to_string(p.dep_q) + " codebooks; text vocab " +
                           std::to_string(p.text_card) + "; Mimi " + std::to_string(MimiParams::n_q) + " x " +
                           std::to_string(MimiParams::card) + " codes at 12.5 Hz; K/V " + std::to_string(p.kv_bytes() >> 20) +
-                          " MiB per slot, " + std::to_string(kMaxSlots) + " slots; " + std::to_string(n_tensors_) + " tensors";
+                          " MiB per slot, " + std::to_string(kMaxSlots) + " slots; " + std::to_string(n_tensors_) + " tensors; " +
+                          sampling();
         if (weights_) {
             out += "; weights: " + std::to_string(weights_->count()) + " tensors, " +
                    std::to_string(weights_->bytes() >> 20) + " MiB on " + ggml_backend_dev_name(weights_->device());
@@ -361,13 +373,31 @@ public:
         throw std::invalid_argument("moshi-s2s-streaming has no stage " + stage.name);
     }
 
+    void set_sampling(const Sampling & sampling) { s_.sampling = sampling; }
+
 private:
+    std::string sampling() const {
+        const Sampling & sm = s_.sampling;
+        if (sm.greedy) return "greedy";
+        char out[128];
+        std::snprintf(out, sizeof(out), "sampling: text temperature %g top-k %d, audio temperature %g top-k %d",
+                      double(sm.temp_text), sm.top_k_text, double(sm.temp_audio), sm.top_k_audio);
+        return out;
+    }
+
     Shared                   s_;
     std::unique_ptr<Weights> weights_;
     size_t                   n_tensors_;
 };
 
 } // namespace
+
+void set_sampling(Model & model, const Sampling & sampling) {
+    auto * moshi = dynamic_cast<Moshi *>(&model);
+    if (!moshi) throw std::invalid_argument(std::string("set_sampling: ") + model.arch() + " is not moshi-s2s-streaming");
+    moshi->set_sampling(sampling);
+}
+
 } // namespace moshi_s2s_streaming
 
 std::unique_ptr<Model> load_moshi_s2s_streaming(ModelLoader & ml, ggml_backend_dev_t device) {

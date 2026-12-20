@@ -1,6 +1,6 @@
 // Moshi (moshi-s2s-streaming). Without a checkpoint: the delays between the LM's token
-// streams and the text of its tokens. With one, each stage and the whole pipeline
-// against moshi-ggml run on the same weights and audio:
+// streams, the text of its tokens and how a token is picked. With one, each stage and
+// the whole pipeline, greedy, against moshi-ggml run on the same weights and audio:
 //
 //   VWEDJAT_TEST_MOSHI=<GGUF from tools/convert/moshi_to_gguf.py>
 //   VWEDJAT_TEST_MOSHI_REF=<folder>, made with moshi-ggml from GGUFs of the same weights
@@ -29,6 +29,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,7 @@
 
 using namespace vwedjat;
 using moshi_s2s_streaming::FrameAligner;
+using moshi_s2s_streaming::pick_token;
 using moshi_s2s_streaming::Vocab;
 
 #define CHECK(cond)                                                        \
@@ -129,6 +131,58 @@ static void test_vocab() {
         try { v.piece(bad); } catch (const std::runtime_error &) { threw = true; }
         CHECK(threw);
     }
+}
+
+static void test_pick_token() {
+    const std::vector<float> l{0.0f, 5.0f, 4.0f, 5.0f, -1.0f};
+    const int n = int(l.size());
+    std::mt19937_64 rng(1);
+    // greedy: the first maximum
+    CHECK(pick_token(l.data(), n, 0.8f, 3, nullptr) == 1);
+    CHECK(pick_token(l.data(), n, 0.0f, 3, &rng) == 1);
+    CHECK(pick_token(l.data(), n, 0.8f, 1, &rng) == 1);
+
+    // top-k 3 keeps ids 1, 3 (5.0) and 2 (4.0), with weights e^(l / temp)
+    const auto freq = [&](float temp, int top_k) {
+        std::vector<int> count(size_t(n), 0);
+        const int draws = 40000;
+        for (int i = 0; i < draws; ++i) ++count[size_t(pick_token(l.data(), n, temp, top_k, &rng))];
+        std::vector<double> f;
+        for (int c : count) f.push_back(double(c) / draws);
+        return f;
+    };
+    const auto near = [](double a, double b) { return std::fabs(a - b) < 0.01; };
+    std::vector<double> f = freq(1.0f, 3);
+    const double e = std::exp(-1.0); // weight of 4.0 against 5.0
+    CHECK(f[0] == 0 && f[4] == 0);
+    CHECK(near(f[1], 1 / (2 + e)) && near(f[3], 1 / (2 + e)) && near(f[2], e / (2 + e)));
+    f = freq(0.5f, 3); // a lower temperature sharpens: 4.0 against 5.0 weighs e^-2
+    CHECK(near(f[2], std::exp(-2.0) / (2 + std::exp(-2.0))));
+    f = freq(1.0f, 100); // top_k above n: every id
+    CHECK(f[0] > 0 && f[4] > 0);
+
+    // the same seed, the same draws
+    std::mt19937_64 a(7), b(7);
+    for (int i = 0; i < 100; ++i) CHECK(pick_token(l.data(), n, 1.0f, 5, &a) == pick_token(l.data(), n, 1.0f, 5, &b));
+
+    bool threw = false;
+    try { pick_token(l.data(), 0, 1.0f, 5, &rng); } catch (const std::logic_error &) { threw = true; }
+    CHECK(threw);
+}
+
+// set_sampling refuses a model that is not Moshi
+static void test_set_sampling() {
+    struct Other : Model {
+        const char *   arch() const override { return "other"; }
+        Task           task() const override { return Task::ASR; }
+        uint32_t       sample_rate() const override { return 16000; }
+        std::string    describe() const override { return {}; }
+        PipelineConfig pipeline_config() const override { return {}; }
+        std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override { return nullptr; }
+    } other;
+    bool threw = false;
+    try { moshi_s2s_streaming::set_sampling(other, {}); } catch (const std::invalid_argument &) { threw = true; }
+    CHECK(threw);
 }
 
 //
@@ -254,6 +308,9 @@ static void test_checkpoint(const std::string & path, const std::string & ref) {
     if (dev_name) opts.device = dev_name;
     const bool on_cpu = ggml_backend_dev_type(find_device(dev_name ? dev_name : "")) == GGML_BACKEND_DEVICE_TYPE_CPU;
     const auto model = load_model(path, opts);
+    moshi_s2s_streaming::Sampling greedy;
+    greedy.greedy = true; // as moshi-ggml decodes
+    moshi_s2s_streaming::set_sampling(*model, greedy);
     CHECK(std::string(model->arch()) == "moshi-s2s-streaming");
     std::printf("%s\n", model->describe().c_str());
 
@@ -355,6 +412,8 @@ static void test_checkpoint(const std::string & path, const std::string & ref) {
 int main() {
     test_frame_aligner();
     test_vocab();
+    test_pick_token();
+    test_set_sampling();
 
     const char * path = std::getenv("VWEDJAT_TEST_MOSHI");
     const char * ref  = std::getenv("VWEDJAT_TEST_MOSHI_REF");

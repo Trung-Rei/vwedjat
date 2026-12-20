@@ -96,7 +96,10 @@ The stage names are the same as in sglang-omni's `nemotron3_5_asr` and `fun_cosy
 Moshi is full duplex: each 80 ms frame of the user's audio gives, one frame later, 80 ms of
 the assistant's audio and its text. The `lm` stage feeds its own output of a frame back
 into the next step (`FrameAligner`), so the Temporal Transformer and the DepFormer stay in
-one stage, as two graphs; stages cannot feed back into an earlier stage yet.
+one stage; stages cannot feed back into an earlier stage yet. Tokens are sampled on the host
+as Moshi's `LMGen` does (text: temperature 0.7, top-k 25; audio: 0.8, top-k 250; `Sampling`,
+`pick_token`), so the DepFormer runs one graph per codebook. Each stream draws from the same
+seed. The checkpoint test makes it greedy (`set_sampling`) to compare with moshi-ggml.
 
 Served, Moshi is a live conversation on `/v1/realtime` (`serve/openai_api.cpp`, `converse`):
 the connection is one session, and every output frame goes out as it comes. A conversation
