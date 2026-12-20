@@ -206,16 +206,16 @@ struct KvCache {
     static KvCache create(ggml_context * ctx, int layers, int64_t dim, int heads, int capacity, int slots);
 };
 
-// One query against the cache of `layer` in `slot`, after storing its key and value.
-// qkv is [3 dim]; rope_pos is an I32 [1] position, or nullptr for no RoPE; mask, when
-// given, is added to the scores ([capacity]). Returns [dim].
-ggml_tensor * attention(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * qkv, const KvCache & cache,
-                        size_t layer, int slot, int64_t offset, ggml_tensor * rope_pos, ggml_tensor * mask);
+// Batch columns can change order between graphs. Only slot indexes persistent state.
+struct Row {
+    int slot;
+    int64_t position;
+};
 
 // Collects the host data of a graph's inputs, set once the graph is allocated.
 class GraphInputs {
 public:
-    ggml_tensor * i32(ggml_context * ctx, int32_t value);
+    ggml_tensor * i32(ggml_context * ctx, std::vector<int32_t> values);
     ggml_tensor * f32(ggml_context * ctx, std::vector<float> values);
     void          upload();
 
@@ -224,18 +224,42 @@ private:
     std::vector<std::pair<ggml_tensor *, std::vector<float>>>   f32_;
 };
 
+// Cache addressing and padding are shared by all layers of one step.
+struct AttentionBatch {
+    int64_t length = 0;
+    int first_slot = 0;
+    ggml_tensor * writes = nullptr;
+    ggml_tensor * reads = nullptr;
+    ggml_tensor * mask = nullptr;
+    ggml_tensor * rope_pos = nullptr;
+
+    AttentionBatch(ggml_context * ctx, GraphInputs & in, const KvCache & cache, const std::vector<Row> & rows,
+                   bool rope, bool first_of_pair = false);
+};
+
+ggml_tensor * attention(ggml_context * ctx, ggml_tensor * qkv, const KvCache & cache,
+                        size_t layer, const AttentionBatch & batch);
+
 // The Temporal Transformer and the DepFormer, with the K/V of every slot on the device.
 class Lm {
 public:
     Lm(const Shared & s, GraphRunner & gr, int max_slots);
+
+    struct Input {
+        Row row;
+        std::vector<int32_t> tokens;
+        std::mt19937_64 * rng;
+    };
+    // One graph covers the Temporal step and all codebooks for every row.
+    std::vector<std::vector<int32_t>> step_batch(const std::vector<Input> & batch);
 
     // One step of `slot` at `position`: the n_inputs() tokens -> G (text + dep_q codes),
     // drawn with `rng` unless the sampling is greedy.
     std::vector<int32_t> step(int slot, int64_t position, const std::vector<int32_t> & tokens, std::mt19937_64 & rng);
 
 private:
-    ggml_tensor * transformer(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * x, const std::vector<LayerWeights> & layers,
-                              const KvCache & cache, int slot, int64_t offset, ggml_tensor * rope_pos) const;
+    ggml_tensor * transformer(ggml_context * ctx, ggml_tensor * x, const std::vector<LayerWeights> & layers,
+                              const KvCache & cache, const AttentionBatch & batch) const;
 
     const Shared & s_;
     const Sampling sampling_; // as it was when the runner was made
@@ -243,7 +267,7 @@ private:
     int            max_slots_;
     StateBuffer    state_;
     KvCache        main_;  // per slot
-    KvCache        depth_; // one slot: restarts at position 0 every frame
+    KvCache        depth_; // per batch row: restarts at position 0 every frame
 };
 
 // One direction of Mimi, with the attention cache and the conv histories of every slot.
@@ -254,13 +278,13 @@ public:
     MimiCodec(const Shared & s, GraphRunner & gr, Side side, int max_slots);
 
     void reset_slot(int slot);
-    // Encoder: frame_samples samples -> n_q codes
-    std::vector<int32_t> encode(int slot, const float * pcm);
-    // Decoder: n_q codes -> frame_samples samples
-    void decode(int slot, const std::vector<int32_t> & codes, float * pcm);
+    // Contiguous frames in slot-list order, frame_samples samples -> n_q codes each.
+    std::vector<int32_t> encode(const std::vector<int> & slots, const float * pcm);
+    // Contiguous frames in slot-list order, n_q codes -> frame_samples samples each.
+    void decode(const std::vector<int> & slots, const std::vector<int32_t> & codes, float * pcm);
 
 private:
-    // graph building, for one slot (or, while declaring, for none)
+    // graph building, for a batch (or, while declaring, for none)
     ggml_tensor * w(const std::string & name) const { return s_.mimi.get(name); }
     ggml_tensor * memory(const std::string & key, int64_t channels, int64_t length);
     ggml_tensor * conv(ggml_tensor * x, const std::string & name, int stride = 1);
@@ -269,7 +293,8 @@ private:
     ggml_tensor * transform(ggml_tensor * x);
     ggml_tensor * build_encode();                                   // -> the PCM input; codes_ gets the codes
     ggml_tensor * build_decode(const std::vector<int32_t> & codes); // -> the PCM output
-    void          begin(int slot);
+    void          begin(const std::vector<int> & slots);
+    void          save(const std::string & key, ggml_tensor * x, int64_t start);
 
     struct History {
         int64_t       channels = 0, length = 0;
@@ -289,8 +314,8 @@ private:
     bool                       declaring_ = false; // only collect the histories' shapes
     ggml_context *             ctx_       = nullptr;
     ggml_cgraph *              gf_        = nullptr;
-    int                        slot_      = 0;
-    int64_t                    pos0_      = 0; // the slot's 25 Hz steps before this frame
+    std::vector<int>           slots_;
+    int64_t                    batch_ = 1;
     GraphInputs                inputs_;
     std::vector<ggml_tensor *> codes_;
 };

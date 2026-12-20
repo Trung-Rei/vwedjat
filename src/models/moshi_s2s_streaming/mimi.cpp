@@ -8,7 +8,7 @@
 // and split residual vector quantization (one semantic codebook, seven acoustic
 // ones); the decoder runs the same in reverse.
 //
-// Tensors are [channels, time]: each column is one sample. A causal conv keeps the
+// Tensors are [channels, time, batch]. A causal conv keeps the
 // last kernel - stride columns of its input for the next frame and runs as one matrix
 // product over overlapping windows, which is why the converter stores conv weights as
 // [kernel * in, out]. A transposed conv (kernel = 2 stride) is a matrix product whose
@@ -20,7 +20,6 @@
 
 #include "core/graph.hpp"
 
-#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -118,7 +117,7 @@ MimiCodec::MimiCodec(const Shared & s, GraphRunner & gr, Side side, int max_slot
 
     // Build the graph once without running it, to learn which conv histories it keeps.
     declaring_ = true;
-    begin(0);
+    begin({0});
     if (side_ == Side::Encoder) {
         build_encode();
     } else {
@@ -132,6 +131,7 @@ MimiCodec::MimiCodec(const Shared & s, GraphRunner & gr, Side side, int max_slot
 }
 
 void MimiCodec::reset_slot(int slot) {
+    if (slot < 0 || slot >= max_slots_) throw std::logic_error("invalid Mimi slot " + std::to_string(slot));
     for (const auto & [name, h] : history_) {
         ggml_backend_tensor_memset(h.t, 0, size_t(slot) * h.t->nb[2], h.t->nb[2]);
     }
@@ -141,13 +141,17 @@ void MimiCodec::reset_slot(int slot) {
     pos_[size_t(slot)] = 0;
 }
 
-void MimiCodec::begin(int slot) {
-    if (slot < 0 || slot >= max_slots_) {
-        throw std::logic_error("moshi-s2s-streaming: slot " + std::to_string(slot) + " outside Mimi's " +
-                               std::to_string(max_slots_) + " slots");
+void MimiCodec::begin(const std::vector<int> & slots) {
+    std::vector<bool> used(max_slots_, false);
+    if (slots.empty()) throw std::logic_error("empty Mimi batch");
+    for (int slot : slots) {
+        if (slot < 0 || slot >= max_slots_ || used[slot]) {
+            throw std::logic_error("invalid or duplicate Mimi slot " + std::to_string(slot));
+        }
+        used[slot] = true;
     }
-    slot_   = slot;
-    pos0_   = declaring_ ? 0 : pos_[size_t(slot)];
+    slots_ = slots;
+    batch_ = int64_t(slots.size());
     ctx_    = gr_.begin();
     gf_     = ggml_new_graph_custom(ctx_, GraphRunner::kMaxNodes, false);
     inputs_ = GraphInputs{};
@@ -166,7 +170,22 @@ ggml_tensor * MimiCodec::memory(const std::string & key, int64_t channels, int64
         throw std::logic_error("moshi-s2s-streaming: Mimi history " + key + " differs from the one declared");
     }
     ggml_tensor * t = it->second.t;
-    return ggml_view_2d(ctx_, t, channels, length, t->nb[1], size_t(slot_) * t->nb[2]);
+    ggml_tensor * past = nullptr;
+    for (int slot : slots_) {
+        auto * row = ggml_view_2d(ctx_, t, channels, length, t->nb[1], size_t(slot) * t->nb[2]);
+        past = past ? ggml_concat(ctx_, past, row, 2) : row;
+    }
+    return past;
+}
+
+void MimiCodec::save(const std::string & key, ggml_tensor * x, int64_t start) {
+    if (declaring_) return;
+    auto * store = history_.at(key).t;
+    for (size_t b = 0; b < slots_.size(); ++b) {
+        auto * tail = ggml_view_1d(ctx_, x, store->ne[0] * store->ne[1], b * x->nb[2] + size_t(start) * x->nb[1]);
+        auto * dst = ggml_view_1d(ctx_, store, tail->ne[0], size_t(slots_[b]) * store->nb[2]);
+        ggml_build_forward_expand(gf_, ggml_cpy(ctx_, tail, dst));
+    }
 }
 
 ggml_tensor * MimiCodec::conv(ggml_tensor * x, const std::string & name, int stride) {
@@ -178,13 +197,27 @@ ggml_tensor * MimiCodec::conv(ggml_tensor * x, const std::string & name, int str
         ggml_tensor * prefix = past;
         // Mimi pads the first frame of the downsampling conv by repeating its first
         // sample; the SEANet convs pad with zeros.
-        if (name == "downsample" && pos0_ == 0) prefix = ggml_repeat(ctx_, ggml_view_1d(ctx_, x, channels, 0), past);
+        if (name == "downsample") {
+            prefix = nullptr;
+            for (size_t b = 0; b < slots_.size(); ++b) {
+                auto * row = ggml_view_2d(ctx_, past, channels, pad, past->nb[1], b * past->nb[2]);
+                if (declaring_ || pos_[slots_[b]] == 0) {
+                    row = ggml_repeat(ctx_, ggml_view_1d(ctx_, x, channels, b * x->nb[2]), row);
+                }
+                prefix = prefix ? ggml_concat(ctx_, prefix, row, 2) : row;
+            }
+        }
         x = ggml_concat(ctx_, prefix, x, 1);
-        ggml_tensor * tail = ggml_view_1d(ctx_, x, channels * pad, size_t(count * stride) * x->nb[1]);
-        ggml_build_forward_expand(gf_, ggml_cpy(ctx_, tail, past));
+        save(name, x, count * stride);
     }
-    ggml_tensor * windows = ggml_view_2d(ctx_, x, filter->ne[0], count, size_t(stride) * x->nb[1], 0);
-    ggml_tensor * y = ggml_mul_mat(ctx_, filter, ggml_cont(ctx_, windows));
+    ggml_tensor * windows = ggml_view_3d(ctx_, x, filter->ne[0], count, batch_, size_t(stride) * x->nb[1], x->nb[2], 0);
+    // Tile the time axis of narrowing decoder convolutions so CUDA uses
+    // batched GEMM even for one stream and rounds the same way for two.
+    auto * packed = ggml_cont(ctx_, windows);
+    const bool tile = side_ == Side::Decoder && filter->ne[1] < channels && count % 2 == 0;
+    if (tile) packed = ggml_reshape_3d(ctx_, packed, filter->ne[0], count / 2, 2 * batch_);
+    auto * y = ggml_mul_mat(ctx_, filter, packed);
+    if (tile) y = ggml_reshape_3d(ctx_, y, filter->ne[1], count, batch_);
     return name == "downsample" ? y : ggml_add(ctx_, y, w(name + ".bias"));
 }
 
@@ -192,13 +225,12 @@ ggml_tensor * MimiCodec::conv(ggml_tensor * x, const std::string & name, int str
 ggml_tensor * MimiCodec::overlap(ggml_tensor * x, const std::string & name, int stride, int64_t channels) {
     const int64_t block = channels * stride, count = x->ne[1];
     ggml_tensor * past    = memory(name, block, 1);
-    ggml_tensor * first   = ggml_cont(ctx_, ggml_view_2d(ctx_, x, block, count, x->nb[1], 0));
-    ggml_tensor * second  = ggml_cont(ctx_, ggml_view_2d(ctx_, x, block, count, x->nb[1], size_t(block) * sizeof(float)));
+    ggml_tensor * first   = ggml_cont(ctx_, ggml_view_3d(ctx_, x, block, count, batch_, x->nb[1], x->nb[2], 0));
+    ggml_tensor * second  = ggml_cont(ctx_, ggml_view_3d(ctx_, x, block, count, batch_, x->nb[1], x->nb[2], size_t(block) * sizeof(float)));
     ggml_tensor * shifted = ggml_concat(ctx_, past, second, 1);
-    ggml_tensor * sum     = ggml_add(ctx_, first, ggml_view_2d(ctx_, shifted, block, count, shifted->nb[1], 0));
-    ggml_tensor * tail    = ggml_view_1d(ctx_, shifted, block, size_t(count) * shifted->nb[1]);
-    ggml_build_forward_expand(gf_, ggml_cpy(ctx_, tail, past));
-    ggml_tensor * y = ggml_reshape_2d(ctx_, sum, channels, count * stride);
+    ggml_tensor * sum     = ggml_add(ctx_, first, ggml_view_3d(ctx_, shifted, block, count, batch_, shifted->nb[1], shifted->nb[2], 0));
+    save(name, shifted, count);
+    ggml_tensor * y = ggml_reshape_3d(ctx_, sum, channels, count * stride, batch_);
     return name == "upsample" ? y : ggml_add(ctx_, y, w(name + ".bias"));
 }
 
@@ -213,30 +245,24 @@ ggml_tensor * MimiCodec::transform(ggml_tensor * x) {
     const char * base   = side_ == Side::Encoder ? "encoder.tr." : "decoder.tr.";
     ggml_tensor * result = nullptr;
     for (int t = 0; t < 2; ++t) {
-        const int64_t pos = pos0_ + t;
-        ggml_tensor * h     = ggml_view_1d(ctx_, x, M::dim, size_t(t) * x->nb[1]);
-        ggml_tensor * index = inputs_.i32(ctx_, int32_t(pos));
-        // Mimi stores both keys of the pair before either query. Once the ring wraps, the
-        // first query must not see the slot the second key would have overwritten.
-        ggml_tensor * mask = nullptr;
-        if (t == 0 && pos >= M::context) {
-            std::vector<float> m(size_t(M::context), 0.0f);
-            m[size_t((pos + 1) % M::context)] = -std::numeric_limits<float>::infinity();
-            mask = inputs_.f32(ctx_, std::move(m));
-        }
+        std::vector<Row> rows;
+        for (int slot : slots_) rows.push_back({slot, declaring_ ? t : pos_[slot] + t});
+        AttentionBatch batch(ctx_, inputs_, kv_, rows, /*rope=*/true, /*first_of_pair=*/t == 0);
+        auto * h = ggml_cont(ctx_, ggml_view_2d(ctx_, x, M::dim, batch_, x->nb[2], size_t(t) * x->nb[1]));
         for (int i = 0; i < M::n_layers; ++i) {
             const std::string p = at(base, i) + ".";
             auto norm = [&](const std::string & n) {
                 return ggml_add(ctx_, ggml_mul(ctx_, ggml_norm(ctx_, h, kNormEps), w(p + n + ".weight")), w(p + n + ".bias"));
             };
             ggml_tensor * qkv = ggml_mul_mat(ctx_, w(p + "qkv"), norm("norm1"));
-            ggml_tensor * a   = attention(ctx_, gf_, qkv, kv_, size_t(i), slot_, pos, index, mask);
+            ggml_tensor * a   = attention(ctx_, qkv, kv_, size_t(i), batch);
             h = ggml_add(ctx_, h, ggml_mul(ctx_, ggml_mul_mat(ctx_, w(p + "out"), a), w(p + "layer_scale_1.scale")));
             ggml_tensor * ff = ggml_mul_mat(ctx_, w(p + "linear1.weight"), norm("norm2"));
             ff = ggml_mul_mat(ctx_, w(p + "linear2.weight"), ggml_gelu_erf(ctx_, ff));
             h = ggml_add(ctx_, h, ggml_mul(ctx_, ff, w(p + "layer_scale_2.scale")));
         }
         ggml_build_forward_expand(gf_, h); // step 0 before step 1 writes the cache
+        h = ggml_reshape_3d(ctx_, h, M::dim, 1, batch_);
         result = result ? ggml_concat(ctx_, result, h, 1) : h;
     }
     return result;
@@ -244,7 +270,7 @@ ggml_tensor * MimiCodec::transform(ggml_tensor * x) {
 
 ggml_tensor * MimiCodec::build_encode() {
     using M = MimiParams;
-    ggml_tensor * pcm = ggml_new_tensor_2d(ctx_, GGML_TYPE_F32, 1, M::frame_samples);
+    ggml_tensor * pcm = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, 1, M::frame_samples, batch_);
     ggml_set_input(pcm);
     ggml_tensor * x = conv(pcm, "encoder.model.0");
     int layer = 1;
@@ -254,7 +280,7 @@ ggml_tensor * MimiCodec::build_encode() {
         layer += 3;
     }
     x = conv(ggml_elu(ctx_, x), "encoder.model.14");
-    x = conv(transform(x), "downsample", 2);
+    x = ggml_reshape_2d(ctx_, conv(transform(x), "downsample", 2), M::dim, batch_);
 
     ggml_tensor * residual_vector = nullptr;
     for (int i = 0; i < M::n_q; ++i) {
@@ -276,7 +302,9 @@ ggml_tensor * MimiCodec::build_decode(const std::vector<int32_t> & codes) {
     using M = MimiParams;
     ggml_tensor * semantic = nullptr, * acoustic = nullptr;
     for (int i = 0; i < M::n_q; ++i) {
-        ggml_tensor * row = ggml_get_rows(ctx_, w(at("book.", i)), inputs_.i32(ctx_, codes[size_t(i)]));
+        std::vector<int32_t> ids;
+        for (size_t b = 0; b < slots_.size(); ++b) ids.push_back(codes[b * M::n_q + i]);
+        auto * row = ggml_get_rows(ctx_, w(at("book.", i)), inputs_.i32(ctx_, std::move(ids)));
         if (i == 0) {
             semantic = row;
         } else {
@@ -285,8 +313,9 @@ ggml_tensor * MimiCodec::build_decode(const std::vector<int32_t> & codes) {
     }
     ggml_tensor * x = ggml_add(ctx_, ggml_mul_mat(ctx_, w("first.output_proj.weight"), semantic),
                                ggml_mul_mat(ctx_, w("rest.output_proj.weight"), acoustic));
-    ggml_tensor * expanded = ggml_mul(ctx_, w("upsample.weight"), x);
-    x = overlap(ggml_reshape_2d(ctx_, expanded, 4 * M::dim, 1), "upsample", 2, M::dim);
+    auto * filter = ggml_repeat_4d(ctx_, w("upsample.weight"), M::dim, 4, batch_, 1);
+    auto * expanded = ggml_mul(ctx_, filter, ggml_reshape_3d(ctx_, x, M::dim, 1, batch_));
+    x = overlap(ggml_reshape_3d(ctx_, expanded, 4 * M::dim, 1, batch_), "upsample", 2, M::dim);
     x = conv(transform(x), "decoder.model.0");
     int layer = 2;
     for (int stride : kDecoderStrides) {
@@ -302,12 +331,12 @@ ggml_tensor * MimiCodec::build_decode(const std::vector<int32_t> & codes) {
     return x;
 }
 
-std::vector<int32_t> MimiCodec::encode(int slot, const float * pcm) {
+std::vector<int32_t> MimiCodec::encode(const std::vector<int> & slots, const float * pcm) {
     metrics::Span span("mimi_encoder");
     if (side_ != Side::Encoder) throw std::logic_error("moshi-s2s-streaming: encode() on the Mimi decoder");
     std::optional<metrics::Span> phase; // as in Lm::step
     phase.emplace("build");
-    begin(slot);
+    begin(slots);
     ggml_tensor * in = build_encode();
     phase.emplace("alloc");
     gr_.alloc(gf_);
@@ -316,22 +345,21 @@ std::vector<int32_t> MimiCodec::encode(int slot, const float * pcm) {
     ggml_backend_tensor_set(in, pcm, 0, ggml_nbytes(in));
     phase.emplace("compute");
     gr_.compute(gf_);
-    pos_[size_t(slot)] += 2;
+    for (int slot : slots) pos_[slot] += 2;
     phase.emplace("read");
-    std::vector<int32_t> codes;
-    for (ggml_tensor * t : codes_) {
-        int32_t id = 0;
-        ggml_backend_tensor_get(t, &id, 0, sizeof(id));
-        codes.push_back(id);
+    std::vector<int32_t> codes(slots.size() * MimiParams::n_q), ids(slots.size());
+    for (size_t i = 0; i < codes_.size(); ++i) {
+        ggml_backend_tensor_get(codes_[i], ids.data(), 0, ggml_nbytes(codes_[i]));
+        for (size_t b = 0; b < slots.size(); ++b) codes[b * MimiParams::n_q + i] = ids[b];
     }
     return codes;
 }
 
-void MimiCodec::decode(int slot, const std::vector<int32_t> & codes, float * pcm) {
+void MimiCodec::decode(const std::vector<int> & slots, const std::vector<int32_t> & codes, float * pcm) {
     metrics::Span span("mimi_decoder");
     using M = MimiParams;
     if (side_ != Side::Decoder) throw std::logic_error("moshi-s2s-streaming: decode() on the Mimi encoder");
-    if (codes.size() != size_t(M::n_q)) {
+    if (codes.size() != slots.size() * M::n_q) {
         throw std::runtime_error("moshi-s2s-streaming: Mimi decodes " + std::to_string(M::n_q) + " codes per frame, got " +
                                  std::to_string(codes.size()));
     }
@@ -343,7 +371,7 @@ void MimiCodec::decode(int slot, const std::vector<int32_t> & codes, float * pcm
     }
     std::optional<metrics::Span> phase; // as in Lm::step
     phase.emplace("build");
-    begin(slot);
+    begin(slots);
     ggml_tensor * out = build_decode(codes);
     phase.emplace("alloc");
     gr_.alloc(gf_);
@@ -351,9 +379,9 @@ void MimiCodec::decode(int slot, const std::vector<int32_t> & codes, float * pcm
     inputs_.upload();
     phase.emplace("compute");
     gr_.compute(gf_);
-    pos_[size_t(slot)] += 2;
+    for (int slot : slots) pos_[slot] += 2;
     phase.emplace("read");
-    ggml_backend_tensor_get(out, pcm, 0, size_t(M::frame_samples) * sizeof(float));
+    ggml_backend_tensor_get(out, pcm, 0, ggml_nbytes(out));
 }
 
 } // namespace vwedjat::moshi_s2s_streaming
