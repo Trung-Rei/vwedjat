@@ -20,6 +20,8 @@
 #include <vwedjat/vwedjat.hpp>
 
 #include "core/backend.hpp"
+#include "core/graph.hpp"
+#include "layers/sampling.hpp"
 #include "models/moshi_s2s_streaming/moshi_s2s_streaming.hpp"
 
 #include <algorithm>
@@ -130,6 +132,131 @@ static void test_vocab() {
         bool threw = false;
         try { v.piece(bad); } catch (const std::runtime_error &) { threw = true; }
         CHECK(threw);
+    }
+}
+
+// On VWEDJAT_TEST_DEVICE (default: the first GPU, else the CPU). The logits live on the
+// device, as the LM's do: a graph whose only inputs are host inputs runs on the CPU.
+static void test_sampling_graph() {
+    const char * device = std::getenv("VWEDJAT_TEST_DEVICE");
+    GraphRunner gr(find_device(device ? device : ""), 2);
+    std::printf("sampling graph on %s\n", ggml_backend_dev_name(gr.device()));
+    ggml_backend_buffer_type_t on_device = ggml_backend_dev_buffer_type(gr.device());
+    const auto sample = [&](const std::vector<float> & logits, float temp, int k, const float * draw) {
+        moshi_s2s_streaming::StateBuffer held(1);
+        auto * x = ggml_new_tensor_1d(held.ctx(), GGML_TYPE_F32, int64_t(logits.size()));
+        held.allocate(gr.device(), "the test logits");
+        ggml_backend_tensor_set(x, logits.data(), 0, ggml_nbytes(x));
+
+        auto * ctx = gr.begin();
+        auto * u = draw ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+        if (u) ggml_set_input(u);
+        auto * token = sample_token(ctx, x, u, temp, k);
+        CHECK(token->type == GGML_TYPE_I32 && ggml_is_scalar(token));
+        ggml_set_output(token);
+        auto * gf = gr.graph(token);
+        gr.alloc(gf);
+        // every op ran on the device, none fell back to the CPU
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            CHECK(node->buffer && ggml_backend_buffer_get_type(node->buffer) == on_device);
+        }
+        if (u && u->buffer) ggml_backend_tensor_set(u, draw, 0, sizeof(float));
+        gr.compute(gf);
+        int32_t id;
+        ggml_backend_tensor_get(token, &id, 0, sizeof(id));
+        return id;
+    };
+
+    const std::vector<float> logits{2, -1, 3, 1};
+    const float zero = 0, mid = 0.8f, last = std::nextafter(1.0f, 0.0f);
+    CHECK(sample(logits, 1, 3, nullptr) == 2);
+    CHECK(sample(logits, 1, 1, &last) == 2);
+    CHECK(sample(logits, 0, 3, &last) == 2);
+    CHECK(sample(logits, 1, 2, &zero) == 2);
+    CHECK(sample(logits, 1, 2, &mid) == 0);
+    CHECK(sample(logits, 0.5f, 2, &mid) == 2);
+    CHECK(sample(logits, 1, 3, &last) == 3);
+    CHECK(sample(logits, 1, 100, &last) == 1);
+
+    // At an exact CDF boundary the next interval wins, regardless of tie ordering.
+    const float half = 0.5f;
+    CHECK(sample({0, 0}, 1, 2, &zero) != sample({0, 0}, 1, 2, &half));
+
+    // Exercise both head settings with unique logits and the same RNG stream.
+    std::vector<float> audio(2048);
+    for (int i = 0; i < 2048; ++i) audio[i] = float((i * 37) % 2048) / 256;
+    for (int k : {25, 250}) {
+        const float temp = k == 25 ? 0.7f : 0.8f;
+        std::mt19937_64 host(7), graph(7);
+        for (int i = 0; i < 16; ++i) {
+            const float u = float(graph() >> 40) * 0x1.0p-24f;
+            CHECK(sample(audio, temp, k, &u) == pick_token(audio.data(), int(audio.size()), temp, k, &host));
+        }
+    }
+}
+
+// Tiny LM with all eight codebooks. Nonzero attention exercises cache writes
+// between codebooks and across frames, including a wrap of the temporal ring.
+static void test_lm_frame() {
+    using namespace moshi_s2s_streaming;
+    Shared s;
+    auto & p = s.p;
+    p.dim = p.dep_dim = 8;
+    p.n_heads = p.dep_heads = 1;
+    p.n_layers = p.dep_layers = 1;
+    p.context = 2;
+    p.dep_q = 8;
+    p.n_q = 16;
+    p.card = 11;
+    p.text_card = 13;
+    s.device = find_device("CPU");
+    GraphRunner gr(s.device, 2);
+    StateBuffer weights(128);
+    std::vector<ggml_tensor *> tensors;
+    auto matrix = [&](int rows, int cols) {
+        auto * t = ggml_new_tensor_2d(weights.ctx(), GGML_TYPE_F32, rows, cols);
+        tensors.push_back(t);
+        return t;
+    };
+    auto layer = [&]() {
+        return LayerWeights{matrix(8, 1), matrix(8, 24), matrix(8, 8), matrix(8, 1), matrix(8, 16), matrix(8, 8)};
+    };
+    auto & w = s.lm;
+    w.text_emb = matrix(8, 14);
+    w.text_linear = matrix(8, 13);
+    w.out_norm = matrix(8, 1);
+    for (uint32_t i = 0; i < p.n_q; ++i) w.emb.push_back(matrix(8, 12));
+    w.layers.push_back(layer());
+    for (uint32_t i = 0; i < p.dep_q; ++i) {
+        w.steps.push_back({matrix(8, 8), matrix(8, 11), matrix(8, i ? 12 : 14), {layer()}});
+    }
+    weights.allocate(s.device, "test LM");
+    std::mt19937_64 init(17);
+    for (auto * t : tensors) {
+        std::vector<float> data(size_t(ggml_nelements(t)));
+        for (float & v : data) v = float(int(init() % 101) - 50) / 100;
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    }
+
+    const std::vector<int32_t> best{8, 2, 0, 7, 0, 9, 3, 10, 7};
+    const std::vector<std::vector<int32_t>> sampled{
+        {8, 10, 6, 1, 7, 1, 9, 2, 6},
+        {11, 2, 0, 9, 6, 5, 10, 2, 9},
+        {0, 2, 5, 10, 6, 2, 3, 8, 4},
+    };
+    for (bool greedy : {true, false}) {
+        s.sampling.greedy = greedy;
+        Lm lm(s, gr, 1);
+        std::mt19937_64 rng(43), expected(43);
+        std::vector<int32_t> input(size_t(p.n_inputs()), 0);
+        for (int pos = 0; pos < 3; ++pos) {
+            auto frame = lm.step(0, pos, input, rng);
+            CHECK(frame == (greedy ? best : sampled[size_t(pos)]));
+            if (!greedy) expected.discard(p.n_outputs());
+            CHECK(rng == expected);
+            std::copy(frame.begin(), frame.end(), input.begin());
+        }
     }
 }
 
@@ -413,6 +540,8 @@ int main() {
     test_frame_aligner();
     test_vocab();
     test_pick_token();
+    test_sampling_graph();
+    test_lm_frame();
     test_set_sampling();
 
     const char * path = std::getenv("VWEDJAT_TEST_MOSHI");

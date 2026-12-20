@@ -236,12 +236,6 @@ public:
 private:
     ggml_tensor * transformer(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * x, const std::vector<LayerWeights> & layers,
                               const KvCache & cache, int slot, int64_t offset, ggml_tensor * rope_pos) const;
-    // Temporal Transformer + text head: the normalized hidden state and the text logits
-    void temporal(int slot, int64_t position, const std::vector<int32_t> & tokens, std::vector<float> & hidden,
-                  std::vector<float> & logits);
-    // DepFormer step i: the logits of codebook i, from the hidden state and the token before
-    // it (the text token for i = 0). One graph per step: the token is picked on the host.
-    void depformer(const std::vector<float> & hidden, uint32_t i, int32_t prev, std::vector<float> & logits);
 
     const Shared & s_;
     const Sampling sampling_; // as it was when the runner was made
