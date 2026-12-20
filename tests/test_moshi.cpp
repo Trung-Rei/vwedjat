@@ -101,6 +101,9 @@ static void test_frame_aligner() {
     // N frames give N - 1 output frames, none holding an initial token
     a.reset();
     CHECK(a.position() == 0);
+    bool invalid = false;
+    try { a.input(Tokens(8, kAudioInit)); } catch (const std::runtime_error &) { invalid = true; }
+    CHECK(invalid);
     int outputs = 0;
     for (int t = 0; t < 10; ++t) {
         a.input(user_codes(t));
@@ -142,30 +145,36 @@ static void test_sampling_graph() {
     GraphRunner gr(find_device(device ? device : ""), 2);
     std::printf("sampling graph on %s\n", ggml_backend_dev_name(gr.device()));
     ggml_backend_buffer_type_t on_device = ggml_backend_dev_buffer_type(gr.device());
-    const auto sample = [&](const std::vector<float> & logits, float temp, int k, const float * draw) {
+    const auto sample_batch = [&](const std::vector<float> & logits, float temp, int k, const float * draw, int n) {
         moshi_s2s_streaming::StateBuffer held(1);
-        auto * x = ggml_new_tensor_1d(held.ctx(), GGML_TYPE_F32, int64_t(logits.size()));
+        auto * x = ggml_new_tensor_2d(held.ctx(), GGML_TYPE_F32, int64_t(logits.size()) / n, n);
         held.allocate(gr.device(), "the test logits");
         ggml_backend_tensor_set(x, logits.data(), 0, ggml_nbytes(x));
 
         auto * ctx = gr.begin();
-        auto * u = draw ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+        auto * u = draw ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n) : nullptr;
         if (u) ggml_set_input(u);
         auto * token = sample_token(ctx, x, u, temp, k);
-        CHECK(token->type == GGML_TYPE_I32 && ggml_is_scalar(token));
+        CHECK(token->type == GGML_TYPE_I32 && ggml_is_vector(token) && token->ne[0] == n);
         ggml_set_output(token);
         auto * gf = gr.graph(token);
         gr.alloc(gf);
+        int top_k_ops = 0;
         // every op ran on the device, none fell back to the CPU
         for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
             ggml_tensor * node = ggml_graph_node(gf, i);
             CHECK(node->buffer && ggml_backend_buffer_get_type(node->buffer) == on_device);
+            if (node->op == GGML_OP_TOP_K) ++top_k_ops;
         }
-        if (u && u->buffer) ggml_backend_tensor_set(u, draw, 0, sizeof(float));
+        CHECK(top_k_ops == (draw && temp > 0 && k >= 2 ? 1 : 0));
+        if (u && u->buffer) ggml_backend_tensor_set(u, draw, 0, ggml_nbytes(u));
         gr.compute(gf);
-        int32_t id;
-        ggml_backend_tensor_get(token, &id, 0, sizeof(id));
-        return id;
+        std::vector<int32_t> ids(n);
+        ggml_backend_tensor_get(token, ids.data(), 0, ggml_nbytes(token));
+        return ids;
+    };
+    const auto sample = [&](const std::vector<float> & logits, float temp, int k, const float * draw) {
+        return sample_batch(logits, temp, k, draw, 1).front();
     };
 
     const std::vector<float> logits{2, -1, 3, 1};
@@ -179,6 +188,12 @@ static void test_sampling_graph() {
     CHECK(sample(logits, 1, 3, &last) == 3);
     CHECK(sample(logits, 1, 100, &last) == 1);
 
+    // Different vocab orders and draws must both follow their own row.
+    const std::vector<float> pair{2, -1, 3, 1, 1, 3, -1, 2};
+    const float draws[] = {zero, mid};
+    CHECK(sample_batch(pair, 1, 2, draws, 2) == std::vector<int32_t>({2, 3}));
+    CHECK(sample_batch(pair, 1, 2, nullptr, 2) == std::vector<int32_t>({2, 1}));
+
     // At an exact CDF boundary the next interval wins, regardless of tie ordering.
     const float half = 0.5f;
     CHECK(sample({0, 0}, 1, 2, &zero) != sample({0, 0}, 1, 2, &half));
@@ -188,6 +203,11 @@ static void test_sampling_graph() {
     for (int i = 0; i < 2048; ++i) audio[i] = float((i * 37) % 2048) / 256;
     for (int k : {25, 250}) {
         const float temp = k == 25 ? 0.7f : 0.8f;
+        std::vector<float> both(audio);
+        both.insert(both.end(), audio.rbegin(), audio.rend());
+        const auto sampled = sample_batch(both, temp, k, draws, 2);
+        CHECK(sampled[0] == sample(audio, temp, k, &zero));
+        CHECK(sampled[1] == sample(std::vector<float>(audio.rbegin(), audio.rend()), temp, k, &mid));
         std::mt19937_64 host(7), graph(7);
         for (int i = 0; i < 16; ++i) {
             const float u = float(graph() >> 40) * 0x1.0p-24f;
@@ -295,7 +315,70 @@ static void test_lm_frame() {
         phases += t.sum - phase0[i].sum;
     }
     CHECK(phases <= step1.sum - step0.sum);
+
+    // Compare staggered and reordered batches to independent steps.
+    // The context is two positions, so each long stream wraps several times.
+    for (bool greedy : {true, false}) {
+        s.sampling.greedy = greedy;
+        Lm lm(s, gr, 4), reference(s, gr, 4);
+        std::vector<std::mt19937_64> rng, serial;
+        for (int i = 0; i < 4; ++i) rng.emplace_back(43 + i);
+        serial = rng;
+        int pos[4] = {};
+        for (const auto & group : std::vector<std::vector<int>>{{0}, {0, 1}, {3, 2, 1, 0}, {0, 1, 2, 3}, {1, 0}, {0, 3}}) {
+            std::vector<Lm::Input> rows;
+            std::vector<Tokens> want(4);
+            for (int slot : group) {
+                Tokens tokens(p.n_inputs(), (pos[slot] + slot) % 10);
+                want[slot] = reference.step(slot, pos[slot], tokens, serial[slot]);
+                rows.push_back({{slot, pos[slot]++}, tokens, &rng[slot]});
+            }
+            const auto before = span_total("compute").n;
+            const auto got = lm.step_batch(rows);
+            CHECK(span_total("compute").n == before + 1);
+            for (size_t b = 0; b < rows.size(); ++b) CHECK(got[b] == want[rows[b].row.slot]);
+            CHECK(rng == serial);
+        }
+    }
+
     metrics::set_thread_labels("", "");
+}
+
+// Simulate a full 3000-position ring and a new session in the same graph.
+// Zero queries give uniform attention, so overwriting one value has a known mean.
+static void test_attention_wrap() {
+    using namespace moshi_s2s_streaming;
+    const char * name = std::getenv("VWEDJAT_TEST_DEVICE");
+    auto device = find_device(name ? name : "");
+    GraphRunner gr(device, 2);
+    StateBuffer buffer(2);
+    auto cache = KvCache::create(buffer.ctx(), 1, 2, 1, 3000, 2);
+    buffer.allocate(device, "attention test");
+    std::vector<float> values(2 * 3000 * 2, 1.0f);
+    ggml_backend_tensor_set(cache.v[0], values.data(), 0, values.size() * sizeof(float));
+    auto * ctx = gr.begin();
+    auto * gf = ggml_new_graph_custom(ctx, GraphRunner::kMaxNodes, false);
+    GraphInputs in;
+    auto * qkv = ggml_reshape_2d(ctx, in.f32(ctx, {0, 0, 0, 0, 7, 9, 0, 0, 0, 0, 3001, 6001}), 6, 2);
+    AttentionBatch batch(ctx, in, cache, {{1, 0}, {0, 3000}}, /*rope=*/true);
+    auto * out = attention(ctx, qkv, cache, 0, batch);
+    ggml_set_output(out);
+    ggml_build_forward_expand(gf, out);
+    int writes = 0, softmax = 0, products = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const auto op = ggml_graph_node(gf, i)->op;
+        writes += op == GGML_OP_SET_ROWS;
+        softmax += op == GGML_OP_SOFT_MAX;
+        products += op == GGML_OP_MUL_MAT;
+    }
+    CHECK(writes == 2 && softmax == 1 && products == 2);
+    gr.alloc(gf);
+    in.upload();
+    gr.compute(gf);
+    float result[4];
+    ggml_backend_tensor_get(out, result, 0, sizeof(result));
+    CHECK(result[0] == 7 && result[1] == 9);
+    CHECK(std::fabs(result[2] - 2) < 1e-4 && std::fabs(result[3] - 3) < 1e-4);
 }
 
 static void test_pick_token() {
@@ -547,6 +630,67 @@ static void test_checkpoint(const std::string & path, const std::string & ref) {
         chained = run_chain(*model, chunks);
     }
 
+    // Stagger the sessions and alternate row order. Check one graph per
+    // nonempty stage batch, including a flush item alongside a live row.
+    if (on_cpu) {
+        const auto cfg = model->pipeline_config();
+        auto encoder = model->create_model_runner(cfg.stages[0]);
+        auto language = model->create_model_runner(cfg.stages[1]);
+        auto decoder = model->create_model_runner(cfg.stages[2]);
+        metrics::set_thread_labels("moshi-test", "batch");
+        for (size_t t = 0; t < std::min<size_t>(frames, 5); ++t) {
+            ScheduleBatch batch;
+            std::vector<StagePayload> audio;
+            for (int slot : {int(t % 2), int(1 - t % 2)}) {
+                if (t == 0 && slot == 1) continue;
+                size_t i = t - slot;
+                batch.items.push_back({slot, slot, Phase::Prefill, int64_t(i * 1920), 1920});
+                audio.push_back(chunks[i]);
+            }
+            const auto count = span_total("compute").n;
+            const auto enc = encoder->run_batch(batch, audio);
+            std::vector<StagePayload> ids;
+            for (size_t b = 0; b < batch.items.size(); ++b) {
+                auto & item = batch.items[b];
+                CHECK(enc[b].data.tokens == user[item.pos / 1920]);
+                item.pos = item.pos / 1920 * 8;
+                item.n_units = 8;
+                ids.push_back(enc[b].data);
+            }
+            const auto generated = language->run_batch(batch, ids);
+            CHECK(span_total("compute").n == count + 2);
+            ScheduleBatch ready;
+            std::vector<StagePayload> aligned_frames;
+            for (size_t b = 0; b < batch.items.size(); ++b) {
+                const auto & item = batch.items[b];
+                if (!item.pos) {
+                    CHECK(generated[b].data.empty());
+                    continue;
+                }
+                const auto i = item.pos / 8 - 1;
+                CHECK(generated[b].data.tokens == lm[i]);
+                ready.items.push_back({item.id, item.slot, Phase::Prefill, i * 9, 9});
+                aligned_frames.push_back(generated[b].data);
+            }
+            if (ready.empty()) continue;
+            const auto dec = decoder->run_batch(ready, aligned_frames);
+            CHECK(span_total("compute").n == count + 3);
+            for (size_t b = 0; b < ready.items.size(); ++b) {
+                const auto i = ready.items[b].pos / 9;
+                CHECK(dec[b].data.text == speech[i].text);
+                CHECK(max_abs_diff(dec[b].data.pcm, speech[i].pcm) <= kPcmTolerance);
+            }
+        }
+        ScheduleBatch mixed;
+        mixed.items = {{1, 1, Phase::Decode, 1920, 1}, {2, 0, Phase::Prefill, 0, 1920}};
+        const auto count = span_total("compute").n;
+        const auto result = encoder->run_batch(mixed, {{}, chunks[0]});
+        CHECK(result[0].finished && result[0].data.empty());
+        CHECK(result[1].id == 2 && result[1].data.tokens == user[0]);
+        CHECK(span_total("compute").n == count + 1);
+        metrics::set_thread_labels("", "");
+    }
+
     // The pipeline: the same, from audio streamed in pieces that do not line up with
     // frames; a tail shorter than a frame is dropped.
     PipelineRunner runner(*model);
@@ -597,6 +741,7 @@ int main() {
     test_pick_token();
     test_sampling_graph();
     test_lm_frame();
+    test_attention_wrap();
     test_set_sampling();
 
     const char * path = std::getenv("VWEDJAT_TEST_MOSHI");

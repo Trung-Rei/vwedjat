@@ -30,18 +30,19 @@ namespace vwedjat {
 
 ggml_tensor * sample_token(ggml_context * ctx, ggml_tensor * logits, ggml_tensor * uniform,
                            float temperature, int top_k) {
-    if (logits->type != GGML_TYPE_F32 || !ggml_is_vector(logits) || logits->ne[0] < 1) {
-        throw std::logic_error("sample_token expects one nonempty F32 logit vector");
+    if (logits->type != GGML_TYPE_F32 || !ggml_is_matrix(logits) || logits->ne[0] < 1) {
+        throw std::logic_error("sample_token expects a nonempty F32 logit matrix");
     }
     if (!uniform || temperature <= 0 || top_k < 2) return ggml_argmax(ctx, logits);
-    if (uniform->type != GGML_TYPE_F32 || !ggml_is_scalar(uniform)) {
-        throw std::logic_error("sample_token expects one F32 uniform draw");
+    const int64_t batch = logits->ne[1];
+    if (uniform->type != GGML_TYPE_F32 || !ggml_is_matrix(uniform) || uniform->ne[0] != 1 || uniform->ne[1] != batch) {
+        throw std::logic_error("sample_token expects one F32 uniform draw per row");
     }
 
     const int k = int(std::min<int64_t>(top_k, logits->ne[0]));
-    auto gather = [ctx](ggml_tensor * values, ggml_tensor * ids) {
-        auto * rows = ggml_reshape_2d(ctx, values, 1, values->ne[0]);
-        return ggml_reshape_1d(ctx, ggml_get_rows(ctx, rows, ids), ids->ne[0]);
+    auto gather = [ctx, batch](ggml_tensor * values, ggml_tensor * ids) {
+        auto * rows = ggml_reshape_3d(ctx, values, 1, values->ne[0], batch);
+        return ggml_reshape_2d(ctx, ggml_get_rows(ctx, rows, ids), ids->ne[0], batch);
     };
     // TOP_K has no ordering guarantee. Accumulate in descending logit order
     // to match the host sampler for distinct logits away from CDF boundaries.
@@ -54,10 +55,10 @@ ggml_tensor * sample_token(ggml_context * ctx, ggml_tensor * logits, ggml_tensor
 
     // Count the suffix strictly above the draw. If rounding leaves the final
     // CDF below the draw, the last candidate absorbs the remaining mass.
-    auto * suffix = ggml_sum(ctx, ggml_step(ctx, ggml_sub(ctx, cdf, uniform)));
+    auto * suffix = ggml_sum_rows(ctx, ggml_step(ctx, ggml_sub(ctx, cdf, uniform)));
     auto * count = ggml_clamp(ctx, suffix, 1.0f, float(k));
     auto * rank = ggml_cast(ctx, ggml_scale_bias(ctx, count, -1.0f, float(k)), GGML_TYPE_I32);
-    return gather(ids, gather(order, rank));
+    return ggml_reshape_1d(ctx, gather(ids, gather(order, rank)), batch);
 }
 
 } // namespace vwedjat

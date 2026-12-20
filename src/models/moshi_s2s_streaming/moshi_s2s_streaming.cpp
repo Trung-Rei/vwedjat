@@ -57,6 +57,12 @@ const std::vector<int32_t> & FrameAligner::input(const std::vector<int32_t> & us
         throw std::logic_error("moshi-s2s-streaming: " + std::to_string(user.size()) + " user codes for a step, expected " +
                                std::to_string(n_));
     }
+    for (int32_t code : user) {
+        if (code < 0 || code >= audio_init_) {
+            throw std::runtime_error("Moshi user code " + std::to_string(code) + " outside 0 .. " +
+                                     std::to_string(audio_init_ - 1));
+        }
+    }
     // user codebook 0 of this frame; codebooks 1.. of the frame before, once there is one
     if (t_ > 0) frame_[size_t(n_ + 1)] = user[0];
     if (t_ > 1) std::copy(previous_.begin() + 1, previous_.end(), frame_.begin() + n_ + 2);
@@ -204,20 +210,28 @@ public:
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         if (!codec_) throw std::runtime_error("moshi-s2s-streaming: the model was loaded without weights");
         std::vector<ModelRunnerOutput> out;
+        std::vector<size_t> indices;
+        std::vector<int> slots;
+        std::vector<float> samples;
         for (size_t i = 0; i < batch.items.size(); ++i) {
-            const BatchItem & item = batch.items[i];
+            const auto & item = batch.items[i];
+            out.push_back({item.id, {}, item.phase == Phase::Decode});
+            if (out.back().finished) continue;
             if (item.pos == 0) codec_->reset_slot(item.slot);
-            if (item.phase == Phase::Decode) {
-                out.push_back({item.id, {}, true});
-                continue;
-            }
             const std::vector<float> & pcm = inputs[i].pcm;
             if (int64_t(pcm.size()) > MimiParams::frame_samples) {
                 throw std::logic_error("moshi-s2s-streaming: " + std::to_string(pcm.size()) + " samples for one Mimi frame");
             }
-            StagePayload codes;
-            if (int64_t(pcm.size()) == MimiParams::frame_samples) codes.tokens = codec_->encode(item.slot, pcm.data());
-            out.push_back({item.id, std::move(codes), false});
+            if (int64_t(pcm.size()) < MimiParams::frame_samples) continue;
+            slots.push_back(item.slot);
+            indices.push_back(i);
+            samples.insert(samples.end(), pcm.begin(), pcm.end());
+        }
+        if (slots.empty()) return out;
+        const auto codes = codec_->encode(slots, samples.data());
+        for (size_t b = 0; b < slots.size(); ++b) {
+            const auto first = codes.begin() + b * MimiParams::n_q;
+            out[indices[b]].data.tokens.assign(first, first + MimiParams::n_q);
         }
         return out;
     }
@@ -242,8 +256,12 @@ public:
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         if (!lm_) throw std::runtime_error("moshi-s2s-streaming: the model was loaded without weights");
         std::vector<ModelRunnerOutput> out;
+        std::vector<size_t> indices;
+        std::vector<Lm::Input> rows;
         for (size_t i = 0; i < batch.items.size(); ++i) {
-            const BatchItem & item = batch.items[i];
+            const auto & item = batch.items[i];
+            out.push_back({item.id, {}, item.phase == Phase::Decode});
+            if (out.back().finished) continue;
             FrameAligner & aligner = aligners_.at(size_t(item.slot));
             // The K/V needs no reset: a step reads only the positions this stream wrote.
             std::mt19937_64 & rng = rngs_.at(size_t(item.slot));
@@ -251,14 +269,13 @@ public:
                 aligner.reset();
                 rng.seed(kSeed);
             }
-            if (item.phase == Phase::Decode) {
-                out.push_back({item.id, {}, true});
-                continue;
-            }
-            const std::vector<int32_t> & tokens = aligner.input(inputs[i].tokens);
-            StagePayload frame;
-            frame.tokens = aligner.commit(lm_->step(item.slot, aligner.position(), tokens, rng));
-            out.push_back({item.id, std::move(frame), false});
+            indices.push_back(i);
+            rows.push_back({{item.slot, aligner.position()}, aligner.input(inputs[i].tokens), &rng});
+        }
+        const auto raw = lm_->step_batch(rows);
+        for (size_t b = 0; b < rows.size(); ++b) {
+            auto & aligner = aligners_[rows[b].row.slot];
+            out[indices[b]].data.tokens = aligner.commit(raw[b]);
         }
         return out;
     }
@@ -282,23 +299,30 @@ public:
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         if (!codec_) throw std::runtime_error("moshi-s2s-streaming: the model was loaded without weights");
         std::vector<ModelRunnerOutput> out;
+        std::vector<size_t> indices;
+        std::vector<int> slots;
+        std::vector<int32_t> codes;
         for (size_t i = 0; i < batch.items.size(); ++i) {
-            const BatchItem & item = batch.items[i];
+            const auto & item = batch.items[i];
+            out.push_back({item.id, {}, item.phase == Phase::Decode});
+            if (out.back().finished) continue;
             if (item.pos == 0) codec_->reset_slot(item.slot);
-            if (item.phase == Phase::Decode) {
-                out.push_back({item.id, {}, true});
-                continue;
-            }
             const std::vector<int32_t> & tokens = inputs[i].tokens;
             if (int(tokens.size()) != 1 + n_q_) {
                 throw std::logic_error("moshi-s2s-streaming: " + std::to_string(tokens.size()) + " tokens for one frame, expected " +
                                        std::to_string(1 + n_q_));
             }
-            StagePayload frame;
-            frame.text = vocab_.piece(tokens[0]);
-            frame.pcm.resize(size_t(MimiParams::frame_samples));
-            codec_->decode(item.slot, std::vector<int32_t>(tokens.begin() + 1, tokens.end()), frame.pcm.data());
-            out.push_back({item.id, std::move(frame), false});
+            slots.push_back(item.slot);
+            indices.push_back(i);
+            out[i].data.text = vocab_.piece(tokens[0]);
+            codes.insert(codes.end(), tokens.begin() + 1, tokens.end());
+        }
+        if (slots.empty()) return out;
+        std::vector<float> samples(slots.size() * MimiParams::frame_samples);
+        codec_->decode(slots, codes, samples.data());
+        for (size_t b = 0; b < slots.size(); ++b) {
+            const auto first = samples.begin() + b * MimiParams::frame_samples;
+            out[indices[b]].data.pcm.assign(first, first + MimiParams::frame_samples);
         }
         return out;
     }
