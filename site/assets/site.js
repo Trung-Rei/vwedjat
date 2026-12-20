@@ -51,7 +51,7 @@ const STRINGS = {
   "read.title": "From the blog", "meta.blog": "Blog", "meta.guide": "User guide",
   "card.quickstart.title": "Quick start: from a binary to transcripts in two commands",
   "card.quickstart.text": "Start the server and call it from curl or any OpenAI client.",
-  "card.arch.title": "How a request flows: coordinator, stages, batch policies",
+  "card.arch.title": "How a request flows: coordinator, stages, schedulers",
   "card.arch.text": "Each model is a pipeline of stages, each with its own scheduler, so batches form per stage.",
   "quote.text": "A DFT is a matrix product. On Ampere GPUs a matrix product rounds its inputs to ten bits, and the quiet bands of a spectrum do not survive that. So we split every operand in three.",
   "quote.by": "From “Offline Zipformer ASR”, Step 5", "quote.cta": "Read the post",

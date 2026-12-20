@@ -120,12 +120,21 @@ struct EchoRunner : ModelRunner {
     }
 };
 
+struct EchoSimpleScheduler : SimpleScheduler {
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "metrics_echo_simple_scheduler"; }
+};
+
 struct EchoModel : Model {
     const char * arch() const override { return "metrics-echo"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return 1000; }
     std::string  describe() const override { return ""; }
+    ModelCapabilities capabilities() const override { return {true, false, false}; }
     PipelineConfig pipeline_config() const override { return {{{"echo", SchedulerKind::Simple, {}, ""}}}; }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<EchoSimpleScheduler>(stage.params);
+    }
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
         return std::make_unique<EchoRunner>();
     }

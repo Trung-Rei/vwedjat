@@ -294,6 +294,7 @@ private:
     ggml_tensor * build_encode();                                   // -> the PCM input; codes_ gets the codes
     ggml_tensor * build_decode(const std::vector<int32_t> & codes); // -> the PCM output
     void          begin(const std::vector<int> & slots);
+    void          finish_graph(); // gf_ from order_
     void          save(const std::string & key, ggml_tensor * x, int64_t start);
 
     struct History {
@@ -314,6 +315,7 @@ private:
     bool                       declaring_ = false; // only collect the histories' shapes
     ggml_context *             ctx_       = nullptr;
     ggml_cgraph *              gf_        = nullptr;
+    std::vector<ggml_tensor *> order_; // the graph's outputs and cache writes, in build order
     std::vector<int>           slots_;
     int64_t                    batch_ = 1;
     GraphInputs                inputs_;

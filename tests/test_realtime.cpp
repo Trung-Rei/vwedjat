@@ -1,8 +1,9 @@
 // GET /v1/realtime: live transcription (ASR) and live conversation (S2S) over a WebSocket.
 //
-// Without a checkpoint: the error when no model is served; with fake models, which flow
-// each model gets, the conversation's events, the busy refusal and the abort of a
-// conversation the client leaves.
+// Without a checkpoint: the error when no model that transcribes or converses live is
+// served (none, or an offline one); with fake models, the events of a transcription (bad
+// events, a session update, the model failing), which flow each model gets, the
+// conversation's events, the busy refusal and the abort of a conversation the client leaves.
 //
 // With VWEDJAT_TEST_NEMOTRON=<.gguf or folder> and VWEDJAT_TEST_NEMOTRON_WAV=<16 kHz WAV>,
 // the WAV sent in 100 ms frames gives text before it is committed, and the deltas add up
@@ -18,6 +19,7 @@
 #include "serve/admission.hpp"
 #include "serve/audio.hpp"
 #include "serve/openai_api.hpp"
+#include "scheduling/chunked_session.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -79,49 +81,163 @@ static json next_event(httplib::ws::WebSocketClient & ws) {
     return json::parse(msg);
 }
 
-static void test_no_model() {
-    std::vector<ServedModel> none;
-    with_server(none, [](int port) {
-        httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(port) + "/v1/realtime");
+// an offline ASR model: transcription only
+struct WholeAsrRunner : ModelRunner {
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> &) override {
+        std::vector<ModelRunnerOutput> out;
+        for (const auto & item : batch.items) out.push_back({item.id, StagePayload{}, true});
+        return out;
+    }
+};
+
+struct WholeAsrSimpleScheduler : SimpleScheduler {
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "whole_asr_simple_scheduler"; }
+};
+
+struct WholeAsr : Model {
+    const char * arch() const override { return "whole-asr"; }
+    Task         task() const override { return Task::ASR; }
+    uint32_t     sample_rate() const override { return 16000; }
+    std::string  describe() const override { return ""; }
+    ModelCapabilities capabilities() const override { return {true, false, false}; }
+    PipelineConfig pipeline_config() const override { return {{{"asr", SchedulerKind::Simple, SchedulerParams{}, ""}}}; }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<WholeAsrSimpleScheduler>(stage.params);
+    }
+    std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
+        return std::make_unique<WholeAsrRunner>();
+    }
+};
+
+static void expect_refused(std::vector<ServedModel> & models, const std::string & query) {
+    with_server(models, [&](int port) {
+        httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(port) + "/v1/realtime" + query);
         CHECK(ws.connect());
         const json event = next_event(ws);
-        CHECK(event["type"] == "error");
-        CHECK(event["error"]["message"] == "no ASR or S2S model is loaded");
+        CHECK(event["type"] == "error" && event["event_id"].is_string());
+        CHECK(event["error"]["message"] == "no model that transcribes or converses over live audio is loaded");
+        CHECK(event["error"]["type"] == "invalid_request_error" && event["error"]["code"] == "model_not_found");
+        CHECK(event["error"]["param"] == "model");
     });
 }
 
+static void test_no_model() {
+    std::vector<ServedModel> none;
+    expect_refused(none, "");
 
-//
-// fake models
-//
+    std::vector<ServedModel> offline(1);
+    offline[0].name   = "whole";
+    offline[0].model  = std::make_unique<WholeAsr>();
+    offline[0].runner = std::make_unique<PipelineRunner>(*offline[0].model);
+    offline[0].runner->start();
+    offline[0].client = std::make_unique<Client>(*offline[0].runner);
+    expect_refused(offline, "?model=whole");
+    offline[0].client.reset();
+    offline[0].runner->stop();
+}
 
-// ASR: one letter per chunk of 4 samples
-struct LetterRunner : ModelRunner {
-    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> &) override {
+// A live ASR model: "a" per chunk; a sample above 0.9 makes the model fail.
+struct LiveRunner : ModelRunner {
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         std::vector<ModelRunnerOutput> out;
-        for (const auto & item : batch.items) {
+        for (size_t i = 0; i < batch.items.size(); ++i) {
+            for (float x : inputs[i].pcm) {
+                if (x > 0.9f) throw std::runtime_error("live: a sample out of range");
+            }
             StagePayload text;
-            if (item.phase != Phase::Decode) text.text = std::string(1, char('a' + item.pos / 4 % 26));
-            out.push_back({item.id, text, item.phase == Phase::Decode});
+            text.text = "a";
+            out.push_back({batch.items[i].id, text, false});
         }
         return out;
     }
 };
 
-struct LetterAsr : Model {
-    const char * arch() const override { return "letter-asr"; }
+struct LiveAsrSessionScheduler : SessionScheduler {
+    using SessionScheduler::SessionScheduler;
+    const char * name() const override { return "live_asr_session_scheduler"; }
+};
+
+struct LiveAsr : Model {
+    const char * arch() const override { return "live-asr"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return 16000; }
     std::string  describe() const override { return ""; }
-    PipelineConfig pipeline_config() const override {
-        SchedulerParams p;
-        p.chunk = 4;
-        return {{{"asr", SchedulerKind::Session, p, ""}}};
+    ModelCapabilities capabilities() const override { return {true, true, false}; }
+    PipelineConfig pipeline_config() const override { return {{{"asr", SchedulerKind::Session, SchedulerParams{}, ""}}}; }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<LiveAsrSessionScheduler>(stage.params);
     }
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
-        return std::make_unique<LetterRunner>();
+        return std::make_unique<LiveRunner>();
     }
 };
+
+static std::string append_event(float value) {
+    return json{{"type", "input_audio_buffer.append"}, {"audio", base64(encode_pcm16(std::vector<float>(1600, value)))}}.dump();
+}
+
+// A bad event is answered with an error that names it, and the session goes on; a session
+// update is answered with the session as it is; the model failing ends the session.
+static void test_events() {
+    std::vector<ServedModel> models(1);
+    models[0].name   = "live";
+    models[0].model  = std::make_unique<LiveAsr>();
+    models[0].runner = std::make_unique<PipelineRunner>(*models[0].model);
+    models[0].runner->start();
+    models[0].client = std::make_unique<Client>(*models[0].runner);
+    with_server(models, [](int port) {
+        const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/v1/realtime";
+        {
+            httplib::ws::WebSocketClient ws(url);
+            CHECK(ws.connect());
+            json event = next_event(ws);
+            CHECK(event["type"] == "transcription_session.created");
+            const std::string created_id = event["event_id"];
+
+            CHECK(ws.send(json{{"type", "transcription_session.update"}, {"event_id", "c1"},
+                               {"session", {{"input_audio_transcription", {{"language", "vi"}}}}}}.dump()));
+            event = next_event(ws);
+            CHECK(event["type"] == "transcription_session.updated" && event["event_id"] != created_id);
+            CHECK(event["session"]["model"] == "live" && !event["session"].contains("input_audio_transcription"));
+
+            auto expect_error = [&](const std::string & sent, const char * code, const json & param, const char * id) {
+                CHECK(ws.send(sent));
+                const json e = next_event(ws);
+                CHECK(e["type"] == "error" && e["error"]["type"] == "invalid_request_error");
+                CHECK(e["error"]["code"] == code && e["error"]["param"] == param);
+                CHECK(id ? e["error"]["event_id"] == id : !e["error"].contains("event_id"));
+            };
+            expect_error("not json", "invalid_event", nullptr, nullptr);
+            expect_error(json{{"type", "nope"}, {"event_id", "c2"}}.dump(), "unsupported_event", "type", "c2");
+            expect_error(json{{"type", "input_audio_buffer.append"}, {"event_id", "c3"}}.dump(), "invalid_event", "audio", "c3");
+            expect_error(json{{"type", "input_audio_buffer.append"}, {"audio", "@@"}}.dump(), "invalid_audio", "audio", nullptr);
+
+            // still a working session
+            CHECK(ws.send(append_event(0.1f)));
+            CHECK(ws.send(json{{"type", "input_audio_buffer.commit"}}.dump()));
+            for (;;) {
+                event = next_event(ws);
+                if (event["type"] == "conversation.item.input_audio_transcription.completed") break;
+                CHECK(event["type"] == "conversation.item.input_audio_transcription.delta");
+            }
+            CHECK(event["transcript"] == "a");
+        }
+        {
+            httplib::ws::WebSocketClient ws(url);
+            CHECK(ws.connect());
+            CHECK(next_event(ws)["type"] == "transcription_session.created");
+            CHECK(ws.send(append_event(0.95f)));
+            const json e = next_event(ws);
+            CHECK(e["type"] == "error" && e["error"]["type"] == "server_error" && e["error"]["code"] == "internal_error");
+            CHECK(e["error"]["message"].get<std::string>().find("out of range") == std::string::npos); // in the server log
+            std::string msg;
+            CHECK(ws.read(msg) == httplib::ws::Fail); // the server closed the session
+        }
+    });
+    models[0].client.reset();
+    models[0].runner->stop();
+}
 
 // S2S, as Moshi's frames: each whole frame of 4 samples gives them back at half the
 // level, with a letter on even frames only; a shorter tail gives nothing.
@@ -144,16 +260,33 @@ struct EchoRunner : ModelRunner {
     }
 };
 
+struct EchoS2sSessionScheduler : SessionScheduler {
+    using SessionScheduler::SessionScheduler;
+    const char * name() const override { return "echo_s2s_session_scheduler"; }
+
+protected:
+    bool    is_ready(const Request & r) const override { return chunked_session::is_ready(r, params().chunk); }
+    int64_t step_units(const Request & r) const override { return chunked_session::step_units(r, params().chunk); }
+};
+
 struct EchoS2s : Model {
     const char * arch() const override { return "echo-s2s"; }
     Task         task() const override { return Task::S2S; }
     uint32_t     sample_rate() const override { return 24000; }
     std::string  describe() const override { return ""; }
+    ModelCapabilities capabilities() const override {
+        ModelCapabilities c;
+        c.conversation = true;
+        return c;
+    }
     PipelineConfig pipeline_config() const override {
         SchedulerParams p;
         p.chunk     = kEchoFrame;
         p.max_slots = 2;
         return {{{"s2s", SchedulerKind::Session, p, ""}}};
+    }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<EchoS2sSessionScheduler>(stage.params);
     }
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
         return std::make_unique<EchoRunner>();
@@ -230,7 +363,7 @@ static Conversation finish_conversation(httplib::ws::WebSocketClient & ws, const
 
 static void test_conversation() {
     std::vector<ServedModel> models;
-    models.push_back(serve_model(std::make_unique<LetterAsr>(), "letters"));
+    models.push_back(serve_model(std::make_unique<LiveAsr>(), "live"));
     models.push_back(serve_model(std::make_unique<EchoS2s>(), "echo"));
 
     with_server(models, [](int port) {
@@ -448,6 +581,7 @@ static void test_moshi(const char * model_path, const char * ref_dir) {
 
 int main() {
     test_no_model();
+    test_events();
     test_conversation();
     test_busy_and_leave();
     const char * model = std::getenv("VWEDJAT_TEST_NEMOTRON");

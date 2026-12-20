@@ -13,7 +13,7 @@ std::vector<int32_t> Llm::forward(const ScheduleBatch & batch, const std::vector
     (void) batch;
     (void) inputs;
     // TODO: one ggml graph for the batch; KV cache of item.slot at item.pos; sample decode items
-    throw std::logic_error("cosyvoice-3-tts-streaming: Llm::forward not implemented");
+    throw NotImplemented("cosyvoice-3-tts-streaming: Llm::forward not implemented");
 }
 
 bool Llm::is_end_of_speech(int32_t token) const {

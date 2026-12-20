@@ -170,7 +170,6 @@ std::vector<std::vector<int32_t>> Lm::step_batch(const std::vector<Input> & batc
     std::optional<metrics::Span> phase;
     phase.emplace("build");
     auto * ctx = gr_.begin();
-    auto * gf = ggml_new_graph_custom(ctx, GraphRunner::kMaxNodes, false);
     GraphInputs in;
     auto column = [&](size_t index) {
         std::vector<int32_t> ids;
@@ -225,7 +224,7 @@ std::vector<std::vector<int32_t>> Lm::step_batch(const std::vector<Input> & batc
         frame = ggml_concat(ctx, frame, ggml_reshape_2d(ctx, token, 1, n), 0);
     }
     ggml_set_output(frame);
-    ggml_build_forward_expand(gf, frame);
+    auto * gf = gr_.graph(frame);
     phase.emplace("alloc");
     gr_.alloc(gf);
     phase.emplace("upload");

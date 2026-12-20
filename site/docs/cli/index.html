@@ -48,9 +48,19 @@ vwedjat devices                          # CPU, CUDA0, Metal, ...</code></pre>
           <tr><td><code>--revision REV</code></td><td><code>main</code></td><td>Branch, tag or commit of a Hugging Face repo</td></tr>
           <tr><td><code>--download-dir DIR</code></td><td>Hugging Face cache</td><td>Where repos are downloaded</td></tr>
           <tr><td><code>--device NAME</code></td><td>first GPU, else CPU</td><td>Where the weights go; <code>vwedjat devices</code> lists the names (not <code>inspect</code>)</td></tr>
+          <tr><td><code>--asr.engine.max_slots N</code></td><td>the model's</td><td>Every stage of an ASR model: requests that hold a state (a slot) at once</td></tr>
+          <tr><td><code>--asr.engine.max_batch_size N</code></td><td>the model's</td><td>Every stage of an ASR model: items in one batch</td></tr>
+          <tr><td><code>--tts.engine.max_slots N</code>, <code>--tts.engine.max_batch_size N</code></td><td>the model's</td><td>The same for TTS models</td></tr>
+          <tr><td><code>--s2s.engine.max_slots N</code>, <code>--s2s.engine.max_batch_size N</code></td><td>the model's</td><td>The same for S2S models</td></tr>
         </tbody>
       </table></div>
       <p><code>HF_TOKEN</code> is sent to Hugging Face when set, for private repos.</p>
+      <p>The engine options apply to every model of their task and to every stage of its pipeline, in place
+        of the value the model sets for each; <code>vwedjat inspect</code> prints the values each stage runs with,
+        and the server prints them when it starts and at <code>GET /model_info</code>. A flag for a task that no
+        loaded model has is refused. The stages hold <code>max_slots</code> states in memory from the start, so
+        a larger value takes more memory at once. A batch also stays within the model's limit on its size in
+        units (<code>max_batch_units</code>), which is not an option.</p>
 
       <h2>serve</h2>
       <div class="table-scroll"><table>
@@ -66,8 +76,12 @@ vwedjat devices                          # CPU, CUDA0, Metal, ...</code></pre>
       </table></div>
       <p><code>--model</code> can be repeated to serve several models; <code>--load-format</code> and
         <code>--served-model-name</code> apply to the <code>--model</code> before them. Requests pick the model by
-        name. Batch sizes and the other settings inside each stage belong to the model, tuned for it, and are not
-        options.</p>
+        name.</p>
+      <p><code>--max-running-requests</code> admits requests into a model's pipeline; the stages run as many of
+        them at once as they have slots (<code>--asr.engine.max_slots</code>), and the others wait there for one.
+        The two are set apart: to run 1024 sessions at once, raise both.</p>
+      <pre><code>vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --max-running-requests 1024 \
+    --asr.engine.max_slots 1024 --asr.engine.max_batch_size 256</code></pre>
 
       <h2>bench</h2>
       <div class="table-scroll"><table>

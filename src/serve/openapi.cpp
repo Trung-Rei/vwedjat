@@ -11,17 +11,24 @@ namespace {
 
 json error_responses() {
     const json body = {{"application/json", {{"schema", {{"$ref", "#/components/schemas/Error"}}}}}};
+    const json retry = {{"Retry-After", {{"description", "Seconds to wait before trying again"},
+                                          {"schema", {{"type", "integer"}}}}}};
     return {
-        {"400", {{"description", "Bad request: missing or invalid field, unsupported audio"}, {"content", body}}},
-        {"500", {{"description", "The model failed"}, {"content", body}}},
-        {"501", {{"description", "The model's code is not implemented yet"}, {"content", body}}},
+        {"400", {{"description", "invalid_request: a missing or invalid field; invalid_audio: not a WAV file, or a "
+                                 "format or sample rate the model does not take; audio_too_long"}, {"content", body}}},
+        {"404", {{"description", "model_not_found: no loaded model serves this endpoint"}, {"content", body}}},
+        {"500", {{"description", "internal_error: the model failed; the server log has the details"}, {"content", body}}},
+        {"501", {{"description", "not_implemented: the model's code is not written yet"}, {"content", body}}},
+        {"503", {{"description", "server_busy: the model's running and queued requests are full; "
+                                 "request_aborted: the server is stopping"},
+                 {"headers", retry}, {"content", body}}},
     };
 }
 
-json model_ids(const std::vector<ServedModel> & models, Task task) {
+json model_ids(const std::vector<ServedModel> & models, bool ModelCapabilities::*capability) {
     json ids = json::array();
     for (const auto & m : models) {
-        if (m.model->task() == task) ids.push_back(m.name);
+        if (m.model->capabilities().*capability) ids.push_back(m.name);
     }
     return ids;
 }
@@ -33,8 +40,8 @@ json get(const char * summary, const char * description, json response) {
 } // namespace
 
 json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
-    const json asr_models = model_ids(models, Task::ASR);
-    const json tts_models = model_ids(models, Task::TTS);
+    const json asr_models = model_ids(models, &ModelCapabilities::transcription);
+    const json tts_models = model_ids(models, &ModelCapabilities::speech);
 
     json transcription = {
         {"summary", "Transcribe audio"},
@@ -89,8 +96,8 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
 
     // OpenAPI has no WebSocket: the upgrade request, with the protocol in the description
     const json realtime_models = [&] {
-        json ids = model_ids(models, Task::ASR);
-        for (const auto & id : model_ids(models, Task::S2S)) ids.push_back(id);
+        json ids = model_ids(models, &ModelCapabilities::realtime);
+        for (const auto & id : model_ids(models, &ModelCapabilities::conversation)) ids.push_back(id);
         return ids;
     }();
     const json realtime = {
@@ -153,7 +160,12 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
         {"components", {{"schemas", {{"Error", {
             {"type", "object"},
             {"properties", {{"error", {{"type", "object"}, {"properties", {
-                {"message", {{"type", "string"}}}, {"type", {{"type", "string"}}}, {"code", {{"nullable", true}}}}}}}}},
+                {"message", {{"type", "string"}}},
+                {"type", {{"type", "string"}, {"enum", {"invalid_request_error", "server_error"}}}},
+                {"param", {{"type", "string"}, {"nullable", true}, {"description", "The field at fault"}}},
+                {"code", {{"type", "string"}, {"description", "What went wrong, for a program: invalid_request, "
+                          "invalid_audio, audio_too_long, model_not_found, not_found, not_implemented, "
+                          "internal_error, server_busy, request_aborted"}}}}}}}}},
         }}}}}},
     };
 }

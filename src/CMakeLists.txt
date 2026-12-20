@@ -1,5 +1,6 @@
 add_library(vwedjat STATIC
     core/backend.cpp
+    core/cpu.cpp
     core/graph.cpp
     core/metrics.cpp
     core/model_loader.cpp
@@ -10,15 +11,17 @@ add_library(vwedjat STATIC
     layers/sampling.cpp
 
     scheduling/scheduler.cpp
-    scheduling/simple_policy.cpp
-    scheduling/session_policy.cpp
-    scheduling/omni_policy.cpp
-    scheduling/streaming_vocoder_policy.cpp
+    scheduling/simple_scheduler.cpp
+    scheduling/streaming_simple_scheduler.cpp
+    scheduling/session_scheduler.cpp
+    scheduling/streaming_vocoder_scheduler.cpp
+    scheduling/omni_scheduler.cpp
 
     pipeline/stage_payload.cpp
     pipeline/stage.cpp
     pipeline/coordinator.cpp
     pipeline/runner.cpp
+    pipeline/engine_args.cpp
     pipeline/client.cpp
 
     models/registry.cpp

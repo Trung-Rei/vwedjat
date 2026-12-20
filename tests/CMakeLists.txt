@@ -5,7 +5,9 @@ function(vwedjat_test name)
 endfunction()
 
 vwedjat_test(test_scheduler)
+target_include_directories(test_scheduler PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: scheduling/chunked_session.hpp
 vwedjat_test(test_pipeline)
+target_include_directories(test_pipeline PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: scheduling/chunked_session.hpp
 vwedjat_test(test_models "${CMAKE_CURRENT_BINARY_DIR}")
 vwedjat_test(test_weights "${CMAKE_CURRENT_BINARY_DIR}")
 vwedjat_test(test_metrics "${CMAKE_CURRENT_BINARY_DIR}")
@@ -24,8 +26,12 @@ endif()
 target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
 vwedjat_test(test_moshi)
 target_include_directories(test_moshi PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/moshi_s2s_streaming
+vwedjat_test(test_graph)
+target_include_directories(test_graph PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/graph.hpp
 vwedjat_test(test_layers)
 target_include_directories(test_layers PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/
+vwedjat_test(test_cpu "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(test_cpu PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/cpu.hpp
 
 if (TARGET vwedjat_serve) # server-side code: WAV
     add_executable(test_audio test_audio.cpp)
@@ -57,6 +63,11 @@ if (TARGET vwedjat_serve) # server-side code: WAV
     target_link_libraries(test_admission PRIVATE vwedjat_serve httplib::httplib)
     target_include_directories(test_admission PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME test_admission COMMAND test_admission)
+
+    add_executable(test_errors test_errors.cpp)
+    target_link_libraries(test_errors PRIVATE vwedjat_serve httplib::httplib nlohmann_json::nlohmann_json)
+    target_include_directories(test_errors PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_test(NAME test_errors COMMAND test_errors)
 
     add_executable(test_openapi test_openapi.cpp)
     target_link_libraries(test_openapi PRIVATE vwedjat_serve nlohmann_json::nlohmann_json)

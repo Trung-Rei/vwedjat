@@ -5,9 +5,9 @@
 //
 //     while (running) {
 //         messages = inbox.get_all(block = idle);   // sleeps only when there is nothing to do, or
-//                                                   // as long as the batch policy waits for more input
+//                                                   // as long as the scheduler waits for more input
 //         process_input_requests(messages);         // new requests, input chunks, aborts
-//         if (scheduler.next_batch(batch)) {        // the scheduler asks the stage's BatchPolicy
+//         if (scheduler.next_batch(batch)) {        // the stage's scheduler picks the batch
 //             outputs = model_runner.run_batch(batch, inputs);
 //             route(outputs);                       // next stage's inbox, or the Coordinator
 //             scheduler.commit(batch);
@@ -17,9 +17,9 @@
 // The loop never waits on IO: other threads only put messages into the inbox, and
 // routing is a direct put into the next stage's inbox.
 
-#include <vwedjat/batch_policy.hpp>
 #include <vwedjat/config.hpp>
 #include <vwedjat/model_runner.hpp>
+#include <vwedjat/scheduler.hpp>
 
 #include "pipeline/messages.hpp"
 
@@ -40,7 +40,7 @@ class Coordinator;
 
 class Stage {
 public:
-    Stage(const StageConfig & config, std::unique_ptr<ModelRunner> model_runner, std::unique_ptr<BatchPolicy> policy,
+    Stage(const StageConfig & config, std::unique_ptr<ModelRunner> model_runner, std::unique_ptr<Scheduler> scheduler,
           Coordinator & coordinator, const std::string & model_name);
     ~Stage(); // stop()
 
@@ -62,7 +62,7 @@ private:
 
     // output of a request: to the next stage, or to the Coordinator when terminal
     void route(const std::string & request_id, const StagePayload & data, bool done);
-    void fail(const std::string & request_id, const std::string & error);
+    void fail(const std::string & request_id, const std::string & error, ErrorKind kind);
 
     struct Waiting { // no free slot yet
         StagePayload data;

@@ -6,7 +6,7 @@
     { "name": "release", "hidden": true, "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
 
     { "name": "cpu",    "hidden": true, "cacheVariables": { "GGML_METAL": "OFF" } },
-    { "name": "cuda",   "hidden": true, "cacheVariables": { "GGML_CUDA": "ON", "GGML_CUDA_GRAPHS": "ON" } },
+    { "name": "cuda",   "hidden": true, "cacheVariables": { "GGML_CUDA": "ON" } },
     { "name": "metal",  "hidden": true, "cacheVariables": { "GGML_METAL": "ON" } },
 
     { "name": "cpu-debug",      "inherits": [ "base", "cpu", "debug" ] },
@@ -23,7 +23,7 @@
                           "CMAKE_INSTALL_RPATH": "$ORIGIN" } },
     { "name": "release-linux-x64-cuda", "inherits": [ "release-linux-x64" ],
       "displayName": "Release package: Linux x64 with CUDA (Turing to Hopper)",
-      "cacheVariables": { "GGML_CUDA": "ON", "GGML_CUDA_GRAPHS": "ON", "CMAKE_CUDA_ARCHITECTURES": "75;80;86;89;90-virtual",
+      "cacheVariables": { "GGML_CUDA": "ON", "CMAKE_CUDA_ARCHITECTURES": "75;80;86;89;90-virtual",
                           "GGML_CUDA_NCCL": "OFF" } },
     { "name": "release-macos-arm64", "inherits": [ "package", "metal" ],
       "displayName": "Release package: macOS 14 or newer on Apple silicon, Metal",

@@ -23,9 +23,11 @@
 #include "models/moshi_s2s_streaming/moshi_s2s_streaming.hpp"
 
 #include <vwedjat/model.hpp>
+#include <vwedjat/schedulers.hpp>
 
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
+#include "scheduling/chunked_session.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -199,9 +201,9 @@ void check_supported(const ModelLoader & ml, const Params & p, size_t n_pieces) 
 
 // Each item is one frame of a stream's PCM -> its user codes. A tail shorter than a
 // frame, at the end of the stream, is dropped: no silence is made up.
-class MimiEncoderModelRunner : public ModelRunner {
+class MoshiMimiEncoderModelRunner : public ModelRunner {
 public:
-    MimiEncoderModelRunner(const Shared & s, int max_slots) {
+    MoshiMimiEncoderModelRunner(const Shared & s, int max_slots) {
         if (!s.device) return; // loaded without weights: run_batch fails
         gr_    = std::make_unique<GraphRunner>(s.device);
         codec_ = std::make_unique<MimiCodec>(s, *gr_, MimiCodec::Side::Encoder, max_slots);
@@ -217,7 +219,7 @@ public:
             const auto & item = batch.items[i];
             out.push_back({item.id, {}, item.phase == Phase::Decode});
             if (out.back().finished) continue;
-            if (item.pos == 0) codec_->reset_slot(item.slot);
+            if (slots_.is_new(item.slot, item.id)) codec_->reset_slot(item.slot);
             const std::vector<float> & pcm = inputs[i].pcm;
             if (int64_t(pcm.size()) > MimiParams::frame_samples) {
                 throw std::logic_error("moshi-s2s-streaming: " + std::to_string(pcm.size()) + " samples for one Mimi frame");
@@ -239,13 +241,14 @@ public:
 private:
     std::unique_ptr<GraphRunner> gr_;
     std::unique_ptr<MimiCodec>   codec_;
+    SlotRequests                 slots_;
 };
 
 // Each item is one frame of user codes -> nothing at a stream's first step, then the
 // aligned output frame before it.
-class LmModelRunner : public ModelRunner {
+class MoshiLmModelRunner : public ModelRunner {
 public:
-    LmModelRunner(const Shared & s, int max_slots)
+    MoshiLmModelRunner(const Shared & s, int max_slots)
         : aligners_(size_t(max_slots), FrameAligner(int(s.p.dep_q), int32_t(s.p.text_card), int32_t(s.p.card))),
           rngs_(size_t(max_slots)) {
         if (!s.device) return;
@@ -265,7 +268,7 @@ public:
             FrameAligner & aligner = aligners_.at(size_t(item.slot));
             // The K/V needs no reset: a step reads only the positions this stream wrote.
             std::mt19937_64 & rng = rngs_.at(size_t(item.slot));
-            if (item.pos == 0) {
+            if (slots_.is_new(item.slot, item.id)) {
                 aligner.reset();
                 rng.seed(kSeed);
             }
@@ -285,12 +288,13 @@ private:
     std::vector<std::mt19937_64> rngs_;
     std::unique_ptr<GraphRunner> gr_;
     std::unique_ptr<Lm>          lm_;
+    SlotRequests                 slots_;
 };
 
 // Each item is one aligned frame (text token + codes) -> its PCM and its text.
-class MimiDecoderModelRunner : public ModelRunner {
+class MoshiMimiDecoderModelRunner : public ModelRunner {
 public:
-    MimiDecoderModelRunner(const Shared & s, int max_slots) : vocab_(s.pieces), n_q_(int(s.p.dep_q)) {
+    MoshiMimiDecoderModelRunner(const Shared & s, int max_slots) : vocab_(s.pieces), n_q_(int(s.p.dep_q)) {
         if (!s.device) return;
         gr_    = std::make_unique<GraphRunner>(s.device);
         codec_ = std::make_unique<MimiCodec>(s, *gr_, MimiCodec::Side::Decoder, max_slots);
@@ -306,7 +310,7 @@ public:
             const auto & item = batch.items[i];
             out.push_back({item.id, {}, item.phase == Phase::Decode});
             if (out.back().finished) continue;
-            if (item.pos == 0) codec_->reset_slot(item.slot);
+            if (slots_.is_new(item.slot, item.id)) codec_->reset_slot(item.slot);
             const std::vector<int32_t> & tokens = inputs[i].tokens;
             if (int(tokens.size()) != 1 + n_q_) {
                 throw std::logic_error("moshi-s2s-streaming: " + std::to_string(tokens.size()) + " tokens for one frame, expected " +
@@ -332,6 +336,43 @@ private:
     int                          n_q_;
     std::unique_ptr<GraphRunner> gr_;
     std::unique_ptr<MimiCodec>   codec_;
+    SlotRequests                 slots_;
+};
+
+//
+// schedulers
+//
+
+// Every stage runs one frame of a stream a step: frame k + 1 needs the state frame k
+// left in the slot. Frames of the same length share a batch, so a graph keeps its shape.
+class MoshiFrameSessionScheduler : public SessionScheduler {
+public:
+    using SessionScheduler::SessionScheduler;
+
+protected:
+    bool    is_ready(const Request & r) const override { return chunked_session::is_ready(r, params().chunk); }
+    int64_t step_units(const Request & r) const override { return chunked_session::step_units(r, params().chunk); }
+    bool    fits(const ScheduleBatch & batch, const Request & r, int64_t n) const override {
+        return chunked_session::same_length(batch, r, n) && SessionScheduler::fits(batch, r, n);
+    }
+};
+
+class MoshiMimiEncoderSessionScheduler : public MoshiFrameSessionScheduler {
+public:
+    using MoshiFrameSessionScheduler::MoshiFrameSessionScheduler;
+    const char * name() const override { return "moshi_mimi_encoder_session_scheduler"; }
+};
+
+class MoshiLmSessionScheduler : public MoshiFrameSessionScheduler {
+public:
+    using MoshiFrameSessionScheduler::MoshiFrameSessionScheduler;
+    const char * name() const override { return "moshi_lm_session_scheduler"; }
+};
+
+class MoshiMimiDecoderSessionScheduler : public MoshiFrameSessionScheduler {
+public:
+    using MoshiFrameSessionScheduler::MoshiFrameSessionScheduler;
+    const char * name() const override { return "moshi_mimi_decoder_session_scheduler"; }
 };
 
 //
@@ -355,6 +396,11 @@ public:
     const char * arch() const override { return "moshi-s2s-streaming"; }
     Task         task() const override { return Task::S2S; }
     uint32_t     sample_rate() const override { return MimiParams::sample_rate; }
+    ModelCapabilities capabilities() const override {
+        ModelCapabilities c;
+        c.conversation = true;
+        return c;
+    }
 
     std::string describe() const override {
         const Params & p = s_.p;
@@ -389,11 +435,18 @@ public:
         }};
     }
 
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        if (stage.name == "mimi_encoder") return std::make_unique<MoshiMimiEncoderSessionScheduler>(stage.params);
+        if (stage.name == "lm") return std::make_unique<MoshiLmSessionScheduler>(stage.params);
+        if (stage.name == "mimi_decoder") return std::make_unique<MoshiMimiDecoderSessionScheduler>(stage.params);
+        throw std::invalid_argument("moshi-s2s-streaming has no stage " + stage.name);
+    }
+
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
         const int slots = stage.params.max_slots;
-        if (stage.name == "mimi_encoder") return std::make_unique<MimiEncoderModelRunner>(s_, slots);
-        if (stage.name == "lm") return std::make_unique<LmModelRunner>(s_, slots);
-        if (stage.name == "mimi_decoder") return std::make_unique<MimiDecoderModelRunner>(s_, slots);
+        if (stage.name == "mimi_encoder") return std::make_unique<MoshiMimiEncoderModelRunner>(s_, slots);
+        if (stage.name == "lm") return std::make_unique<MoshiLmModelRunner>(s_, slots);
+        if (stage.name == "mimi_decoder") return std::make_unique<MoshiMimiDecoderModelRunner>(s_, slots);
         throw std::invalid_argument("moshi-s2s-streaming has no stage " + stage.name);
     }
 

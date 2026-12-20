@@ -120,7 +120,7 @@ void check_total_duration(double duration_s, const AudioChunking & config) {
     char buf[128];
     std::snprintf(buf, sizeof buf, "transcription accepts audio up to %g seconds, got %.3f seconds",
                   config.max_total_audio_s, duration_s);
-    throw ProtocolError(buf);
+    throw ProtocolError(buf, "file", "audio_too_long");
 }
 
 std::vector<ChunkSpan> split_at_quiet_points(const std::vector<float> & waveform, int sample_rate,

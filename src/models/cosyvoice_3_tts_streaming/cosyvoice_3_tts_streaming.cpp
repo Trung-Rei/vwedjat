@@ -11,6 +11,7 @@
 #include "models/cosyvoice_3_tts_streaming/cosyvoice_3_tts_streaming.hpp"
 
 #include <vwedjat/model.hpp>
+#include <vwedjat/schedulers.hpp>
 
 #include "core/model_loader.hpp"
 
@@ -56,9 +57,9 @@ Params load_params(const ModelLoader & ml) {
 //
 
 // Whole requests: text in, text tokens out.
-class PreprocessingModelRunner : public ModelRunner {
+class CosyVoice3PreprocessingModelRunner : public ModelRunner {
 public:
-    explicit PreprocessingModelRunner(const Params & p) : frontend_(p) {}
+    explicit CosyVoice3PreprocessingModelRunner(const Params & p) : frontend_(p) {}
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         std::vector<ModelRunnerOutput> out;
@@ -75,13 +76,13 @@ private:
 };
 
 // Prefill items: text tokens into the KV cache of item.slot. Decode items: one speech token each.
-class TtsEngineModelRunner : public ModelRunner {
+class CosyVoice3TtsEngineModelRunner : public ModelRunner {
 public:
-    explicit TtsEngineModelRunner(const Params & p) : llm_(p) {}
+    explicit CosyVoice3TtsEngineModelRunner(const Params & p) : llm_(p) {}
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         for (const auto & item : batch.items) {
-            if (item.phase == Phase::Prefill && item.pos == 0) {
+            if (slots_.is_new(item.slot, item.id)) {
                 llm_.reset_slot(item.slot);
             }
         }
@@ -105,19 +106,20 @@ public:
     }
 
 private:
-    Llm llm_;
+    Llm          llm_;
+    SlotRequests slots_;
 };
 
 // Chunks of speech tokens in, PCM out; item.slot holds the Flow / HiFT causal state.
-class VocoderModelRunner : public ModelRunner {
+class CosyVoice3VocoderModelRunner : public ModelRunner {
 public:
-    explicit VocoderModelRunner(const Params & p) : flow_(p), hift_(p) {}
+    explicit CosyVoice3VocoderModelRunner(const Params & p) : flow_(p), hift_(p) {}
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) { // TODO: batch the items in one graph
             const auto & item = batch.items[i];
-            if (item.pos == 0) {
+            if (slots_.is_new(item.slot, item.id)) {
                 flow_.reset_slot(item.slot);
                 hift_.reset_slot(item.slot);
             }
@@ -129,8 +131,31 @@ public:
     }
 
 private:
-    Flow flow_;
-    HiFT hift_;
+    Flow         flow_;
+    HiFT         hift_;
+    SlotRequests slots_;
+};
+
+//
+// schedulers: the core ones as they are, for now
+//
+
+class CosyVoice3PreprocessingSimpleScheduler : public SimpleScheduler {
+public:
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "cosyvoice3_preprocessing_simple_scheduler"; }
+};
+
+class CosyVoice3TtsEngineOmniScheduler : public OmniScheduler {
+public:
+    using OmniScheduler::OmniScheduler;
+    const char * name() const override { return "cosyvoice3_tts_engine_omni_scheduler"; }
+};
+
+class CosyVoice3VocoderStreamingVocoderScheduler : public StreamingVocoderScheduler {
+public:
+    using StreamingVocoderScheduler::StreamingVocoderScheduler;
+    const char * name() const override { return "cosyvoice3_vocoder_streaming_vocoder_scheduler"; }
 };
 
 //
@@ -145,6 +170,7 @@ public:
     const char * arch() const override { return "cosyvoice-3-tts-streaming"; }
     Task         task() const override { return Task::TTS; }
     uint32_t     sample_rate() const override { return p_.sample_rate; }
+    ModelCapabilities capabilities() const override { return {false, false, true}; } // transcription, realtime, speech
 
     std::string describe() const override {
         return "LLM " + std::to_string(p_.n_layer) + " layers, d_model " + std::to_string(p_.n_embd) +
@@ -170,10 +196,17 @@ public:
         }};
     }
 
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        if (stage.name == "preprocessing") return std::make_unique<CosyVoice3PreprocessingSimpleScheduler>(stage.params);
+        if (stage.name == "tts_engine")    return std::make_unique<CosyVoice3TtsEngineOmniScheduler>(stage.params);
+        if (stage.name == "vocoder")       return std::make_unique<CosyVoice3VocoderStreamingVocoderScheduler>(stage.params);
+        throw std::invalid_argument("cosyvoice-3-tts-streaming has no stage " + stage.name);
+    }
+
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
-        if (stage.name == "preprocessing") return std::make_unique<PreprocessingModelRunner>(p_);
-        if (stage.name == "tts_engine")    return std::make_unique<TtsEngineModelRunner>(p_);
-        if (stage.name == "vocoder")       return std::make_unique<VocoderModelRunner>(p_);
+        if (stage.name == "preprocessing") return std::make_unique<CosyVoice3PreprocessingModelRunner>(p_);
+        if (stage.name == "tts_engine")    return std::make_unique<CosyVoice3TtsEngineModelRunner>(p_);
+        if (stage.name == "vocoder")       return std::make_unique<CosyVoice3VocoderModelRunner>(p_);
         throw std::invalid_argument("cosyvoice-3-tts-streaming has no stage " + stage.name);
     }
 
@@ -192,7 +225,7 @@ std::unique_ptr<Model> load_cosyvoice_3_tts_streaming(ModelLoader & ml, ggml_bac
     }
     if (device) {
         // TODO: tensor names, once the converter and its format are defined
-        throw std::logic_error("cosyvoice-3-tts-streaming: weight loading is not implemented yet (load with weights = false)");
+        throw NotImplemented("cosyvoice-3-tts-streaming: weight loading is not implemented yet (load with weights = false)");
     }
     return std::make_unique<cosyvoice_3_tts_streaming::CosyVoice3>(ml);
 }

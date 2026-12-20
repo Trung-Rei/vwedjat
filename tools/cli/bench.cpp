@@ -1,12 +1,14 @@
 // vwedjat bench: latency and throughput of a model, from the client's side and from the
 // framework metrics (stage batches, model spans) over the measured rounds only.
 //
-//   ASR:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [--realtime] AUDIO.wav
-//   TTS:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] --text "..."
-//   S2S:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [--realtime] AUDIO.wav
+//   ASR:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [--realtime] [ENGINE ARGS] AUDIO.wav
+//   TTS:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [ENGINE ARGS] --text "..."
+//   S2S:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [--realtime] [ENGINE ARGS] AUDIO.wav
 //
-// Every stream of a round gets the same input; their outputs must be identical,
-// which also checks that streams sharing a stage keep separate state.
+// Every stream of a round gets the same input. Streams that share a batch can still
+// give other outputs: a batch of another size rounds differently, which now and then
+// moves a borderline word. The report counts them; tests/ checks that streams keep
+// separate state.
 //
 // S2S streams are live conversations, fed one model step (the entry stage's chunk) at a
 // time. Output frame k answers once input frame k + 1 is in: its latency is the time
@@ -45,6 +47,7 @@ struct Options {
     int  rounds    = 3;
     bool realtime  = false;
     bool warmup    = true;
+    TaskEngineArgs engine; // --asr.engine.*, --tts.engine.*, --s2s.engine.*
 };
 
 // One request as the client sees it.
@@ -64,9 +67,9 @@ size_t input_piece(const Model & model, int sample_rate) {
 }
 
 // Live conversations an S2S model runs at once: its stages' slots.
-int conversation_slots(const Model & model) {
+int conversation_slots(const PipelineConfig & config) {
     int slots = 0;
-    for (const StageConfig & s : model.pipeline_config().stages) slots = slots ? std::min(slots, s.params.max_slots) : s.params.max_slots;
+    for (const StageConfig & s : config.stages) slots = slots ? std::min(slots, s.params.max_slots) : s.params.max_slots;
     return slots;
 }
 
@@ -150,9 +153,6 @@ std::vector<Run> run_round(Client & client, const Options & o, const std::vector
     for (auto & t : readers) t.join();
     for (const auto & r : runs) {
         if (!r.error.empty()) throw std::runtime_error(r.error);
-        if (r.text != runs[0].text || r.pcm.size() != runs[0].pcm.size()) {
-            throw std::runtime_error("streams of one round gave different outputs");
-        }
     }
     return runs;
 }
@@ -178,6 +178,7 @@ int bench(int argc, char ** argv) {
         else if (a == "--no-warmup")     o.warmup = false;
         else if (a == "--text")          o.text = value();
         else if (a == "--trace")         o.trace_path = value();
+        else if (is_engine_flag(a))      set_engine_arg(o.engine, a, value());
         else if (!a.empty() && a[0] == '-') throw std::invalid_argument("unknown option " + a);
         else if (o.audio_path.empty())   o.audio_path = a;
         else throw std::invalid_argument("more than one input file");
@@ -189,12 +190,13 @@ int bench(int argc, char ** argv) {
     LoadOptions lo;
     lo.device = o.device;
     const auto model = load_model(serve::resolve_model_path(o.source, o.revision, o.download_dir), lo);
-    if (model->task() == Task::S2S && o.n_streams > conversation_slots(*model)) {
-        throw std::invalid_argument(std::string(model->arch()) + " runs at most " + std::to_string(conversation_slots(*model)) +
+    check_engine_args(o.engine, {model->task()});
+    PipelineRunner runner(*model, o.engine);
+    if (model->task() == Task::S2S && o.n_streams > conversation_slots(runner.config())) {
+        throw std::invalid_argument(std::string(model->arch()) + " runs at most " + std::to_string(conversation_slots(runner.config())) +
                                     " conversations at once (its stages' slots); --streams " + std::to_string(o.n_streams) +
                                     " would make the others wait");
     }
-    PipelineRunner runner(*model);
     runner.start();
     Client client(runner);
     const double load_s = seconds(Clock::now() - t_load);
@@ -235,6 +237,7 @@ int bench(int argc, char ** argv) {
     std::vector<double> first, final_, e2e, round_s, frame_latency;
     double audio_in = 0.0, audio_out = 0.0;
     size_t frames_in = 0, frames_out = 0;
+    size_t n_runs = 0, n_differ = 0; // streams whose output is not the first stream's of their round
     std::string text;
     for (int r = 0; r < o.rounds; ++r) {
         const auto runs = run_round(client, o, audio, sample_rate, start);
@@ -251,6 +254,8 @@ int bench(int argc, char ** argv) {
             for (size_t k = 0; k < x.got.size() && k + 1 < x.sent.size(); ++k) {
                 frame_latency.push_back(seconds(x.got[k] - x.sent[k + 1]));
             }
+            n_runs    += 1;
+            n_differ  += x.text != runs[0].text || x.pcm.size() != runs[0].pcm.size();
         }
         round_s.push_back(last);
         text = runs[0].text;
@@ -308,6 +313,9 @@ int bench(int argc, char ** argv) {
     if (s2s) {
         std::printf("frames  %zu in, %zu out (one frame behind per stream)\n", frames_in / size_t(o.rounds),
                     frames_out / size_t(o.rounds));
+    }
+    if (n_differ > 0) {
+        std::printf("differ  %zu of %zu streams gave another output than the first stream of their round\n", n_differ, n_runs);
     }
     if (asr || s2s) std::printf("text    %s\n", text.c_str());
     if (!o.trace_path.empty()) std::printf("trace   %s (open in https://ui.perfetto.dev)\n", o.trace_path.c_str());

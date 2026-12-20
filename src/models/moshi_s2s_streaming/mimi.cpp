@@ -153,9 +153,17 @@ void MimiCodec::begin(const std::vector<int> & slots) {
     slots_ = slots;
     batch_ = int64_t(slots.size());
     ctx_    = gr_.begin();
-    gf_     = ggml_new_graph_custom(ctx_, GraphRunner::kMaxNodes, false);
+    gf_     = nullptr;
+    order_.clear();
     inputs_ = GraphInputs{};
     codes_.clear();
+}
+
+// The graph of what was built, its nodes in the order it was built in: a step's cache
+// writes and histories land where the next one reads them.
+void MimiCodec::finish_graph() {
+    gf_ = gr_.graph(order_.front());
+    for (size_t i = 1; i < order_.size(); ++i) ggml_build_forward_expand(gf_, order_[i]);
 }
 
 ggml_tensor * MimiCodec::memory(const std::string & key, int64_t channels, int64_t length) {
@@ -184,7 +192,7 @@ void MimiCodec::save(const std::string & key, ggml_tensor * x, int64_t start) {
     for (size_t b = 0; b < slots_.size(); ++b) {
         auto * tail = ggml_view_1d(ctx_, x, store->ne[0] * store->ne[1], b * x->nb[2] + size_t(start) * x->nb[1]);
         auto * dst = ggml_view_1d(ctx_, store, tail->ne[0], size_t(slots_[b]) * store->nb[2]);
-        ggml_build_forward_expand(gf_, ggml_cpy(ctx_, tail, dst));
+        order_.push_back(ggml_cpy(ctx_, tail, dst));
     }
 }
 
@@ -261,7 +269,7 @@ ggml_tensor * MimiCodec::transform(ggml_tensor * x) {
             ff = ggml_mul_mat(ctx_, w(p + "linear2.weight"), ggml_gelu_erf(ctx_, ff));
             h = ggml_add(ctx_, h, ggml_mul(ctx_, ff, w(p + "layer_scale_2.scale")));
         }
-        ggml_build_forward_expand(gf_, h); // step 0 before step 1 writes the cache
+        order_.push_back(h); // step 0 before step 1 writes the cache
         h = ggml_reshape_3d(ctx_, h, M::dim, 1, batch_);
         result = result ? ggml_concat(ctx_, result, h, 1) : h;
     }
@@ -291,7 +299,7 @@ ggml_tensor * MimiCodec::build_encode() {
         // nearest code: argmax of 2 x.c - |c|^2
         ggml_tensor * id = ggml_argmax(ctx_, ggml_sub(ctx_, ggml_scale(ctx_, dot, 2), w(at("norm.", i))));
         ggml_set_output(id);
-        ggml_build_forward_expand(gf_, id);
+        order_.push_back(id);
         codes_.push_back(id);
         if (i > 0 && i + 1 < M::n_q) residual_vector = ggml_sub(ctx_, residual_vector, ggml_get_rows(ctx_, table, id));
     }
@@ -327,7 +335,7 @@ ggml_tensor * MimiCodec::build_decode(const std::vector<int32_t> & codes) {
     }
     x = conv(ggml_elu(ctx_, x), "decoder.model.14");
     ggml_set_output(x);
-    ggml_build_forward_expand(gf_, x);
+    order_.push_back(x);
     return x;
 }
 
@@ -338,6 +346,7 @@ std::vector<int32_t> MimiCodec::encode(const std::vector<int> & slots, const flo
     phase.emplace("build");
     begin(slots);
     ggml_tensor * in = build_encode();
+    finish_graph();
     phase.emplace("alloc");
     gr_.alloc(gf_);
     phase.emplace("upload");
@@ -373,6 +382,7 @@ void MimiCodec::decode(const std::vector<int> & slots, const std::vector<int32_t
     phase.emplace("build");
     begin(slots);
     ggml_tensor * out = build_decode(codes);
+    finish_graph();
     phase.emplace("alloc");
     gr_.alloc(gf_);
     phase.emplace("upload");

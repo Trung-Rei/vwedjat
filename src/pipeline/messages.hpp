@@ -42,6 +42,7 @@ struct CompleteMessage {
     std::string from_stage;
     bool        success = true;
     std::string error;
+    ErrorKind   error_kind = ErrorKind::None;
 };
 
 // Unbounded multi-producer queue with one consumer (a stage thread).

@@ -31,8 +31,8 @@
           safetensors folder, or a Hugging Face repo, downloaded once and cached.</li>
         <li><strong>An OpenAI-compatible server.</strong> <code>/v1/audio/transcriptions</code> (with streaming),
           live transcription over <code>/v1/realtime</code>, <code>/v1/audio/speech</code>, a web UI, Swagger docs.</li>
-        <li><strong>Many streams at once.</strong> Each model is a pipeline of stages, each with its own scheduler
-          and batch policy, so requests batch per stage and the stages run side by side.</li>
+        <li><strong>Many streams at once.</strong> Each model is a pipeline of stages, each with its own
+          scheduler, so requests batch per stage and the stages run side by side.</li>
         <li><strong>Measured.</strong> Prometheus metrics, a Chrome trace of every batch and model step, and a
           load client for accuracy and capacity on public test sets.</li>
       </ul>
@@ -42,7 +42,7 @@
         <a class="card feature" href="installation/"><h3>Installation</h3><p>Build for CPU, CUDA or Metal with one CMake preset.</p></a>
         <a class="card feature" href="quickstart/"><h3>Quick start</h3><p>Start the server and call it from curl or the OpenAI SDK.</p></a>
         <a class="card feature" href="server/"><h3>Server API</h3><p>Every endpoint, with requests and responses.</p></a>
-        <a class="card feature" href="architecture/"><h3>Architecture</h3><p>Coordinator, stages, schedulers and batch policies.</p></a>
+        <a class="card feature" href="architecture/"><h3>Architecture</h3><p>Coordinator, stages and schedulers.</p></a>
       </div>
       <nav class="pager" data-docs-pager></nav>
     </article>

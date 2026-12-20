@@ -128,12 +128,21 @@ struct GatedRunner : ModelRunner {
     }
 };
 
+struct GatedAsrSimpleScheduler : SimpleScheduler {
+    using SimpleScheduler::SimpleScheduler;
+    const char * name() const override { return "gated_asr_simple_scheduler"; }
+};
+
 struct GatedAsr : Model {
     const char * arch() const override { return "gated-asr"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return 16000; }
     std::string  describe() const override { return ""; }
+    ModelCapabilities capabilities() const override { return {true, false, false}; }
     PipelineConfig pipeline_config() const override { return {{{"asr", SchedulerKind::Simple, SchedulerParams{}, ""}}}; }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<GatedAsrSimpleScheduler>(stage.params);
+    }
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
         return std::make_unique<GatedRunner>();
     }
@@ -169,6 +178,8 @@ static void test_server() {
 
     const httplib::Result busy = post();
     CHECK(busy && busy->status == 503 && busy->body.find("busy") != std::string::npos);
+    CHECK(busy->get_header_value("Retry-After") == "1");
+    CHECK(busy->body.find("\"code\":\"server_busy\"") != std::string::npos);
     std::printf("refused: %s\n", busy->body.c_str());
 
     {
