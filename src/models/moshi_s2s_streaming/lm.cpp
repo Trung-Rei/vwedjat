@@ -50,6 +50,71 @@ ggml_tensor * rms_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * alpha)
     return ggml_mul(ctx, ggml_rms_norm(ctx, x, kRmsEps), alpha);
 }
 
+// rows first .. first + n of a matrix: the whole matrix when it has just those
+ggml_tensor * rows(ggml_context * ctx, ggml_tensor * w, int64_t first, int64_t n) {
+    if (first == 0 && w->ne[1] == n) return w;
+    return ggml_view_2d(ctx, w, w->ne[0], n, w->nb[1], size_t(first) * w->nb[1]);
+}
+
+// A norm scale of kyutai's checkpoint (BF16 there), as F32 like the GGUF's.
+ggml_tensor * f32_norm(ModelLoader & ml, const std::string & name, int64_t dim) {
+    return ml.computed(name + ".f32", {dim}, ml.read_host(name, {dim}));
+}
+
+// Kyutai's layout: the Temporal Transformer as the GGUF names it; the DepFormer's input
+// and output matrices under their own names, and its layers shared by the steps, with
+// the attention of every step packed into one matrix and a gated feed-forward per step.
+LmWeights declare_kyutai(ModelLoader & ml, const Params & p) {
+    const int64_t dim = p.dim, dep = p.dep_dim;
+    LmWeights w;
+    w.text_emb    = ml.require("text_emb.weight", {dim, int64_t(p.text_card) + 1});
+    w.text_linear = ml.require("text_linear.weight", {dim, p.text_card});
+    w.out_norm    = f32_norm(ml, "out_norm.alpha", dim);
+    for (uint32_t i = 0; i < p.n_q; ++i) {
+        w.emb.push_back(ml.require("emb." + std::to_string(i) + ".weight", {dim, int64_t(p.card) + 1}));
+    }
+    for (uint32_t i = 0; i < p.n_layers; ++i) {
+        const std::string b = "transformer.layers." + std::to_string(i) + ".";
+        LayerWeights l;
+        l.norm1    = f32_norm(ml, b + "norm1.alpha", dim);
+        l.in_proj  = ml.require(b + "self_attn.in_proj_weight", {dim, 3 * dim});
+        l.out_proj = ml.require(b + "self_attn.out_proj.weight", {dim, dim});
+        l.norm2    = f32_norm(ml, b + "norm2.alpha", dim);
+        l.ff_in    = ml.require(b + "gating.linear_in.weight", {dim, 2 * int64_t(p.ffn_dim)});
+        l.ff_out   = ml.require(b + "gating.linear_out.weight", {p.ffn_dim, dim});
+        w.layers.push_back(l);
+    }
+    std::vector<LayerWeights> shared; // norms and packed attention, per DepFormer layer
+    for (uint32_t j = 0; j < p.dep_layers; ++j) {
+        const std::string b = "depformer.layers." + std::to_string(j) + ".";
+        LayerWeights l;
+        l.norm1    = f32_norm(ml, b + "norm1.alpha", dep);
+        l.in_proj  = ml.require(b + "self_attn.in_proj_weight", {dep, int64_t(p.dep_q) * 3 * dep});
+        l.out_proj = ml.require(b + "self_attn.out_proj.weight", {dep, int64_t(p.dep_q) * dep});
+        l.norm2    = f32_norm(ml, b + "norm2.alpha", dep);
+        shared.push_back(l);
+    }
+    for (uint32_t i = 0; i < p.dep_q; ++i) {
+        const std::string n = std::to_string(i);
+        LmWeights::Step s;
+        s.linear_in  = ml.require("depformer_in." + n + ".weight", {dim, dep});
+        s.linear_out = ml.require("linears." + n + ".weight", {dep, p.card});
+        s.emb = i == 0 ? ml.require("depformer_text_emb.weight", {dep, int64_t(p.text_card) + 1})
+                       : ml.require("depformer_emb." + std::to_string(i - 1) + ".weight", {dep, int64_t(p.card) + 1});
+        for (uint32_t j = 0; j < p.dep_layers; ++j) {
+            const std::string b = "depformer.layers." + std::to_string(j) + ".gating." + n + ".";
+            LayerWeights l = shared[j];
+            l.in_row  = int64_t(i) * 3 * dep;
+            l.out_row = int64_t(i) * dep;
+            l.ff_in   = ml.require(b + "linear_in.weight", {dep, 2 * int64_t(p.dep_ffn_dim)});
+            l.ff_out  = ml.require(b + "linear_out.weight", {p.dep_ffn_dim, dep});
+            s.layers.push_back(l);
+        }
+        w.steps.push_back(std::move(s));
+    }
+    return w;
+}
+
 } // namespace
 
 int32_t pick_token(const float * logits, int n, float temp, int top_k, std::mt19937_64 * rng) {
@@ -74,6 +139,7 @@ int32_t pick_token(const float * logits, int n, float temp, int top_k, std::mt19
 }
 
 LmWeights LmWeights::declare(ModelLoader & ml, const Params & p) {
+    if (ml.format() == Format::Safetensors) return declare_kyutai(ml, p);
     const int64_t dim = p.dim, dep = p.dep_dim;
     LmWeights w;
     w.text_emb    = ml.require("text_emb.weight", {dim, int64_t(p.text_card) + 1});
@@ -108,9 +174,10 @@ ggml_tensor * Lm::transformer(ggml_context * ctx, ggml_tensor * x, const std::ve
                               const KvCache & cache, const AttentionBatch & batch) const {
     for (size_t i = 0; i < layers.size(); ++i) {
         const LayerWeights & l = layers[i];
-        ggml_tensor * qkv  = ggml_mul_mat(ctx, l.in_proj, rms_norm(ctx, x, l.norm1));
+        const int64_t dim  = x->ne[0];
+        ggml_tensor * qkv  = ggml_mul_mat(ctx, rows(ctx, l.in_proj, l.in_row, 3 * dim), rms_norm(ctx, x, l.norm1));
         ggml_tensor * attn = attention(ctx, qkv, cache, i, batch);
-        x = ggml_add(ctx, x, ggml_mul_mat(ctx, l.out_proj, attn));
+        x = ggml_add(ctx, x, ggml_mul_mat(ctx, rows(ctx, l.out_proj, l.out_row, dim), attn));
         ggml_tensor * gate = ggml_mul_mat(ctx, l.ff_in, rms_norm(ctx, x, l.norm2));
         x = ggml_add(ctx, x, ggml_mul_mat(ctx, l.ff_out, ggml_swiglu(ctx, gate)));
     }
