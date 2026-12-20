@@ -352,11 +352,11 @@ public:
         // batch runs.
         SchedulerParams enc; // units: PCM samples in, encoder floats out
         enc.max_slots       = 64;
-        enc.max_batch_seqs  = 16;
+        enc.max_batch_size  = 16;
         enc.max_batch_units = int64_t(240) * s_.p.sample_rate; // padded audio per batch (the encoder's scheduler); a longer one runs alone
         SchedulerParams dec; // units: encoder floats in, text bytes out
         dec.max_slots       = 64;
-        dec.max_batch_seqs  = 64;
+        dec.max_batch_size  = 64;
         dec.max_batch_units = int64_t(64) * 30 * 25 * s_.p.joiner_dim; // 64 requests of 30 s at 25 encoder frames per second
         PipelineConfig config{{
             {"encoder", SchedulerKind::Simple, enc, "decoder"},

@@ -20,6 +20,7 @@ add_library(vwedjat STATIC
     pipeline/stage.cpp
     pipeline/coordinator.cpp
     pipeline/runner.cpp
+    pipeline/engine_args.cpp
     pipeline/client.cpp
 
     models/registry.cpp

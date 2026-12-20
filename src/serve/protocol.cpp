@@ -56,11 +56,13 @@ json model_card(const std::string & name, const Model & model) {
             {"arch", model.arch()}, {"task", to_string(model.task())}};
 }
 
-json model_info(const std::string & name, const Model & model) {
+json model_info(const std::string & name, const Model & model, const PipelineConfig & config) {
     json stages = json::array();
-    for (const StageConfig & s : model.pipeline_config().stages) {
+    for (const StageConfig & s : config.stages) {
         stages.push_back({{"name", s.name}, {"scheduler", stage_scheduler(model, s)->name()},
-                          {"next", s.next.empty() ? json(nullptr) : json(s.next)}});
+                          {"next", s.next.empty() ? json(nullptr) : json(s.next)},
+                          {"max_slots", s.params.max_slots}, {"max_batch_size", s.params.max_batch_size},
+                          {"max_batch_units", s.params.max_batch_units}});
     }
     return {{"id", name}, {"arch", model.arch()}, {"task", to_string(model.task())}, {"sample_rate", model.sample_rate()},
             {"capabilities", to_strings(model.capabilities())}, {"details", model.describe()}, {"stages", stages}};

@@ -58,7 +58,7 @@ struct SpeechToTextForm {
 
 // GET /v1/models, GET /model_info
 nlohmann::json model_card(const std::string & name, const Model & model);
-nlohmann::json model_info(const std::string & name, const Model & model);
+nlohmann::json model_info(const std::string & name, const Model & model, const PipelineConfig & config);
 
 // {"message", "type", "param", "code"}: type is invalid_request_error below status 500 and
 // server_error from 500; param is null when no field is at fault

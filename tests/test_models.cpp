@@ -114,13 +114,13 @@ static void check_nemotron(const Model & m) {
     const int64_t chunk = enc.chunk / 32, frame = chunk / 16; // a stream gives a call up to 32 chunks
     CHECK(chunk * 32 == enc.chunk && frame * 16 == chunk);
     std::vector<RequestId> ids;
-    for (int i = 0; i < enc.max_batch_seqs + 1; ++i) {
+    for (int i = 0; i < enc.max_batch_size + 1; ++i) {
         ids.push_back(s.submit());
         s.push_input(ids.back(), 8 * frame);
     }
     ScheduleBatch batch;
     CHECK(s.next_batch(batch));
-    CHECK(int(batch.items.size()) == enc.max_batch_seqs); // streams share a batch, up to max_batch_seqs
+    CHECK(int(batch.items.size()) == enc.max_batch_size); // streams share a batch, up to max_batch_size
     CHECK(batch.items[0].n_units == 8 * frame);
     s.commit(batch);
     CHECK(s.next_batch(batch)); // the one that found no place
@@ -184,6 +184,39 @@ static void check_nemotron(const Model & m) {
     }
     for (const StageConfig & stage : config.stages) {
         CHECK(stage.params.max_slots == SchedulerParams{}.max_slots); // the engine's limit: nothing in the model needs another
+    }
+
+    // a batch larger than a round's 32 files (--asr.engine.max_batch_size 256): the files
+    // past them wait for the next round, and are the first of it
+    {
+        TaskEngineArgs args;
+        args.asr.max_slots      = 256;
+        args.asr.max_batch_size = 256;
+        const StageConfig encoder = resolve_pipeline_config(m, args).stages[1];
+        const auto        e_ptr   = stage_scheduler(m, encoder);
+        Scheduler &       e       = *e_ptr;
+        std::vector<RequestId> files;
+        for (int i = 0; i < 40; ++i) {
+            files.push_back(e.submit());
+            e.push_input(files.back(), (9 + 16 * 9) * frame, /*close =*/ true); // 10 chunks
+        }
+        ScheduleBatch round;
+        CHECK(e.next_batch(round));
+        CHECK(round.items.size() == 32);
+        for (const BatchItem & x : round.items) CHECK(x.n_units == 9 * frame); // a chunk each
+        std::vector<RequestId> left;
+        for (RequestId id : files) {
+            if (std::none_of(round.items.begin(), round.items.end(), [&](const BatchItem & x) { return x.id == id; })) {
+                left.push_back(id);
+            }
+        }
+        CHECK(left.size() == 8);
+        e.commit(round);
+        CHECK(e.next_batch(round));
+        CHECK(round.items.size() == 32);
+        for (RequestId id : left) {
+            CHECK(std::any_of(round.items.begin(), round.items.end(), [&](const BatchItem & x) { return x.id == id; }));
+        }
     }
 
     PipelineRunner runner(m);                         // every stage gets a model runner

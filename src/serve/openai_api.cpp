@@ -552,7 +552,7 @@ void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool e
     });
     app.Get("/model_info", [&models](const httplib::Request &, httplib::Response & res) {
         json data = json::array();
-        for (const auto & m : models) data.push_back(model_info(m.name, *m.model));
+        for (const auto & m : models) data.push_back(model_info(m.name, *m.model, m.runner->config()));
         send_json(res, {{"models", data}});
     });
     app.Post("/v1/audio/transcriptions", [&models](const httplib::Request & req, httplib::Response & res) {

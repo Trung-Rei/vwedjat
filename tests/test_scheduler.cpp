@@ -124,7 +124,7 @@ struct TestAsrSessionScheduler : SessionScheduler {
 static void test_chunked_session() {
     SchedulerParams p;
     p.chunk          = 4;
-    p.max_batch_seqs = 2;
+    p.max_batch_size = 2;
     auto s = std::make_unique<TestAsrSessionScheduler>(p);
 
     const RequestId a = s->submit();

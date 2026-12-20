@@ -291,7 +291,7 @@ namespace {
 // units: an encoder chunk is complete (first_chunk_mel() - 1) * hop_length + n_fft / 2
 // samples into a stream and every chunk_samples() from there, so a front end that waited
 // for whole chunks of samples would hold each chunk back by the rest of one. Once the input
-// is consumed, one Decode item flushes the stream. A batch is bounded by max_batch_seqs
+// is consumed, one Decode item flushes the stream. A batch is bounded by max_batch_size
 // alone: a stream costs one item whatever its step holds.
 class NemotronFeaturesSessionScheduler : public SessionScheduler {
 public:
@@ -328,7 +328,7 @@ public:
 
     void plan(const std::vector<const Request *> & ready, const SchedulerParams & params) {
         units_.clear();
-        const size_t n = std::min(ready.size(), size_t(params.max_batch_seqs));
+        const size_t n = std::min(ready.size(), size_t(params.max_batch_size));
         int64_t files = 0;
         for (size_t i = 0; i < n; ++i) files += waiting(*ready[i]) > 1;
         int64_t share = params.chunk / step_;
@@ -350,8 +350,12 @@ public:
         }
     }
 
-    int64_t units(const Request & r) const { return units_.at(r.id); }
-    bool    planned(const Request & r) const { return units_.count(r.id) != 0; }
+    // 0 for a request this step left out (a file past the round's): fits() then refuses it
+    int64_t units(const Request & r) const {
+        const auto it = units_.find(r.id);
+        return it == units_.end() ? 0 : it->second;
+    }
+    bool planned(const Request & r) const { return units_.count(r.id) != 0; }
 
 private:
     int64_t chunks(int64_t units) const { return units >= first_ ? (units - first_) / step_ + 1 : 0; }
@@ -487,7 +491,7 @@ public:
     NemotronEncoderModelRunner(const Shared & s, const SchedulerParams & params) : s_(s), streams_(size_t(params.max_slots)) {
         if (!s.device) return; // loaded without weights: run_batch fails
         gr_      = std::make_unique<GraphRunner>(s.device);
-        encoder_ = std::make_unique<Encoder>(s, *gr_, params.max_slots, params.max_batch_seqs);
+        encoder_ = std::make_unique<Encoder>(s, *gr_, params.max_slots, params.max_batch_size);
 
         // TODO: the language from the request ("language" param) once stages see request params
         const auto it = s.prompt_ids.find("auto");
@@ -732,7 +736,7 @@ public:
         if (stage.name == "decoder") {
             const int64_t step = p.chunk_enc() * p.joint_dim;
             return std::make_unique<NemotronDecoderStreamingSimpleScheduler>(
-                stage.params, ChunkRounds(step, step, stage.params.max_batch_seqs * int64_t(kDecodeChunks)));
+                stage.params, ChunkRounds(step, step, stage.params.max_batch_size * int64_t(kDecodeChunks)));
         }
         throw std::invalid_argument("nemotron-3.5-asr-streaming has no stage " + stage.name);
     }

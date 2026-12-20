@@ -17,7 +17,7 @@ Clock::duration SimpleScheduler::select(const std::vector<const Request *> & can
     if (wait > Clock::duration::zero()) return wait;
 
     for (const Request * r : ready) {
-        if (int(out.items.size()) >= params().max_batch_seqs) break;
+        if (int(out.items.size()) >= params().max_batch_size) break;
         if (!out.empty() && !fits(out, *r, r->n_pending)) break;
         out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, r->n_pending});
     }

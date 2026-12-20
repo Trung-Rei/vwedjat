@@ -85,7 +85,7 @@ struct ScheduleBatch {
 // schedulers and by the hooks models write.
 struct SchedulerParams {
     int     max_slots       = 64;   // requests alive at once (states in memory)
-    int     max_batch_seqs  = 16;   // items per batch
+    int     max_batch_size  = 16;   // items per batch
     int64_t max_batch_units = 4096; // units per batch
     int64_t chunk           = 1;    // StreamingVocoder, chunked sessions (streaming ASR): units per step
     int64_t first_chunk     = 0;    // StreamingVocoder: first step, 0 = same as chunk
