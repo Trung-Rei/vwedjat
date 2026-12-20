@@ -190,11 +190,19 @@ Checkpoints:
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
-- **Moshi:** one GGUF holding the LM, Mimi and the tokenizer's pieces, written by
-  `tools/convert/moshi_to_gguf.py` from [kyutai/moshiko-pytorch-bf16](https://huggingface.co/kyutai/moshiko-pytorch-bf16)
-  (or moshika). The keys in `moshi_s2s_streaming.cpp` define what it writes; a Moshi GGUF
-  without Mimi is refused. Each slot of the `lm` stage holds 3000 MiB of F32 K/V, so the
-  stages keep 2 slots.
+- **Moshi, safetensors (BF16):** kyutai's files from
+  [kyutai/moshiko-pytorch-bf16](https://huggingface.co/kyutai/moshiko-pytorch-bf16) (or moshika)
+  as they are: `model.safetensors` (the LM), the Mimi checkpoint and the SentencePiece model,
+  in one folder with a `config.json` of the LM's arguments in kyutai's format (`MOSHI_7B` in
+  `tools/convert/moshi_to_gguf.py`) plus `"model_type": "moshi"`; kyutai's repo has none, and
+  `"tokenizer_name"` names the SentencePiece model if it is not `tokenizer_spm_32k_3.model`.
+  The model reads kyutai's names and layouts: the DepFormer's attention packed for all steps in
+  one matrix per layer (each step reads its rows), Mimi's convolutions relaid and its
+  codebooks computed from the EMA sums at load time.
+- **Moshi, GGUF (Q8_0):** one file holding the LM, Mimi and the tokenizer's pieces, written by
+  `tools/convert/moshi_to_gguf.py` from the same files. The keys in `moshi_s2s_streaming.cpp`
+  define what it writes; a Moshi GGUF without Mimi is refused.
+- Moshi: each slot of the `lm` stage holds 3000 MiB of F32 K/V, so the stages keep 2 slots.
 
 ## Layout
 

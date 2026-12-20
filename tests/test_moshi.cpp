@@ -12,6 +12,9 @@
 //     text.txt        cut -d' ' -f1 lm_codes.txt | moshi-ggml --text TOKENIZER.model
 //                     (--audio prints the same text to stderr, mixed with ggml's logs)
 //   VWEDJAT_TEST_DEVICE=<device, e.g. CPU>   (default: the first GPU, else the CPU)
+//   VWEDJAT_TEST_MOSHI_SAFETENSORS=<folder of kyutai's files and a config.json>: its weights
+//     against the GGUF's (the same bytes for the same type, else within a Q8_0 step), then
+//     the test above on it (on a GPU: its BF16 LM need not give the Q8_0 reference's codes)
 //
 // On the CPU, codes and text tokens must match exactly and PCM within kPcmTolerance. On
 // a GPU, codes and tokens are only reported, and the decoder's PCM is held to
@@ -21,13 +24,16 @@
 
 #include "core/backend.hpp"
 #include "core/graph.hpp"
+#include "core/model_loader.hpp"
 #include "layers/sampling.hpp"
 #include "models/moshi_s2s_streaming/moshi_s2s_streaming.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
@@ -35,9 +41,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace vwedjat;
+namespace fs = std::filesystem;
 using moshi_s2s_streaming::FrameAligner;
 using moshi_s2s_streaming::pick_token;
 using moshi_s2s_streaming::Vocab;
@@ -341,6 +349,33 @@ static void test_lm_frame() {
         }
     }
 
+    // Kyutai's checkpoint packs the DepFormer attention of every step into one matrix
+    // per layer: the same values, read through each step's rows, give the same frames.
+    {
+        Shared packed = s;
+        StateBuffer packed_weights(4);
+        const int64_t dep = p.dep_dim, n = p.dep_q;
+        ggml_tensor * in_proj  = ggml_new_tensor_2d(packed_weights.ctx(), GGML_TYPE_F32, dep, n * 3 * dep);
+        ggml_tensor * out_proj = ggml_new_tensor_2d(packed_weights.ctx(), GGML_TYPE_F32, dep, n * dep);
+        packed_weights.allocate(s.device, "packed DepFormer attention");
+        for (int64_t i = 0; i < n; ++i) {
+            LayerWeights & l = packed.lm.steps[size_t(i)].layers[0];
+            for (auto [from, to, row] : {std::tuple{l.in_proj, in_proj, i * 3 * dep}, std::tuple{l.out_proj, out_proj, i * dep}}) {
+                std::vector<float> data(size_t(ggml_nelements(from)));
+                ggml_backend_tensor_get(from, data.data(), 0, ggml_nbytes(from));
+                ggml_backend_tensor_set(to, data.data(), size_t(row) * to->nb[1], ggml_nbytes(from));
+            }
+            l.in_proj = in_proj;
+            l.out_proj = out_proj;
+            l.in_row = i * 3 * dep;
+            l.out_row = i * dep;
+        }
+        packed.sampling.greedy = true;
+        Lm lm(packed, gr, 1);
+        std::mt19937_64 rng(43);
+        CHECK(lm.step(0, 0, std::vector<int32_t>(size_t(p.n_inputs()), 0), rng) == best);
+    }
+
     metrics::set_thread_labels("", "");
 }
 
@@ -551,7 +586,193 @@ static Speech run_chain(const Model & model, const std::vector<StagePayload> & p
     return out;
 }
 
-static void test_checkpoint(const std::string & path, const std::string & ref) {
+// A SentencePiece model as protobuf: a trainer spec, then each piece with a score and a type.
+static std::string sentencepiece_model(const std::vector<std::string> & pieces) {
+    auto delimited = [](int field, const std::string & bytes) {
+        CHECK(bytes.size() < 128);
+        return std::string{char(field << 3 | 2), char(bytes.size())} + bytes;
+    };
+    std::string out = delimited(2, std::string("\x08\x01", 2)); // trainer_spec {model_type: 1}
+    for (const std::string & piece : pieces) {
+        const std::string score("\x15\x00\x00\x80\xbf", 5); // -1.0f
+        out += delimited(1, delimited(1, piece) + score + std::string("\x18\x01", 2));
+    }
+    return out + delimited(3, ""); // normalizer_spec
+}
+
+static void write_file(const fs::path & path, const std::string & bytes) {
+    std::ofstream(path, std::ios::binary) << bytes;
+}
+
+static void test_sentencepiece(const fs::path & dir) {
+    using moshi_s2s_streaming::read_sentencepiece_pieces;
+    fs::create_directories(dir);
+    const std::vector<std::string> pieces{"<unk>", "\xe2\x96\x81hi", "!", "<pad>"};
+    const std::string model = sentencepiece_model(pieces);
+    write_file(dir / "ok.model", model);
+    CHECK(read_sentencepiece_pieces((dir / "ok.model").string()) == pieces);
+
+    const auto refused = [&](const std::string & name, const std::string & bytes, const std::string & message) {
+        write_file(dir / name, bytes);
+        try {
+            read_sentencepiece_pieces((dir / name).string());
+        } catch (const std::runtime_error & e) {
+            const std::string what = e.what();
+            return what.find(name) != std::string::npos && what.find(message) != std::string::npos;
+        }
+        return false;
+    };
+    CHECK(refused("cut.model", model.substr(0, model.size() - 4), "past the end"));
+    CHECK(refused("empty.model", "", "no pieces"));
+    CHECK(refused("nopiece.model", std::string("\x0a\x02\x18\x01", 4), "without a piece"));
+    CHECK(refused("group.model", std::string("\x0b", 1), "wire type 3"));
+}
+
+// kyutai's config.json for a Moshi of the GGUF test checkpoint's sizes (test_models)
+static std::string kyutai_config(const std::string & change = {}) {
+    std::string config = R"({"dim": 256, "text_card": 4, "existing_text_padding_id": 3, "n_q": 16, "dep_q": 8,
+        "card": 2048, "num_heads": 4, "num_layers": 2, "hidden_scale": 4.125, "causal": true, "layer_scale": null,
+        "context": 3000, "max_period": 10000, "gating": "silu", "norm": "rms_norm_f32", "positional_embedding": "rope",
+        "depformer_dim": 128, "depformer_dim_feedforward": 528, "depformer_num_heads": 4, "depformer_num_layers": 1,
+        "depformer_multi_linear": true, "depformer_context": 8, "depformer_gating": "silu", "depformer_pos_emb": "none",
+        "depformer_weights_per_step": true, "delays": [0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1],
+        "model_type": "moshi", "tokenizer_name": "tok.model")";
+    return config + change + "}";
+}
+
+static fs::path write_kyutai_dir(const fs::path & dir, const std::string & config) {
+    fs::create_directories(dir);
+    std::ofstream(dir / "config.json") << config;
+    write_file(dir / "tok.model", sentencepiece_model({"<unk>", "\xe2\x96\x81hi", "!", "<pad>"}));
+    const std::string header = R"({"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})";
+    std::string file;
+    for (int i = 0; i < 8; ++i) file += char((header.size() >> (8 * i)) & 0xff);
+    write_file(dir / "model.safetensors", file + header + std::string(4, '\0'));
+    return dir;
+}
+
+static void test_kyutai_config(const fs::path & dir) {
+    using namespace moshi_s2s_streaming;
+    LoadOptions header_only;
+    header_only.weights = false;
+
+    const fs::path ok = write_kyutai_dir(dir / "kyutai", kyutai_config());
+    const auto ml = ModelLoader::open(ok.string());
+    const Params p = load_params(*ml);
+    // the GGUF's moshi.* keys of the same model
+    CHECK(p.dim == 256 && p.text_card == 4 && p.card == 2048 && p.n_q == 16 && p.dep_q == 8);
+    CHECK(p.n_layers == 2 && p.n_heads == 4 && p.context == 3000 && p.ffn_dim == 704);
+    CHECK(p.dep_dim == 128 && p.dep_layers == 1 && p.dep_heads == 4 && p.dep_ffn_dim == 352 && p.acoustic_delay == 1);
+    CHECK(load_pieces(*ml).size() == 4);
+    const auto model = load_model(ok.string(), header_only);
+    CHECK(std::string(model->arch()) == "moshi-s2s-streaming" && model->capabilities().conversation);
+
+    const auto refused = [&](const std::string & name, const std::string & config, const std::string & message) {
+        const fs::path folder = write_kyutai_dir(dir / name, config);
+        try {
+            load_model(folder.string(), header_only);
+        } catch (const std::runtime_error & e) {
+            const std::string what = e.what();
+            if (what.find(message) == std::string::npos) std::fprintf(stderr, "%s: %s\n", name.c_str(), e.what());
+            return what.find(message) != std::string::npos;
+        }
+        return false;
+    };
+    CHECK(refused("kyutai_gating", kyutai_config(R"(, "gating": "none")"), "config gating is none"));
+    CHECK(refused("kyutai_norm", kyutai_config(R"(, "norm": "layer_norm")"), "config norm is layer_norm"));
+    CHECK(refused("kyutai_delays", kyutai_config(R"(, "delays": [0, 0, 2, 2, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2, 2, 2, 2])"),
+                  "acoustic_delay 2"));
+    CHECK(refused("kyutai_delay", kyutai_config(R"(, "delays": [0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0])"),
+                  "config delays.16 is 0, expected 1"));
+    CHECK(refused("kyutai_short", kyutai_config(R"(, "delays": [0, 0, 1])"), "config delays has 3 entries"));
+    CHECK(refused("kyutai_vocab", kyutai_config(R"(, "text_card": 5)"), "4 tokenizer pieces"));
+    CHECK(refused("kyutai_tokenizer", kyutai_config(R"(, "tokenizer_name": "missing.model")"), "missing.model"));
+    // transformers' Moshi has the same model_type, other keys and weights: not this model
+    CHECK(refused("transformers", R"({"model_type": "moshi", "hidden_size": 4096})", "no model"));
+}
+
+// The weights of a model folder (kyutai's names) against the GGUF's: the LM's in the same
+// type byte for byte (the DepFormer's packed attention through each step's rows), else within
+// a Q8_0 step; Mimi's, relaid and computed here, against the converter's.
+static void test_safetensors_weights(const std::string & gguf, const std::string & folder) {
+    using namespace moshi_s2s_streaming;
+    const auto a = ModelLoader::open(gguf), b = ModelLoader::open(folder);
+    const Params pa = load_params(*a), pb = load_params(*b);
+    CHECK(pa.dim == pb.dim && pa.text_card == pb.text_card && pa.card == pb.card && pa.n_q == pb.n_q && pa.dep_q == pb.dep_q);
+    CHECK(pa.n_layers == pb.n_layers && pa.n_heads == pb.n_heads && pa.context == pb.context && pa.ffn_dim == pb.ffn_dim);
+    CHECK(pa.dep_dim == pb.dep_dim && pa.dep_layers == pb.dep_layers && pa.dep_heads == pb.dep_heads);
+    CHECK(pa.dep_ffn_dim == pb.dep_ffn_dim && pa.acoustic_delay == pb.acoustic_delay);
+    CHECK(load_pieces(*a) == load_pieces(*b));
+
+    const LmWeights la = LmWeights::declare(*a, pa), lb = LmWeights::declare(*b, pb);
+    const MimiWeights ma = MimiWeights::declare(*a), mb = MimiWeights::declare(*b);
+    const auto cpu = find_device("CPU");
+    const auto wa = a->load(cpu), wb = b->load(cpu);
+
+    // the values of rows first .. first + n of t
+    const auto values = [](const ggml_tensor * t, int64_t first, int64_t n) {
+        std::vector<uint8_t> raw(size_t(n) * t->nb[1]);
+        ggml_backend_tensor_get(t, raw.data(), size_t(first) * t->nb[1], raw.size());
+        std::vector<float> out(size_t(n * t->ne[0]));
+        if (t->type == GGML_TYPE_F32) std::memcpy(out.data(), raw.data(), raw.size());
+        else ggml_get_type_traits(t->type)->to_float(raw.data(), out.data(), int64_t(out.size()));
+        return std::make_pair(raw, out);
+    };
+    size_t exact = 0, close = 0;
+    float worst = 0;
+    std::string worst_name;
+    // tolerance: relative to the largest value, as a quantization step is
+    const auto compare = [&](const std::string & name, const ggml_tensor * x, const ggml_tensor * y, int64_t y_row, float tolerance) {
+        const int64_t n = x->ne[1] * x->ne[2] * x->ne[3];
+        CHECK(x->ne[0] == y->ne[0]);
+        const auto [rx, vx] = values(x, 0, n);
+        const auto [ry, vy] = values(y, y_row, n);
+        if (x->type == y->type && rx == ry) {
+            ++exact;
+            return;
+        }
+        float scale = 0, diff = 0;
+        for (size_t i = 0; i < vx.size(); ++i) {
+            scale = std::max(scale, std::fabs(vx[i]));
+            diff = std::max(diff, std::fabs(vx[i] - vy[i]));
+        }
+        const float rel = scale > 0 ? diff / scale : diff;
+        if (rel > worst) worst = rel, worst_name = name;
+        if (rel > tolerance) std::fprintf(stderr, "%s: max |gguf - safetensors| %g of max |gguf| %g\n", name.c_str(), double(diff), double(scale));
+        CHECK(rel <= tolerance);
+        ++close;
+    };
+    const float lm_tolerance = la.text_emb->type == lb.text_emb->type ? 0.0f : 1.0f / 64;
+    const auto layer = [&](const std::string & name, const LayerWeights & x, const LayerWeights & y) {
+        compare(name + "norm1", x.norm1, y.norm1, 0, 0.0f);
+        compare(name + "in_proj", x.in_proj, y.in_proj, y.in_row, lm_tolerance);
+        compare(name + "out_proj", x.out_proj, y.out_proj, y.out_row, lm_tolerance);
+        compare(name + "norm2", x.norm2, y.norm2, 0, 0.0f);
+        compare(name + "ff_in", x.ff_in, y.ff_in, 0, lm_tolerance);
+        compare(name + "ff_out", x.ff_out, y.ff_out, 0, lm_tolerance);
+    };
+    compare("text_emb", la.text_emb, lb.text_emb, 0, lm_tolerance);
+    compare("text_linear", la.text_linear, lb.text_linear, 0, lm_tolerance);
+    compare("out_norm", la.out_norm, lb.out_norm, 0, 0.0f);
+    for (size_t i = 0; i < la.emb.size(); ++i) compare("emb." + std::to_string(i), la.emb[i], lb.emb[i], 0, lm_tolerance);
+    for (size_t i = 0; i < la.layers.size(); ++i) layer("layers." + std::to_string(i) + ".", la.layers[i], lb.layers[i]);
+    for (size_t i = 0; i < la.steps.size(); ++i) {
+        const std::string step = "steps." + std::to_string(i) + ".";
+        compare(step + "linear_in", la.steps[i].linear_in, lb.steps[i].linear_in, 0, lm_tolerance);
+        compare(step + "linear_out", la.steps[i].linear_out, lb.steps[i].linear_out, 0, lm_tolerance);
+        compare(step + "emb", la.steps[i].emb, lb.steps[i].emb, 0, lm_tolerance);
+        for (size_t j = 0; j < la.steps[i].layers.size(); ++j) {
+            layer(step + "layers." + std::to_string(j) + ".", la.steps[i].layers[j], lb.steps[i].layers[j]);
+        }
+    }
+    CHECK(ma.tensors.size() == mb.tensors.size());
+    for (const auto & [name, x] : ma.tensors) compare("mimi." + name, x, mb.get(name), 0, 1e-6f);
+    std::printf("weights: %zu tensors the same, %zu within tolerance (worst %s, %g of its largest value)\n", exact, close,
+                worst_name.c_str(), double(worst));
+}
+
+// batch_exact: a row computes the same alone as beside another (not BF16 weights on CUDA)
+static void test_checkpoint(const std::string & path, const std::string & ref, bool batch_exact = true) {
     LoadOptions opts;
     const char * dev_name = std::getenv("VWEDJAT_TEST_DEVICE");
     if (dev_name) opts.device = dev_name;
@@ -729,7 +950,11 @@ static void test_checkpoint(const std::string & path, const std::string & ref) {
         client.close_session(b);
         const Speech sa = receive(client, a);
         const Speech sb = receive(client, b);
-        CHECK(sa.pcm == chained.pcm && sa.text == chained.text);
+        if (batch_exact) {
+            CHECK(sa.pcm == chained.pcm && sa.text == chained.text);
+        } else {
+            CHECK(sa.pcm.size() == chained.pcm.size());
+        }
         CHECK(sb.pcm.size() == chained.pcm.size() && sb.pcm != chained.pcm); // B is another stream
 
         const std::string c = client.open_session();
@@ -741,7 +966,8 @@ static void test_checkpoint(const std::string & path, const std::string & ref) {
     runner.stop();
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    const fs::path dir = fs::path(argc > 1 ? argv[1] : ".") / "moshi";
     test_frame_aligner();
     test_vocab();
     test_pick_token();
@@ -749,16 +975,22 @@ int main() {
     test_lm_frame();
     test_attention_wrap();
     test_set_sampling();
+    test_sentencepiece(dir);
+    test_kyutai_config(dir);
 
     const char * path = std::getenv("VWEDJAT_TEST_MOSHI");
     const char * ref  = std::getenv("VWEDJAT_TEST_MOSHI_REF");
+    const char * folder = std::getenv("VWEDJAT_TEST_MOSHI_SAFETENSORS");
     if (!path || !ref) {
         std::printf("checkpoint test skipped (set VWEDJAT_TEST_MOSHI and VWEDJAT_TEST_MOSHI_REF)\n");
         return 0;
     }
     init_backends();
     try {
+        if (folder) test_safetensors_weights(path, folder);
         test_checkpoint(path, ref);
+        // kyutai's LM is BF16, whose CUDA matmuls pick another kernel for two rows than for one
+        if (folder) test_checkpoint(folder, ref, /*batch_exact =*/ false);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

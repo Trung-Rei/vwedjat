@@ -20,6 +20,7 @@
 
 #include "core/graph.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -34,6 +35,78 @@ constexpr float kNormEps = 1e-5f;
 
 std::string at(const char * prefix, int i) { return prefix + std::to_string(i); }
 
+std::string shape_str(const std::vector<int64_t> & shape) {
+    std::string s = "{";
+    for (size_t i = 0; i < shape.size(); ++i) s += (i ? ", " : "") + std::to_string(shape[i]);
+    return s + "}";
+}
+
+// How a Mimi weight of kyutai's checkpoint maps onto ours.
+enum class Layout {
+    kAsIs,     // the same values in the same order
+    kConv,     // [out, in, kernel] -> [out, kernel * in]
+    kConvTr,   // [in, out, kernel] -> [kernel * out, in]
+    kUpsample, // [channels, 1, kernel] -> [kernel, channels]
+};
+
+// The values of kyutai's conv weight `theirs` in our layout, of our shape (ggml order).
+std::vector<float> relaid(ModelLoader & ml, const std::string & theirs, const std::vector<int64_t> & shape, Layout layout) {
+    const TensorInfo * info = ml.find_tensor(theirs);
+    if (!info) throw std::runtime_error(ml.path() + ": missing tensor '" + theirs + "'");
+    const std::vector<int64_t> & s = info->shape; // ggml order: {kernel, in, out}, {kernel, out, in}, {kernel, 1, ch}
+    const int64_t k = s.size() == 3 ? s[0] : 0, a = s.size() == 3 ? s[1] : 0, b = s.size() == 3 ? s[2] : 0;
+    const std::vector<int64_t> expected = layout == Layout::kConv   ? std::vector<int64_t>{k * a, b}
+                                        : layout == Layout::kConvTr ? std::vector<int64_t>{b, k * a}
+                                                                    : std::vector<int64_t>{b, a == 1 ? k : 0};
+    if (expected != shape) {
+        throw std::runtime_error(ml.path() + ": tensor " + theirs + " of shape " + shape_str(s) + " gives Mimi " +
+                                 shape_str(expected) + ", expected " + shape_str(shape));
+    }
+    const std::vector<float> src = ml.read_host(theirs, s);
+    std::vector<float> dst(src.size());
+    for (int64_t o = 0; o < b; ++o) {
+        for (int64_t c = 0; c < a; ++c) {
+            for (int64_t t = 0; t < k; ++t) {
+                const float v = src[size_t((o * a + c) * k + t)];
+                if (layout == Layout::kConv) {
+                    dst[size_t((o * k + t) * a + c)] = v;     // out o, in c, tap t
+                } else if (layout == Layout::kConvTr) {
+                    dst[size_t((t * a + c) * b + o)] = v;     // in o, out c, tap t
+                } else {
+                    dst[size_t(t * b + o)] = v;               // channel o, tap t
+                }
+            }
+        }
+    }
+    return dst;
+}
+
+struct Codebook {
+    std::vector<float> table; // [card, codebook_dim]
+    std::vector<float> norm;  // squared norm of each code
+};
+
+// An EMA codebook as inference uses it: the sum of the vectors assigned to each code over
+// its usage (EuclideanCodebook.embedding, epsilon 1e-5).
+Codebook ema_codebook(ModelLoader & ml, const std::string & prefix) {
+    using M = MimiParams;
+    Codebook book;
+    book.table = ml.read_host(prefix + "embedding_sum", {M::codebook_dim, M::card});
+    const std::vector<float> usage = ml.read_host(prefix + "cluster_usage", {M::card});
+    book.norm.resize(size_t(M::card));
+    for (int64_t i = 0; i < M::card; ++i) {
+        const float n = std::max(usage[size_t(i)], 1e-5f);
+        double sq = 0;
+        for (int64_t d = 0; d < M::codebook_dim; ++d) {
+            float & v = book.table[size_t(i * M::codebook_dim + d)];
+            v /= n;
+            sq += double(v) * v;
+        }
+        book.norm[size_t(i)] = float(sq);
+    }
+    return book;
+}
+
 } // namespace
 
 ggml_tensor * MimiWeights::get(const std::string & name) const {
@@ -44,18 +117,24 @@ ggml_tensor * MimiWeights::get(const std::string & name) const {
 
 MimiWeights MimiWeights::declare(ModelLoader & ml) {
     using M = MimiParams;
+    // kyutai's checkpoint: its own names, convs in PyTorch's layout, EMA codebooks
+    const bool kyutai = ml.format() == Format::Safetensors;
     MimiWeights w;
-    auto add = [&](const std::string & name, std::vector<int64_t> shape) {
-        ggml_tensor * t = ml.require("mimi." + name, shape);
+    auto add = [&](const std::string & name, std::vector<int64_t> shape, const std::string & theirs, Layout layout) {
+        ggml_tensor * t = !kyutai                      ? ml.require("mimi." + name, shape)
+                        : layout == Layout::kAsIs ? ml.require(theirs, shape)
+                                                       : ml.computed("mimi." + name, shape, relaid(ml, theirs, shape, layout));
         if (t->type != GGML_TYPE_F32) {
-            throw std::runtime_error(ml.path() + ": tensor mimi." + name + " is " + ggml_type_name(t->type) +
-                                     ", Mimi needs F32");
+            throw std::runtime_error(ml.path() + ": tensor " + (kyutai ? theirs : "mimi." + name) + " is " +
+                                     ggml_type_name(t->type) + ", Mimi needs F32");
         }
         w.tensors[name] = t;
     };
-    auto conv = [&](const std::string & name, int64_t taps, int64_t out, bool bias = true) {
-        add(name + ".weight", {taps, out});
-        if (bias) add(name + ".bias", {out});
+    // theirs: kyutai's name without ".weight" (by default name.conv.conv)
+    auto conv = [&](const std::string & name, int64_t taps, int64_t out, bool bias = true, std::string theirs = {}) {
+        if (theirs.empty()) theirs = name + ".conv.conv";
+        add(name + ".weight", {taps, out}, theirs + ".weight", Layout::kConv);
+        if (bias) add(name + ".bias", {out}, theirs + ".bias", Layout::kAsIs);
     };
     // a residual block halves the channels with a 3-tap conv and restores them with a 1-tap one
     auto residual = [&](const std::string & name, int64_t ch) {
@@ -75,37 +154,53 @@ MimiWeights MimiWeights::declare(ModelLoader & ml) {
     conv("decoder.model.0", 7 * M::dim, top);
     for (int k = 0; k < 4; ++k) {
         const int64_t in = top >> k, out = in / 2;
-        add(at("decoder.model.", 2 + 3 * k) + ".weight", {in, 2 * kDecoderStrides[k] * out}); // transposed
-        add(at("decoder.model.", 2 + 3 * k) + ".bias", {out});
+        const std::string name = at("decoder.model.", 2 + 3 * k);
+        add(name + ".weight", {in, 2 * kDecoderStrides[k] * out}, name + ".convtr.convtr.weight", Layout::kConvTr); // transposed
+        add(name + ".bias", {out}, name + ".convtr.convtr.bias", Layout::kAsIs);
         residual(at("decoder.model.", 3 + 3 * k), out);
     }
     conv("decoder.model.14", 3 * nf, 1);
 
-    for (const char * side : {"encoder.tr.", "decoder.tr."}) {
+    for (const char * side : {"encoder", "decoder"}) {
         for (int i = 0; i < M::n_layers; ++i) {
-            const std::string p = at(side, i) + ".";
-            add(p + "qkv", {M::dim, 3 * M::dim});
-            add(p + "out", {M::dim, M::dim});
-            for (const char * n : {"norm1", "norm2"}) {
-                add(p + n + ".weight", {M::dim});
-                add(p + n + ".bias", {M::dim});
+            const std::string p = std::string(side) + ".tr." + std::to_string(i) + ".";
+            const std::string q = std::string(side) + "_transformer.transformer.layers." + std::to_string(i) + ".";
+            add(p + "qkv", {M::dim, 3 * M::dim}, q + "self_attn.in_proj_weight", Layout::kAsIs);
+            add(p + "out", {M::dim, M::dim}, q + "self_attn.out_proj.weight", Layout::kAsIs);
+            for (const char * n : {"norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias", "layer_scale_1.scale",
+                                   "layer_scale_2.scale"}) {
+                add(p + n, {M::dim}, q + n, Layout::kAsIs);
             }
-            add(p + "linear1.weight", {M::dim, M::ff_dim});
-            add(p + "linear2.weight", {M::ff_dim, M::dim});
-            add(p + "layer_scale_1.scale", {M::dim});
-            add(p + "layer_scale_2.scale", {M::dim});
+            add(p + "linear1.weight", {M::dim, M::ff_dim}, q + "linear1.weight", Layout::kAsIs);
+            add(p + "linear2.weight", {M::ff_dim, M::dim}, q + "linear2.weight", Layout::kAsIs);
         }
     }
 
-    conv("downsample", 4 * M::dim, M::dim, /*bias =*/ false); // 4 taps, stride 2
-    add("upsample.weight", {M::dim, 4});                       // depthwise, transposed
+    conv("downsample", 4 * M::dim, M::dim, /*bias =*/ false, "downsample.conv.conv.conv"); // 4 taps, stride 2
+    add("upsample.weight", {M::dim, 4}, "upsample.convtr.convtr.convtr.weight", Layout::kUpsample); // depthwise, transposed
     for (const char * q : {"first", "rest"}) {
-        add(std::string(q) + ".input_proj.weight", {M::dim, M::codebook_dim});
-        add(std::string(q) + ".output_proj.weight", {M::codebook_dim, M::dim});
+        const std::string theirs = std::string("quantizer.rvq_") + q;
+        add(std::string(q) + ".input_proj.weight", {M::dim, M::codebook_dim}, theirs + ".input_proj.weight", Layout::kConv);
+        add(std::string(q) + ".output_proj.weight", {M::codebook_dim, M::dim}, theirs + ".output_proj.weight", Layout::kConv);
     }
     for (int i = 0; i < M::n_q; ++i) {
-        add(at("book.", i), {M::codebook_dim, M::card});
-        add(at("norm.", i), {M::card}); // squared norm of each code, baked in by the converter
+        if (!kyutai) {
+            add(at("book.", i), {M::codebook_dim, M::card}, {}, Layout::kAsIs);
+            add(at("norm.", i), {M::card}, {}, Layout::kAsIs); // squared norm of each code, baked in by the converter
+            continue;
+        }
+        const std::string vq = i == 0 ? "quantizer.rvq_first.vq.layers.0." : "quantizer.rvq_rest.vq.layers." + std::to_string(i - 1) + ".";
+        const Codebook book = ema_codebook(ml, vq + "_codebook.");
+        w.tensors[at("book.", i)] = ml.computed("mimi." + at("book.", i), {M::codebook_dim, M::card}, book.table);
+        w.tensors[at("norm.", i)] = ml.computed("mimi." + at("norm.", i), {M::card}, book.norm);
+    }
+    if (kyutai) {
+        // the codebooks past the eighth, and whether each was initialized in training
+        ml.ignore_prefix("quantizer.rvq_first.vq.layers.0._codebook._initialized");
+        for (int i = 0; ml.find_tensor("quantizer.rvq_rest.vq.layers." + std::to_string(i) + "._codebook.embedding_sum"); ++i) {
+            const std::string layer = "quantizer.rvq_rest.vq.layers." + std::to_string(i) + ".";
+            ml.ignore_prefix(i < M::n_q - 1 ? layer + "_codebook._initialized" : layer);
+        }
     }
     return w;
 }

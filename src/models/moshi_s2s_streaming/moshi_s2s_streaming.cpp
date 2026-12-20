@@ -16,9 +16,13 @@
 // which stays inside the lm stage; it runs the Temporal Transformer, the DepFormer and the
 // sampling of a frame as one graph.
 //
-// Checkpoint: one GGUF holding the LM, the Mimi codec and the text vocabulary, as
-// tools/convert/moshi_to_gguf.py writes it. Its keys and tensor names below are that
-// converter's contract.
+// Checkpoints:
+//   - one GGUF holding the LM, the Mimi codec and the text vocabulary, as
+//     tools/convert/moshi_to_gguf.py writes it. Its keys and tensor names below are that
+//     converter's contract.
+//   - kyutai's files as they are, in one folder: the LM's and Mimi's safetensors and the
+//     SentencePiece model, with a config.json of the LM's arguments (kyutai's format,
+//     plus "model_type": "moshi"; kyutai's repos have none).
 
 #include "models/moshi_s2s_streaming/moshi_s2s_streaming.hpp"
 
@@ -30,12 +34,19 @@
 #include "scheduling/chunked_session.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 
 namespace vwedjat {
 namespace moshi_s2s_streaming {
+
+namespace fs = std::filesystem;
 
 //
 // frame alignment, text
@@ -104,48 +115,113 @@ std::string Vocab::piece(int32_t id) const {
     return s;
 }
 
+//
+// hparams
+//
+
 namespace {
 
-//
-// hparams: GGUF only
-//
-
-const Key kArch          {"general.architecture",          nullptr};
-const Key kDim           {"moshi.dim",                     nullptr};
-const Key kTextCard      {"moshi.text_card",               nullptr};
-const Key kCard          {"moshi.card",                    nullptr};
-const Key kNq            {"moshi.n_q",                     nullptr};
-const Key kDepQ          {"moshi.dep_q",                   nullptr};
-const Key kLayers        {"moshi.num_layers",              nullptr};
-const Key kHeads         {"moshi.num_heads",               nullptr};
-const Key kContext       {"moshi.context",                 nullptr};
+const Key kArch          {"general.architecture",          "model_type"};
+const Key kDim           {"moshi.dim",                     "dim"};
+const Key kTextCard      {"moshi.text_card",               "text_card"};
+const Key kCard          {"moshi.card",                    "card"};
+const Key kNq            {"moshi.n_q",                     "n_q"};
+const Key kDepQ          {"moshi.dep_q",                   "dep_q"};
+const Key kLayers        {"moshi.num_layers",              "num_layers"};
+const Key kHeads         {"moshi.num_heads",               "num_heads"};
+const Key kContext       {"moshi.context",                 "context"};
 const Key kFfnDim        {"moshi.ffn_dim",                 nullptr};
-const Key kDepDim        {"moshi.depformer_dim",           nullptr};
-const Key kDepLayers     {"moshi.depformer_num_layers",    nullptr};
-const Key kDepHeads      {"moshi.depformer_num_heads",     nullptr};
+const Key kDepDim        {"moshi.depformer_dim",           "depformer_dim"};
+const Key kDepLayers     {"moshi.depformer_num_layers",    "depformer_num_layers"};
+const Key kDepHeads      {"moshi.depformer_num_heads",     "depformer_num_heads"};
 const Key kDepFfnDim     {"moshi.depformer_ffn_dim",       nullptr};
 const Key kAcousticDelay {"moshi.acoustic_delay",          nullptr};
 const Key kMimiVersion   {"mimi.version",                  nullptr};
 const Key kTokens        {"tokenizer.ggml.tokens",         nullptr};
 
-// Each slot of the lm stage holds Params::kv_bytes() of K/V (3000 MiB for Moshi 7B).
-constexpr int kMaxSlots = 2;
+// kyutai's config.json only: the LM's keyword arguments, and the files beside it
+const Key kHiddenScale   {nullptr, "hidden_scale"};
+const Key kDepFeedFwd    {nullptr, "depformer_dim_feedforward"};
+const Key kGating        {nullptr, "gating"};
+const Key kDepGating     {nullptr, "depformer_gating"};
+const Key kNorm          {nullptr, "norm"};
+const Key kPosEmb        {nullptr, "positional_embedding"};
+const Key kDepPosEmb     {nullptr, "depformer_pos_emb"};
+const Key kCausal        {nullptr, "causal"};
+const Key kMaxPeriod     {nullptr, "max_period"};
+const Key kPerStep       {nullptr, "depformer_weights_per_step"};
+const Key kMultiLinear   {nullptr, "depformer_multi_linear"};
+const Key kTextPadding   {nullptr, "existing_text_padding_id"};
+const Key kTokenizerName {nullptr, "tokenizer_name"};
 
-// Every stream starts its draws from this seed: the same input gives the same output.
-// TODO: a seed per request, once request params reach the stages.
-constexpr uint64_t kSeed = 299792458;
+const char * const kTokenizerFile = "tokenizer_spm_32k_3.model"; // kyutai's default
 
 bool matches(const ModelLoader & ml) {
-    return ml.format() == Format::GGUF && ml.get_str(kArch, "") == "moshi";
+    if (ml.format() == Format::GGUF) return ml.get_str(kArch, "") == "moshi";
+    // transformers' port of Moshi has the same model_type, with other keys and weights
+    return ml.get_str(kArch, "") == "moshi" && ml.get_u32(kDepQ, 0) != 0;
 }
 
 void refuse(const ModelLoader & ml, const std::string & why) {
     throw std::runtime_error("moshi-s2s-streaming: " + ml.path() + ": " + why);
 }
 
+void expect(const ModelLoader & ml, Key key, const std::string & value, const std::string & expected) {
+    if (value != expected) refuse(ml, std::string("config ") + key.hf + " is " + value + ", only " + expected + " is supported");
+}
+
+// The gated feed-forward's hidden size, as moshi's ActivationGating computes it.
+uint32_t gating_hidden(uint32_t dim, uint32_t feed_forward) {
+    return feed_forward == 4 * dim ? 21 * dim / 8 : 2 * feed_forward / 3;
+}
+
+// The hparams of kyutai's config.json that have no GGUF key: refused unless they are
+// those of the models the converter accepts (check_config in moshi_to_gguf.py).
+void load_kyutai_params(const ModelLoader & ml, Params & p) {
+    expect(ml, kGating, ml.get_str(kGating), "silu");
+    expect(ml, kDepGating, ml.get_str(kDepGating), "silu");
+    expect(ml, kPosEmb, ml.get_str(kPosEmb), "rope");
+    expect(ml, kDepPosEmb, ml.get_str(kDepPosEmb), "none");
+    const std::string norm = ml.get_str(kNorm);
+    if (norm.rfind("rms_norm", 0) != 0) refuse(ml, "config norm is " + norm + ", only rms_norm is supported");
+    expect(ml, kCausal, ml.get_bool(kCausal) ? "true" : "false", "true");
+    expect(ml, kPerStep, ml.get_bool(kPerStep) ? "true" : "false", "true");
+    expect(ml, kMultiLinear, ml.get_bool(kMultiLinear) ? "true" : "false", "true");
+    const float max_period = ml.get_f32(kMaxPeriod);
+    if (max_period != 10000.0f) refuse(ml, "config max_period is " + std::to_string(max_period) + ", only 10000 is supported");
+    expect(ml, kTextPadding, std::to_string(ml.get_u32(kTextPadding, 3)), "3");
+
+    p.ffn_dim     = gating_hidden(p.dim, uint32_t(ml.get_f32(kHiddenScale) * float(p.dim)));
+    p.dep_ffn_dim = gating_hidden(p.dep_dim, ml.get_u32(kDepFeedFwd));
+
+    if (p.dep_q == 0) refuse(ml, "config dep_q is 0");
+    // delays: text 0, then per audio stream 0 for codebook 0 and the acoustic delay for the rest
+    std::vector<uint32_t> delays;
+    for (uint32_t i = 0;; ++i) {
+        const std::string name = "delays." + std::to_string(i);
+        const uint32_t d = ml.get_u32(Key{nullptr, name.c_str()}, UINT32_MAX);
+        if (d == UINT32_MAX) break;
+        delays.push_back(d);
+    }
+    if (delays.size() != size_t(p.n_inputs())) {
+        refuse(ml, "config delays has " + std::to_string(delays.size()) + " entries, n_q " + std::to_string(p.n_q) +
+                       " needs " + std::to_string(p.n_inputs()));
+    }
+    p.acoustic_delay = p.n_q > 1 ? delays[2] : 0;
+    for (size_t i = 0; i < delays.size(); ++i) {
+        const uint32_t expected = i == 0 || (i - 1) % p.dep_q == 0 ? 0 : p.acoustic_delay;
+        if (delays[i] != expected) {
+            refuse(ml, "config delays." + std::to_string(i) + " is " + std::to_string(delays[i]) + ", expected " +
+                           std::to_string(expected));
+        }
+    }
+}
+
+} // namespace
+
 Params load_params(const ModelLoader & ml) {
     // An LM-only GGUF (no Mimi, no vocabulary) has the same architecture name.
-    if (ml.get_u32(kMimiVersion, 0) == 0) {
+    if (ml.format() == Format::GGUF && ml.get_u32(kMimiVersion, 0) == 0) {
         refuse(ml, "no mimi.version: convert with tools/convert/moshi_to_gguf.py, which writes the LM, Mimi and the "
                    "tokenizer into one file");
     }
@@ -158,20 +234,103 @@ Params load_params(const ModelLoader & ml) {
     p.n_layers       = ml.get_u32(kLayers);
     p.n_heads        = ml.get_u32(kHeads);
     p.context        = ml.get_u32(kContext);
-    p.ffn_dim        = ml.get_u32(kFfnDim);
     p.dep_dim        = ml.get_u32(kDepDim);
     p.dep_layers     = ml.get_u32(kDepLayers);
     p.dep_heads      = ml.get_u32(kDepHeads);
-    p.dep_ffn_dim    = ml.get_u32(kDepFfnDim);
-    p.acoustic_delay = ml.get_u32(kAcousticDelay);
+    if (ml.format() == Format::GGUF) {
+        p.ffn_dim        = ml.get_u32(kFfnDim);
+        p.dep_ffn_dim    = ml.get_u32(kDepFfnDim);
+        p.acoustic_delay = ml.get_u32(kAcousticDelay);
+    } else {
+        load_kyutai_params(ml, p);
+    }
     return p;
 }
+
+std::vector<std::string> read_sentencepiece_pieces(const std::string & path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("moshi-s2s-streaming: cannot open the tokenizer " + path);
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    // protobuf: a ModelProto whose field 1 repeats SentencePiece, whose field 1 is the piece
+    auto bad = [&](size_t at, const std::string & what) {
+        throw std::runtime_error("moshi-s2s-streaming: " + path + ": not a SentencePiece model (" + what + " at byte " +
+                                 std::to_string(at) + " of " + std::to_string(bytes.size()) + ")");
+    };
+    auto varint = [&](size_t & i, size_t end) {
+        uint64_t v = 0;
+        for (int shift = 0; shift < 64; shift += 7) {
+            if (i >= end) bad(i, "a truncated varint");
+            const uint8_t b = uint8_t(bytes[i++]);
+            v |= uint64_t(b & 0x7f) << shift;
+            if (!(b & 0x80)) return v;
+        }
+        bad(i, "a varint of more than 10 bytes");
+        return v;
+    };
+    // the field at i, which ends by end: its number, and for a length-delimited one its bytes
+    struct Field { uint64_t number; bool delimited; size_t begin, end; };
+    auto field = [&](size_t & i, size_t end) {
+        const size_t at = i;
+        const uint64_t tag = varint(i, end);
+        Field f{tag >> 3, (tag & 7) == 2, i, i};
+        switch (tag & 7) {
+        case 0: varint(i, end); break;
+        case 1: i += 8; break;
+        case 5: i += 4; break;
+        case 2: {
+            const uint64_t n = varint(i, end);
+            if (n > end - i) bad(at, "a field of " + std::to_string(n) + " bytes past the end");
+            f.begin = i;
+            i += size_t(n);
+            f.end = i;
+            break;
+        }
+        default: bad(at, "wire type " + std::to_string(tag & 7));
+        }
+        if (i > end) bad(at, "a truncated field");
+        return f;
+    };
+
+    std::vector<std::string> pieces;
+    for (size_t i = 0; i < bytes.size();) {
+        const Field sp = field(i, bytes.size());
+        if (sp.number != 1) continue;
+        if (!sp.delimited) bad(sp.begin, "a SentencePiece that is not a message");
+        std::optional<std::string> piece;
+        for (size_t j = sp.begin; j < sp.end;) {
+            const Field f = field(j, sp.end);
+            if (f.number == 1 && f.delimited) piece = bytes.substr(f.begin, f.end - f.begin);
+        }
+        if (!piece) bad(sp.begin, "a SentencePiece without a piece");
+        pieces.push_back(std::move(*piece));
+    }
+    if (pieces.empty()) bad(0, "no pieces");
+    return pieces;
+}
+
+std::vector<std::string> load_pieces(const ModelLoader & ml) {
+    if (ml.format() == Format::GGUF) return ml.get_str_array(kTokens);
+    const fs::path dir = fs::is_directory(ml.path()) ? fs::path(ml.path()) : fs::path(ml.path()).parent_path();
+    return read_sentencepiece_pieces((dir / ml.get_str(kTokenizerName, kTokenizerFile)).string());
+}
+
+namespace {
+
+// Each slot of the lm stage holds Params::kv_bytes() of K/V (3000 MiB for Moshi 7B).
+constexpr int kMaxSlots = 2;
+
+// Every stream starts its draws from this seed: the same input gives the same output.
+// TODO: a seed per request, once request params reach the stages.
+constexpr uint64_t kSeed = 299792458;
 
 // Variants this code does not implement: refused, rather than loaded and computing garbage.
 void check_supported(const ModelLoader & ml, const Params & p, size_t n_pieces) {
     using M = MimiParams;
-    const uint32_t version = ml.get_u32(kMimiVersion);
-    if (version != 1) refuse(ml, "mimi.version " + std::to_string(version) + ", only 1 is supported");
+    if (ml.format() == Format::GGUF) {
+        const uint32_t version = ml.get_u32(kMimiVersion);
+        if (version != 1) refuse(ml, "mimi.version " + std::to_string(version) + ", only 1 is supported");
+    }
     if (p.dep_q != uint32_t(M::n_q)) {
         refuse(ml, "moshi.dep_q " + std::to_string(p.dep_q) + ", Mimi has " + std::to_string(M::n_q) + " codebooks");
     }
@@ -383,7 +542,7 @@ class Moshi : public Model {
 public:
     Moshi(ModelLoader & ml, ggml_backend_dev_t device) : n_tensors_(ml.tensors().size()) {
         s_.p      = load_params(ml);
-        s_.pieces = ml.get_str_array(kTokens);
+        s_.pieces = load_pieces(ml);
         check_supported(ml, s_.p, s_.pieces.size());
         if (device) {
             s_.lm     = LmWeights::declare(ml, s_.p);

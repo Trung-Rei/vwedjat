@@ -46,6 +46,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   `VWEDJAT_TEST_DEVICE=CPU` picks the device for these (default: the first GPU, else the CPU).
   Moshi: `VWEDJAT_TEST_MOSHI=<GGUF from tools/convert/moshi_to_gguf.py>` and
   `VWEDJAT_TEST_MOSHI_REF=<folder of moshi-ggml outputs>`; `tests/test_moshi.cpp` lists the files.
+  `VWEDJAT_TEST_MOSHI_SAFETENSORS=<kyutai's files and a config.json>` also compares their
+  weights with the GGUF's and runs the same test on them.
   `test_realtime` uses the same two for a conversation over `/v1/realtime`.
 
 ## Conventions
@@ -173,6 +175,10 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **Mimi's attention ring at wraparound.** Mimi stores both keys of a 25 Hz pair before
   either query; once the 250-position ring wraps, the first query masks the slot the
   second key overwrites.
+- **BF16 matmuls on CUDA depend on the batch size.** On Ampere, ggml-cuda runs a BF16
+  `mul_mat` of one row with MMVF and of two or more with MMF or cuBLAS, so a row batched
+  with another does not give the same bits as alone (Moshi from kyutai's BF16 files: two
+  streams differ from one). Q8_0 weights (mmvq) do.
 - **`CPPHTTPLIB_OPENSSL_SUPPORT` changes httplib's classes.** Every file that includes
   `httplib.h` must see the same value, so it is set on the `httplib` target
   (`cmake/httplib.cmake`), never on one library or test.

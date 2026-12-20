@@ -33,7 +33,7 @@ class Model;
 namespace moshi_s2s_streaming {
 
 // The Mimi codec of mimi.version 1 (24 kHz, 12.5 Hz frames, 8 codebooks of 2048 codes).
-// The GGUF stores no Mimi hparams: the version fixes them, and load() checks every
+// Neither checkpoint stores Mimi hparams: the version fixes them, and load() checks every
 // weight shape against them.
 struct MimiParams {
     static constexpr uint32_t sample_rate   = 24000;
@@ -49,7 +49,7 @@ struct MimiParams {
     static constexpr int      context       = 250;   // 25 Hz steps of attention cache
 };
 
-// The language model, as the moshi.* keys of the GGUF give it.
+// The language model, as the moshi.* keys of the GGUF or kyutai's config.json give it.
 struct Params {
     uint32_t dim       = 0;
     uint32_t text_card = 0; // text vocabulary; text_card is also the initial text token
@@ -79,6 +79,10 @@ struct LayerWeights {
     ggml_tensor * norm2    = nullptr;
     ggml_tensor * ff_in    = nullptr; // [dim] -> [2 ffn]: SiLU gate, value
     ggml_tensor * ff_out   = nullptr;
+    // Kyutai's checkpoint packs the attention of every DepFormer step into one matrix
+    // per layer: this step's rows of in_proj and out_proj start here (0 when unpacked).
+    int64_t       in_row   = 0;
+    int64_t       out_row  = 0;
 };
 
 struct LmWeights {
@@ -97,10 +101,13 @@ struct LmWeights {
     };
     std::vector<Step> steps;
 
+    // the GGUF's tensors, or kyutai's (norms as F32, the DepFormer's packed attention)
     static LmWeights declare(ModelLoader & ml, const Params & p);
 };
 
-// Mimi's tensors by the names the graph code uses (the GGUF's, without "mimi.").
+// Mimi's tensors by the names the graph code uses (the GGUF's, without "mimi."), all F32.
+// From kyutai's checkpoint, the convolutions are laid out as the GGUF's and the codebooks
+// and their squared norms computed, as the converter does.
 struct MimiWeights {
     std::unordered_map<std::string, ggml_tensor *> tensors;
 
@@ -321,6 +328,17 @@ private:
     GraphInputs                inputs_;
     std::vector<ggml_tensor *> codes_;
 };
+
+// hparams of either checkpoint; std::runtime_error for a variant this code does not implement
+Params load_params(const ModelLoader & ml);
+
+// The text vocabulary: tokenizer.ggml.tokens of the GGUF, or the pieces of the SentencePiece
+// model kyutai's config.json names (tokenizer_name), by id.
+std::vector<std::string> load_pieces(const ModelLoader & ml);
+
+// The pieces of a SentencePiece model file (a ModelProto), by id; std::runtime_error when
+// it is not one.
+std::vector<std::string> read_sentencepiece_pieces(const std::string & path);
 
 } // namespace moshi_s2s_streaming
 } // namespace vwedjat
