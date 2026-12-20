@@ -98,7 +98,10 @@ the assistant's audio and its text. The `lm` stage feeds its own output of a fra
 into the next step (`FrameAligner`), so the Temporal Transformer and the DepFormer stay in
 one stage; stages cannot feed back into an earlier stage yet. Each stream starts with the same
 seed and samples text at temperature 0.7 with top-k 25 and audio at 0.8 with top-k 250.
-The LM runs one graph per frame (timed as `moshi_lm`). The Temporal hidden state stays in
+The LM runs one graph per frame (timed as `moshi_lm`). Within it, and within `mimi_encoder`
+and `mimi_decoder`, the spans `build`, `alloc`, `upload`, `compute` and `read` time the
+phases of a graph: building it on the host, allocating it, copying the inputs in, running
+it, and reading the outputs back. The Temporal hidden state stays in
 the graph and each sampled id indexes the next codebook's embedding. The host reads the
 text id and eight audio ids together. On accelerators, the host supplies one vector of
 uniform draws to the graph sampler (`layers/sampling.cpp`). On CPU a single worker calls

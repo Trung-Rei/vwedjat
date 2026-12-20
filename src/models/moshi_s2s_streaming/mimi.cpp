@@ -21,6 +21,7 @@
 #include "core/graph.hpp"
 
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -304,13 +305,19 @@ ggml_tensor * MimiCodec::build_decode(const std::vector<int32_t> & codes) {
 std::vector<int32_t> MimiCodec::encode(int slot, const float * pcm) {
     metrics::Span span("mimi_encoder");
     if (side_ != Side::Encoder) throw std::logic_error("moshi-s2s-streaming: encode() on the Mimi decoder");
+    std::optional<metrics::Span> phase; // as in Lm::step
+    phase.emplace("build");
     begin(slot);
     ggml_tensor * in = build_encode();
+    phase.emplace("alloc");
     gr_.alloc(gf_);
+    phase.emplace("upload");
     inputs_.upload();
     ggml_backend_tensor_set(in, pcm, 0, ggml_nbytes(in));
+    phase.emplace("compute");
     gr_.compute(gf_);
     pos_[size_t(slot)] += 2;
+    phase.emplace("read");
     std::vector<int32_t> codes;
     for (ggml_tensor * t : codes_) {
         int32_t id = 0;
@@ -334,12 +341,18 @@ void MimiCodec::decode(int slot, const std::vector<int32_t> & codes, float * pcm
                                      std::to_string(M::card - 1));
         }
     }
+    std::optional<metrics::Span> phase; // as in Lm::step
+    phase.emplace("build");
     begin(slot);
     ggml_tensor * out = build_decode(codes);
+    phase.emplace("alloc");
     gr_.alloc(gf_);
+    phase.emplace("upload");
     inputs_.upload();
+    phase.emplace("compute");
     gr_.compute(gf_);
     pos_[size_t(slot)] += 2;
+    phase.emplace("read");
     ggml_backend_tensor_get(out, pcm, 0, size_t(M::frame_samples) * sizeof(float));
 }
 
