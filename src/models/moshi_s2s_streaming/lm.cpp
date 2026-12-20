@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -150,6 +151,10 @@ std::vector<int32_t> Lm::step(int slot, int64_t position, const std::vector<int3
                                std::to_string(tokens.size()));
     }
     metrics::Span span("moshi_lm");
+    // Each phase of the step is a span of its own (build, alloc, upload, compute,
+    // read), so the trace tells host overhead from device time.
+    std::optional<metrics::Span> phase;
+    phase.emplace("build");
     const LmWeights & w = s_.lm;
     ggml_context *    ctx = gr_.begin();
     ggml_cgraph *     gf  = ggml_new_graph_custom(ctx, GraphRunner::kMaxNodes, false);
@@ -200,9 +205,13 @@ std::vector<int32_t> Lm::step(int slot, int64_t position, const std::vector<int3
     }
     ggml_set_output(frame);
     ggml_build_forward_expand(gf, frame);
+    phase.emplace("alloc");
     gr_.alloc(gf);
+    phase.emplace("upload");
     in.upload();
+    phase.emplace("compute");
     gr_.compute(gf);
+    phase.emplace("read");
     std::vector<int32_t> out(size_t(p.n_outputs()));
     ggml_backend_tensor_get(frame, out.data(), 0, ggml_nbytes(frame));
     return out;

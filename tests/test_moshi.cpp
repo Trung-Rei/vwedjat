@@ -196,6 +196,29 @@ static void test_sampling_graph() {
     }
 }
 
+// Count and total seconds of a span recorded under model "moshi-test".
+struct SpanTotal {
+    uint64_t n   = 0;
+    double   sum = 0;
+};
+static SpanTotal span_total(const std::string & span) {
+    SpanTotal t;
+    for (const metrics::Sample & s : metrics::snapshot()) {
+        if (s.name != "vwedjat_model_span_seconds") continue;
+        bool model = false, name = false;
+        for (const auto & [k, v] : s.labels) {
+            model |= k == "model" && v == "moshi-test";
+            name  |= k == "span" && v == span;
+        }
+        if (!model || !name) continue;
+        for (uint64_t c : s.counts) t.n += c;
+        t.sum += s.sum;
+    }
+    return t;
+}
+
+static const char * const kPhases[] = {"build", "alloc", "upload", "compute", "read"};
+
 // Tiny LM with all eight codebooks. Nonzero attention exercises cache writes
 // between codebooks and across frames, including a wrap of the temporal ring.
 static void test_lm_frame() {
@@ -245,6 +268,10 @@ static void test_lm_frame() {
         {11, 2, 0, 9, 6, 5, 10, 2, 9},
         {0, 2, 5, 10, 6, 2, 3, 8, 4},
     };
+    metrics::set_thread_labels("moshi-test", "lm");
+    const SpanTotal step0 = span_total("moshi_lm");
+    std::vector<SpanTotal> phase0;
+    for (const char * phase : kPhases) phase0.push_back(span_total(phase));
     for (bool greedy : {true, false}) {
         s.sampling.greedy = greedy;
         Lm lm(s, gr, 1);
@@ -258,6 +285,17 @@ static void test_lm_frame() {
             std::copy(frame.begin(), frame.end(), input.begin());
         }
     }
+    // Every step timed each of its phases once, within the step's own span.
+    const SpanTotal step1 = span_total("moshi_lm");
+    CHECK(step1.n - step0.n == 6);
+    double phases = 0;
+    for (size_t i = 0; i < std::size(kPhases); ++i) {
+        const SpanTotal t = span_total(kPhases[i]);
+        CHECK(t.n - phase0[i].n == 6);
+        phases += t.sum - phase0[i].sum;
+    }
+    CHECK(phases <= step1.sum - step0.sum);
+    metrics::set_thread_labels("", "");
 }
 
 static void test_pick_token() {
@@ -453,11 +491,25 @@ static void test_checkpoint(const std::string & path, const std::string & ref) {
     // hide how the next one does.
     bool same = true;
 
+    // Each Mimi frame times each phase once.
+    metrics::set_thread_labels("moshi-test", "mimi");
+    const auto phase_counts = [] {
+        std::vector<uint64_t> n;
+        for (const char * phase : kPhases) n.push_back(span_total(phase).n);
+        return n;
+    };
+    const auto check_phases = [&](const std::vector<uint64_t> & before, size_t steps) {
+        const std::vector<uint64_t> after = phase_counts();
+        for (size_t i = 0; i < after.size(); ++i) CHECK(after[i] - before[i] == steps);
+    };
+
     // mimi_encoder: one frame -> the user's 8 codes
     std::vector<StagePayload> chunks(frames);
     for (size_t f = 0; f < frames; ++f) chunks[f].pcm.assign(input.begin() + std::ptrdiff_t(f * 1920), input.begin() + std::ptrdiff_t((f + 1) * 1920));
     std::vector<Tokens> codes;
+    std::vector<uint64_t> before = phase_counts();
     for (const StagePayload & c : run_stage(*model, "mimi_encoder", chunks)) codes.push_back(c.tokens);
+    check_phases(before, frames);
     same &= same_rows("mimi_encoder codes", codes, user);
 
     // lm: nothing at the first frame, then each aligned frame
@@ -468,7 +520,10 @@ static void test_checkpoint(const std::string & path, const std::string & ref) {
     same &= same_rows("lm tokens", lm_out, lm);
 
     // mimi_decoder: aligned frame -> PCM and text
+    before = phase_counts();
     const auto speech = run_stage(*model, "mimi_decoder", token_chunks(lm));
+    check_phases(before, lm.size());
+    metrics::set_thread_labels("", "");
     Speech direct;
     for (const StagePayload & s : speech) {
         CHECK(s.pcm.size() == 1920);
