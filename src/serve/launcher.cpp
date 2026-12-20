@@ -9,6 +9,7 @@
 
 #include <httplib.h>
 
+#include <algorithm>
 #include <csignal>
 #include <cstdio>
 #include <exception>
@@ -34,7 +35,7 @@ int launch_server(const ServerArgs & args) {
             LoadOptions opts;
             opts.device = args.device;
             m.model  = load_model(path, opts);
-            m.runner = std::make_unique<PipelineRunner>(*m.model);
+            m.runner = std::make_unique<PipelineRunner>(*m.model, args.engine);
             m.runner->start();
             m.client = std::make_unique<Client>(*m.runner);
             m.admission = serve::Admission::create(args.max_running_requests, args.max_queued_requests);
@@ -42,9 +43,15 @@ int launch_server(const ServerArgs & args) {
             serve::validate_audio_chunking(m.chunking);
             std::printf("loaded %s (%s) from %s: %s\n", m.name.c_str(), m.model->arch(), path.c_str(),
                         m.model->describe().c_str());
+            int max_slots = 0;
             for (const StageConfig & s : m.runner->config().stages) {
-                std::printf("  stage %s [%s]%s\n", s.name.c_str(), stage_scheduler(*m.model, s)->name(),
-                            s.next.empty() ? "" : (" -> " + s.next).c_str());
+                std::printf("  stage %s [%s]%s (%s)\n", s.name.c_str(), stage_scheduler(*m.model, s)->name(),
+                            s.next.empty() ? "" : (" -> " + s.next).c_str(), describe_limits(s.params).c_str());
+                max_slots = std::max(max_slots, s.params.max_slots);
+            }
+            if (max_slots > args.max_running_requests) {
+                std::printf("  warning: a stage has %d slots, but --max-running-requests admits %d requests: "
+                            "the other slots stay unused\n", max_slots, args.max_running_requests);
             }
             if (m.chunking.enabled) {
                 std::printf("  long audio: chunks of up to %g s, %d at once; up to %s\n", m.chunking.max_audio_clip_s,
@@ -54,6 +61,9 @@ int launch_server(const ServerArgs & args) {
             }
             models.push_back(std::move(m));
         }
+        std::vector<Task> tasks;
+        for (const auto & m : models) tasks.push_back(m.model->task());
+        check_engine_args(args.engine, tasks);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

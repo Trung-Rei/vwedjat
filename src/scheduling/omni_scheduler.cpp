@@ -11,7 +11,7 @@ int64_t OmniScheduler::prefill_units(const Request & r) const {
 Clock::duration OmniScheduler::select(const std::vector<const Request *> & candidates, Clock::time_point,
                                       ScheduleBatch & out) {
     int64_t budget = params().max_batch_units;
-    auto full = [&] { return budget <= 0 || int(out.items.size()) >= params().max_batch_seqs; };
+    auto full = [&] { return budget <= 0 || int(out.items.size()) >= params().max_batch_size; };
 
     // 1. decode: one token each
     for (const Request * r : candidates) {

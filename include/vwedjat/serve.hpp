@@ -2,6 +2,8 @@
 
 // OpenAI-compatible HTTP server (sglang_omni/serve/). `vwedjat serve` calls launch_server().
 
+#include <vwedjat/pipeline.hpp>
+
 #include <string>
 #include <vector>
 
@@ -25,6 +27,7 @@ struct ServerArgs {
     // place; past both, HTTP 503
     int                      max_running_requests = 256;
     int                      max_queued_requests  = 256;
+    TaskEngineArgs           engine;                // --asr.engine.*, --tts.engine.*: every stage of the models of a task
     bool                     enable_metrics = false; // GET /metrics, Prometheus text format
 };
 

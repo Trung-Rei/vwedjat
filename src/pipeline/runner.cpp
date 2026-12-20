@@ -12,8 +12,8 @@
 
 namespace vwedjat {
 
-PipelineRunner::PipelineRunner(const Model & model)
-    : model_(model), config_(model.pipeline_config()), coordinator_(std::make_unique<Coordinator>(model)) {
+PipelineRunner::PipelineRunner(const Model & model, const TaskEngineArgs & args)
+    : model_(model), config_(resolve_pipeline_config(model, args)), coordinator_(std::make_unique<Coordinator>(model)) {
     if (config_.stages.empty()) {
         throw std::invalid_argument(std::string(model.arch()) + ": pipeline has no stages");
     }

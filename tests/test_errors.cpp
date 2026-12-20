@@ -98,7 +98,9 @@ int main() {
     ServedModel & m = models[0];
     m.name   = "picky";
     m.model  = std::make_unique<PickyAsr>();
-    m.runner = std::make_unique<PipelineRunner>(*m.model);
+    TaskEngineArgs engine; // --asr.engine.max_batch_size 3: shown by /model_info
+    engine.asr.max_batch_size = 3;
+    m.runner = std::make_unique<PipelineRunner>(*m.model, engine);
     m.runner->start();
     m.client = std::make_unique<Client>(*m.runner);
 
@@ -117,6 +119,14 @@ int main() {
     };
 
     CHECK(transcribe(1600).status == 200);
+    {
+        const auto r = cli.Get("/model_info");
+        CHECK(r && r->status == 200);
+        const json stage = json::parse(r->body).at("models").at(0).at("stages").at(0);
+        CHECK(stage.at("max_batch_size") == 3);
+        CHECK(stage.at("max_slots") == m.runner->config().stages[0].params.max_slots);
+        CHECK(stage.at("max_batch_units") == m.runner->config().stages[0].params.max_batch_units);
+    }
     // request errors: 400 with the field at fault
     check(answer(cli.Post("/v1/audio/transcriptions", httplib::UploadFormDataItems{{"model", "picky", "", ""}})),
           400, "invalid_request", "file");

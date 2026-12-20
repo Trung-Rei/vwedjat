@@ -195,7 +195,7 @@ static void test_batch_matches_alone(const char * model_path, const char * wav_l
     CHECK(config.stages.size() == 2);
     const auto encoder = model->create_model_runner(config.stages[0]);
     const auto decoder = model->create_model_runner(config.stages[1]);
-    CHECK(int(pcm.size()) + 1 <= config.stages[0].params.max_batch_seqs);
+    CHECK(int(pcm.size()) + 1 <= config.stages[0].params.max_batch_size);
     CHECK(int(pcm.size()) + 1 <= config.stages[1].params.max_slots);
 
     std::vector<std::string> alone;

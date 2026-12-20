@@ -264,6 +264,18 @@ static std::string transcription(Client & client, const std::vector<float> & pcm
     return collect(client, client.submit(request)).text;
 }
 
+// the message of the std::invalid_argument `f` throws; empty when it does not
+template <class F> static std::string invalid(F f) {
+    try {
+        f();
+    } catch (const std::invalid_argument & e) {
+        return e.what();
+    }
+    return "";
+}
+
+static bool has(const std::string & s, const char * part) { return s.find(part) != std::string::npos; }
+
 static StagePayload pcm(size_t n) {
     StagePayload p;
     p.pcm.assign(n, 0.1f);
@@ -412,6 +424,91 @@ int main() {
         const auto start = std::chrono::steady_clock::now();
         CHECK(transcription(client, std::vector<float>(4, 0.1f)) == "a"); // waits for a partner, then runs
         CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(150));
+    }
+
+    // engine args: --<task>.engine.<key> N, parsed and refused
+    {
+        CHECK(is_engine_flag("--asr.engine.max_slots") && is_engine_flag("--asr.engin.max_slots"));
+        CHECK(!is_engine_flag("--max-running-requests") && !is_engine_flag("speech.wav") && !is_engine_flag("--"));
+        TaskEngineArgs args;
+        set_engine_arg(args, "--asr.engine.max_slots", "1024");
+        set_engine_arg(args, "--asr.engine.max_batch_size", "256");
+        set_engine_arg(args, "--tts.engine.max_batch_size", "4");
+        CHECK(args.asr.max_slots == 1024 && args.asr.max_batch_size == 256);
+        CHECK(!args.tts.max_slots && args.tts.max_batch_size == 4);
+        CHECK(&args.of(Task::ASR) == &args.asr && &args.of(Task::TTS) == &args.tts);
+
+        auto set = [&](const char * flag, const char * value) {
+            return invalid([&] { set_engine_arg(args, flag, value); });
+        };
+        CHECK(has(set("--asr.engin.max_slots", "8"), "unknown option --asr.engin.max_slots; per-task engine flags"));
+        CHECK(has(set("--asr.engine", "8"), "unknown option --asr.engine;"));
+        CHECK(has(set("--asr.engine.max_slots.x", "8"), "unknown option --asr.engine.max_slots.x;"));
+        CHECK(has(set("--vad.engine.max_slots", "8"), "--vad.engine.max_slots: unknown task 'vad' (tasks: asr, tts)"));
+        CHECK(has(set("--asr.engine.max_batch_seqs", "8"),
+                  "--asr.engine.max_batch_seqs: unknown key 'max_batch_seqs' (keys: max_slots, max_batch_size)"));
+        CHECK(has(set("--asr.engine.max_batch_units", "8"), "unknown key 'max_batch_units'"));
+        for (const char * bad : {"0", "-1", "", "8x", "1.5", "99999999999"}) {
+            CHECK(has(set("--asr.engine.max_slots", bad), "--asr.engine.max_slots takes a positive integer, got '"));
+        }
+        CHECK(args.asr.max_slots == 1024); // a refused value changes nothing
+
+        CHECK(invalid([&] { check_engine_args(args, {Task::ASR, Task::TTS}); }).empty());
+        CHECK(invalid([&] { check_engine_args(args, {Task::ASR}); }) == "--tts.engine.* is set, but no tts model is loaded");
+        CHECK(invalid([&] { check_engine_args(args, {}); }) == "--asr.engine.* is set, but no asr model is loaded");
+        CHECK(invalid([&] { check_engine_args(TaskEngineArgs{}, {}); }).empty());
+    }
+
+    // engine args go to every stage of a model of their task, and to no other
+    {
+        FakeTts model;
+        const PipelineConfig own = model.pipeline_config();
+        TaskEngineArgs       args;
+        args.asr.max_slots      = 2; // another task's: no effect
+        args.tts.max_batch_size = 3;
+        PipelineConfig config = resolve_pipeline_config(model, args);
+        CHECK(config.stages.size() == 3);
+        for (size_t i = 0; i < config.stages.size(); ++i) {
+            const SchedulerParams &p = config.stages[i].params, &o = own.stages[i].params;
+            CHECK(p.max_batch_size == 3);
+            CHECK(p.max_slots == o.max_slots && p.max_batch_units == o.max_batch_units && p.chunk == o.chunk &&
+                  p.first_chunk == o.first_chunk && p.prefill_chunk == o.prefill_chunk);
+        }
+        args.tts.max_slots = 8;
+        for (const StageConfig & s : resolve_pipeline_config(model, args).stages) CHECK(s.params.max_slots == 8);
+
+        // none given: the model's own
+        for (size_t i = 0; i < own.stages.size(); ++i) {
+            CHECK(resolve_pipeline_config(model).stages[i].params.max_batch_size == own.stages[i].params.max_batch_size);
+        }
+        CHECK(describe_limits(own.stages[0].params) == "max_slots 64, max_batch_size 16, max_batch_units 4096");
+
+        // set in code rather than parsed: still refused
+        TaskEngineArgs zero;
+        zero.tts.max_slots = 0;
+        CHECK(invalid([&] { resolve_pipeline_config(model, zero); }) == "engine arg max_slots must be at least 1, got 0");
+    }
+
+    // the stages run with them: batches of one, and one slot that the sessions take in turn
+    {
+        FakeAsr        model;
+        TaskEngineArgs args;
+        args.asr.max_slots      = 1;
+        args.asr.max_batch_size = 1;
+        PipelineRunner runner(model, args);
+        CHECK(runner.config().stages[0].params.max_slots == 1 && runner.config().stages[0].params.max_batch_size == 1);
+        runner.start();
+        Client client(runner);
+        g_max_asr_batch = 0;
+        const std::string a = client.open_session();
+        const std::string b = client.open_session();
+        client.append_session(a, pcm(8));
+        client.append_session(b, pcm(8));
+        client.close_session(a);
+        client.close_session(b);
+        CHECK(collect(client, a).text == "ab");
+        CHECK(collect(client, b).text == "ab");
+        CHECK(g_max_asr_batch == 1);
     }
     return 0;
 }

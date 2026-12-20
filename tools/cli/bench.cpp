@@ -1,8 +1,8 @@
 // vwedjat bench: latency and throughput of a model, from the client's side and from the
 // framework metrics (stage batches, model spans) over the measured rounds only.
 //
-//   ASR:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [--realtime] AUDIO.wav
-//   TTS:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] --text "..."
+//   ASR:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [--realtime] [ENGINE ARGS] AUDIO.wav
+//   TTS:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [ENGINE ARGS] --text "..."
 //
 // Every stream of a round gets the same input. Streams that share a batch can still
 // give other outputs: a batch of another size rounds differently, which now and then
@@ -42,6 +42,7 @@ struct Options {
     int  rounds    = 3;
     bool realtime  = false;
     bool warmup    = true;
+    TaskEngineArgs engine; // --asr.engine.*, --tts.engine.*
 };
 
 // One request as the client sees it.
@@ -148,6 +149,7 @@ int bench(int argc, char ** argv) {
         else if (a == "--no-warmup")     o.warmup = false;
         else if (a == "--text")          o.text = value();
         else if (a == "--trace")         o.trace_path = value();
+        else if (is_engine_flag(a))      set_engine_arg(o.engine, a, value());
         else if (!a.empty() && a[0] == '-') throw std::invalid_argument("unknown option " + a);
         else if (o.audio_path.empty())   o.audio_path = a;
         else throw std::invalid_argument("more than one input file");
@@ -159,7 +161,8 @@ int bench(int argc, char ** argv) {
     LoadOptions lo;
     lo.device = o.device;
     const auto model = load_model(serve::resolve_model_path(o.source, o.revision, o.download_dir), lo);
-    PipelineRunner runner(*model);
+    check_engine_args(o.engine, {model->task()});
+    PipelineRunner runner(*model, o.engine);
     runner.start();
     Client client(runner);
     const double load_s = seconds(Clock::now() - t_load);

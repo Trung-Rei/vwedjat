@@ -2,15 +2,17 @@
 //
 //   vwedjat serve --model M [--load-format F] [--served-model-name N] [--model M ...]
 //                 [--device D] [--host H] [--port P] [--max-running-requests N]
-//                 [--max-queued-requests N] [--enable-metrics]
-//   vwedjat transcribe --model M [--load-format F] [--device D] AUDIO.wav
+//                 [--max-queued-requests N] [--enable-metrics] [ENGINE ARGS]
+//   vwedjat transcribe --model M [--load-format F] [--device D] [ENGINE ARGS] AUDIO.wav
 //   vwedjat bench --model M [--load-format F] [--device D] [--streams N] [--rounds R]
-//                 [--realtime] (AUDIO.wav | --text T)
-//   vwedjat inspect --model M [--load-format F]
+//                 [--realtime] [ENGINE ARGS] (AUDIO.wav | --text T)
+//   vwedjat inspect --model M [--load-format F] [ENGINE ARGS]
 //   vwedjat devices
 //
 // M is a local .gguf file or model folder, or a Hugging Face repo "user/name"; --load-format,
 // --revision and --download-dir apply to repos; user/name:QUANT picks a GGUF file.
+// ENGINE ARGS are --<task>.engine.<key> N (--asr.engine.max_slots 1024): every stage of the
+// models of that task, in place of the model's own value.
 
 #include <vwedjat/vwedjat.hpp>
 
@@ -72,6 +74,14 @@ static int usage(FILE * out, int code) {
         "        --download-dir DIR         where repos are downloaded (default: the Hugging Face cache,\n"
         "                                   $HF_HUB_CACHE or ~/.cache/huggingface/hub)\n"
         "        --device NAME              (not inspect)\n"
+        "        --asr.engine.max_slots N   every stage of an ASR model: requests holding a state at\n"
+        "                                   once (default: the model's own, see `inspect`)\n"
+        "        --asr.engine.max_batch_size N\n"
+        "                                   every stage of an ASR model: items per batch (default: the\n"
+        "                                   model's own)\n"
+        "        --tts.engine.max_slots N, --tts.engine.max_batch_size N\n"
+        "                                   the same for TTS models. They size the stages only:\n"
+        "                                   --max-running-requests still admits the requests\n"
         "\n"
         "M is a local .gguf file, a model folder (config.json + *.safetensors), or a Hugging Face\n"
         "repo user/name; user/name:QUANT (e.g. :Q4_K_M) picks one of its GGUF files. When the repo\n"
@@ -89,7 +99,8 @@ static int devices() {
 }
 
 static int inspect(int argc, char ** argv) {
-    std::string source, load_format, revision = "main", download_dir;
+    std::string    source, load_format, revision = "main", download_dir;
+    TaskEngineArgs engine;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string {
@@ -100,6 +111,7 @@ static int inspect(int argc, char ** argv) {
         else if (a == "--load-format")   load_format = value();
         else if (a == "--revision")      revision = value();
         else if (a == "--download-dir")  download_dir = value();
+        else if (is_engine_flag(a))      set_engine_arg(engine, a, value());
         else throw std::invalid_argument("unknown option " + a);
     }
     if (source.empty()) throw std::invalid_argument("inspect needs --model");
@@ -115,6 +127,7 @@ static int inspect(int argc, char ** argv) {
     LoadOptions opts;
     opts.weights = false;
     const auto model = load_model(path, opts);
+    check_engine_args(engine, {model->task()});
     std::cout << "arch:        " << model->arch() << '\n'
               << "task:        " << to_string(model->task()) << '\n'
               << "sample_rate: " << model->sample_rate() << '\n'
@@ -124,9 +137,9 @@ static int inspect(int argc, char ** argv) {
     std::cout << '\n'
               << "details:     " << model->describe() << '\n'
               << "pipeline:\n";
-    for (const auto & stage : model->pipeline_config().stages) {
+    for (const auto & stage : resolve_pipeline_config(*model, engine).stages) {
         std::cout << "  " << stage.name << " [" << stage_scheduler(*model, stage)->name() << "]"
-                  << (stage.next.empty() ? "" : " -> " + stage.next) << '\n';
+                  << (stage.next.empty() ? "" : " -> " + stage.next) << " (" << describe_limits(stage.params) << ")\n";
     }
     return 0;
 }
@@ -156,6 +169,7 @@ static int serve(int argc, char ** argv) {
         else if (a == "--max-running-requests") args.max_running_requests = std::stoi(value());
         else if (a == "--max-queued-requests")  args.max_queued_requests = std::stoi(value());
         else if (a == "--enable-metrics") args.enable_metrics = true;
+        else if (is_engine_flag(a))      set_engine_arg(args.engine, a, value());
         else throw std::invalid_argument("unknown option " + a);
     }
     return launch_server(args);
@@ -165,6 +179,7 @@ static int serve(int argc, char ** argv) {
 static int transcribe(int argc, char ** argv) {
     serve::ModelSource src;
     std::string device, wav_path, revision = "main", download_dir;
+    TaskEngineArgs engine;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string {
@@ -176,6 +191,7 @@ static int transcribe(int argc, char ** argv) {
         else if (a == "--device")        device = value();
         else if (a == "--revision")      revision = value();
         else if (a == "--download-dir")  download_dir = value();
+        else if (is_engine_flag(a))      set_engine_arg(engine, a, value());
         else if (!a.empty() && a[0] == '-') throw std::invalid_argument("unknown option " + a);
         else if (wav_path.empty())       wav_path = a;
         else throw std::invalid_argument("more than one audio file");
@@ -192,13 +208,14 @@ static int transcribe(int argc, char ** argv) {
     opts.device = device;
     const auto model = load_model(serve::resolve_model_path(src, revision, download_dir), opts);
     if (model->task() != Task::ASR) throw std::runtime_error(src.model + " is not an ASR model");
+    check_engine_args(engine, {model->task()});
     if (uint32_t(audio.sample_rate) != model->sample_rate()) {
         throw std::runtime_error(wav_path + " is " + std::to_string(audio.sample_rate) + " Hz, the model takes " +
                                  std::to_string(model->sample_rate()) + " Hz");
     }
     std::fprintf(stderr, "%s: %s\n", model->arch(), model->describe().c_str());
 
-    PipelineRunner runner(*model);
+    PipelineRunner runner(*model, engine);
     runner.start();
     Client client(runner);
     const std::string id = client.open_session();

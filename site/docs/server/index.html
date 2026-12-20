@@ -57,6 +57,11 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
         answers <code>503</code> at once with a <code>server is busy</code> error, so an overloaded client learns it
         right away and can retry, instead of waiting without end. A live session on <code>/v1/realtime</code>
         holds a place for as long as it is open.</p>
+      <p>Inside the pipeline, each stage runs as many requests at once as it has slots, and batches up to its
+        batch size; the admitted requests past that wait in the stage. Both are the model's own unless
+        <code>--asr.engine.max_slots</code> and <code>--asr.engine.max_batch_size</code> (or
+        <code>--tts.engine.*</code>) set them for every stage, as in <a href="../cli/">the command line</a>.
+        <code>GET /model_info</code> shows the values of each stage.</p>
 
       <h2>Errors</h2>
       <p>An error is OpenAI's error object, with a status and a <code>code</code> to act on:</p>

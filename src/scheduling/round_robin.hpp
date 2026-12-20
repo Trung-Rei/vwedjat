@@ -26,7 +26,7 @@ Clock::duration round_robin(const std::vector<const Request *> & candidates, Clo
     plan(ready);
 
     for (const Request * r : ready) {
-        if (int(out.items.size()) >= params.max_batch_seqs) break;
+        if (int(out.items.size()) >= params.max_batch_size) break;
         const bool    decode = r->phase == Phase::Decode; // end-of-stream flush: takes no input
         const int64_t n      = decode ? 1 : units(*r);
         if (!out.empty() && !fits(out, *r, n)) continue;

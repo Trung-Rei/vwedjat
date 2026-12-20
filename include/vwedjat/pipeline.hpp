@@ -13,6 +13,8 @@
 #include <vwedjat/model.hpp>
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace vwedjat {
@@ -20,10 +22,42 @@ namespace vwedjat {
 class Coordinator;
 class Stage;
 
+// Limits set for every stage of a model's pipeline from the command line: --asr.engine.*
+// for ASR models, --tts.engine.* for TTS models (sglang-omni's per-stage engine flags,
+// one level up). An unset value keeps each stage's own, from Model::pipeline_config().
+// They size the stages only; the server's admission (--max-running-requests) is separate.
+struct EngineArgs {
+    std::optional<int> max_slots;      // SchedulerParams::max_slots: requests holding a state at once
+    std::optional<int> max_batch_size; // SchedulerParams::max_batch_size: items per batch
+
+    bool empty() const { return !max_slots && !max_batch_size; }
+};
+
+struct TaskEngineArgs {
+    EngineArgs asr, tts;
+
+    const EngineArgs & of(Task task) const { return task == Task::ASR ? asr : tts; }
+};
+
+// true for a dotted flag ("--a.b..."), the --<task>.engine.<key> family, which
+// set_engine_arg() then parses or refuses
+bool is_engine_flag(const std::string & flag);
+// Sets one --<task>.engine.<key> VALUE; std::invalid_argument for an unknown task or key,
+// or a value that is not a positive integer.
+void set_engine_arg(TaskEngineArgs & args, const std::string & flag, const std::string & value);
+// std::invalid_argument naming the flags given for a task that none of the models has
+void check_engine_args(const TaskEngineArgs & args, const std::vector<Task> & tasks);
+
+// The model's pipeline with the engine args of its task applied to every stage.
+PipelineConfig resolve_pipeline_config(const Model & model, const TaskEngineArgs & args = {});
+// "max_slots 64, max_batch_size 16, max_batch_units 4096", for logs and `inspect`
+std::string describe_limits(const SchedulerParams & params);
+
 class PipelineRunner {
 public:
-    explicit PipelineRunner(const Model & model); // builds the stages; the model must outlive the runner
-    ~PipelineRunner();                            // stop()
+    // builds the stages of resolve_pipeline_config(); the model must outlive the runner
+    explicit PipelineRunner(const Model & model, const TaskEngineArgs & args = {});
+    ~PipelineRunner(); // stop()
 
     PipelineRunner(const PipelineRunner &) = delete;
     PipelineRunner & operator=(const PipelineRunner &) = delete;
