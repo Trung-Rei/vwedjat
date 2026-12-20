@@ -13,8 +13,8 @@
 //   mimi_decoder [session]  text token + 8 codes -> 1920 samples + the token's text
 //
 // The LM's input at each step depends on its own output at the step before (FrameAligner),
-// which stays inside the lm stage; it runs the Temporal Transformer and the DepFormer as
-// two graphs.
+// which stays inside the lm stage; it runs the Temporal Transformer, the DepFormer and the
+// sampling of a frame as one graph.
 //
 // Checkpoint: one GGUF holding the LM, the Mimi codec and the text vocabulary, as
 // tools/convert/moshi_to_gguf.py writes it. Its keys and tensor names below are that

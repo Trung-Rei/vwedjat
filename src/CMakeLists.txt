@@ -7,6 +7,7 @@ add_library(vwedjat STATIC
     core/safetensors_loader.cpp
 
     layers/mel.cpp
+    layers/sampling.cpp
 
     scheduling/scheduler.cpp
     scheduling/simple_policy.cpp

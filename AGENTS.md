@@ -130,6 +130,10 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **Fetched headers keep their archive time** with `DOWNLOAD_EXTRACT_TIMESTAMP TRUE`: after a
   version bump, objects built against the old header are not rebuilt and mix two ABIs
   (a crash in httplib). Keep it `FALSE`.
+- **CPU custom ops can run on every worker even with one requested task.** Guard
+  single-writer callbacks with `ith == 0` so a draw advances the RNG exactly once.
+- **ggml_top_k returns unordered indices.** Sort the selected logits before building the
+  sampling CDF to preserve the host sampler's interval order for distinct logits.
 - **Moshi feeds back its raw output.** The LM's next input is the frame it generated,
   G[t]; the aligned frame (text and codebook 0 of G[t-1], codebooks 1.. of G[t]) only goes
   to the decoder. Feeding the aligned frame back shifts the codebooks against each other.

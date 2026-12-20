@@ -7,16 +7,15 @@
 // Temporal Transformer reads the summed embeddings of the text token and every audio
 // codebook and predicts the text token; the DepFormer then predicts the generated
 // audio codebooks one after the other, each from the Temporal hidden state and the
-// token before it. Each token is drawn from its logits on the host (Sampling), so the
-// DepFormer runs one graph per codebook.
-//
-// The two run as separate graphs, so that they can become stages of their own.
+// token before it. The sampled ids stay in the graph as embedding indices
+// until all codebooks of the frame are ready.
 
 #include "models/moshi_s2s_streaming/moshi_s2s_streaming.hpp"
 
 #include <vwedjat/metrics.hpp>
 
 #include "core/graph.hpp"
+#include "layers/sampling.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -117,10 +116,40 @@ ggml_tensor * Lm::transformer(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor 
     return x;
 }
 
-void Lm::temporal(int slot, int64_t position, const std::vector<int32_t> & tokens, std::vector<float> & hidden,
-                  std::vector<float> & logits) {
-    metrics::Span span("temporal");
-    const Params &    p = s_.p;
+namespace {
+
+// A single CPU task keeps the double-precision sampler and the stream's RNG
+// sequence. Every draw depends on the preceding token through its embedding.
+struct HeadSampler {
+    float temperature;
+    int top_k;
+    std::mt19937_64 * rng;
+
+    bool stochastic() const { return rng && temperature > 0 && top_k >= 2; }
+
+    static void draw_cpu(ggml_tensor * dst, int ith, int, void * data) {
+        if (ith != 0) return;
+        const auto & sampler = *static_cast<HeadSampler *>(data);
+        auto * logits = dst->src[0];
+        const int n = int(ggml_nelements(logits));
+        *static_cast<int32_t *>(dst->data) =
+            pick_token(ggml_get_data_f32(logits), n, sampler.temperature, sampler.top_k, sampler.rng);
+    }
+};
+
+} // namespace
+
+std::vector<int32_t> Lm::step(int slot, int64_t position, const std::vector<int32_t> & tokens, std::mt19937_64 & rng) {
+    const Params & p = s_.p;
+    if (slot < 0 || slot >= max_slots_) {
+        throw std::logic_error("moshi-s2s-streaming: slot " + std::to_string(slot) + " outside the LM's " +
+                               std::to_string(max_slots_) + " slots");
+    }
+    if (int(tokens.size()) != p.n_inputs()) {
+        throw std::logic_error("moshi-s2s-streaming: the LM takes " + std::to_string(p.n_inputs()) + " tokens per step, got " +
+                               std::to_string(tokens.size()));
+    }
+    metrics::Span span("moshi_lm");
     const LmWeights & w = s_.lm;
     ggml_context *    ctx = gr_.begin();
     ggml_cgraph *     gf  = ggml_new_graph_custom(ctx, GraphRunner::kMaxNodes, false);
@@ -135,62 +164,47 @@ void Lm::temporal(int slot, int64_t position, const std::vector<int32_t> & token
     x = ggml_add(ctx, x, ggml_get_rows(ctx, w.text_emb, in.i32(ctx, tokens[0])));
     x = transformer(ctx, gf, x, w.layers, main_, slot, position, in.i32(ctx, int32_t(position)));
     x = rms_norm(ctx, x, w.out_norm);
-    ggml_set_output(x);
-    ggml_tensor * text = ggml_mul_mat(ctx, w.text_linear, x);
-    ggml_set_output(text);
-    ggml_build_forward_expand(gf, x);
-    ggml_build_forward_expand(gf, text);
 
-    gr_.alloc(gf);
-    in.upload();
-    gr_.compute(gf);
-    hidden.resize(size_t(p.dim));
-    ggml_backend_tensor_get(x, hidden.data(), 0, ggml_nbytes(x));
-    logits.resize(size_t(p.text_card));
-    ggml_backend_tensor_get(text, logits.data(), 0, ggml_nbytes(text));
-}
-
-void Lm::depformer(const std::vector<float> & hidden, uint32_t i, int32_t prev, std::vector<float> & logits) {
-    const LmWeights::Step & s = s_.lm.steps[i];
-    ggml_context *          ctx = gr_.begin();
-    ggml_cgraph *           gf  = ggml_new_graph_custom(ctx, GraphRunner::kMaxNodes, false);
-    GraphInputs             in;
-
-    ggml_tensor * h = ggml_mul_mat(ctx, s.linear_in, in.f32(ctx, hidden));
-    h = ggml_add(ctx, h, ggml_get_rows(ctx, s.emb, in.i32(ctx, prev)));
-    // position i of the one-frame cache: steps 0 .. i - 1 of this frame wrote the rest
-    h = transformer(ctx, gf, h, s.layers, depth_, 0, i, nullptr);
-    ggml_tensor * out = ggml_mul_mat(ctx, s.linear_out, h);
-    ggml_set_output(out);
-    ggml_build_forward_expand(gf, out);
-
-    gr_.alloc(gf);
-    in.upload();
-    gr_.compute(gf);
-    logits.resize(size_t(s_.p.card));
-    ggml_backend_tensor_get(out, logits.data(), 0, ggml_nbytes(out));
-}
-
-std::vector<int32_t> Lm::step(int slot, int64_t position, const std::vector<int32_t> & tokens, std::mt19937_64 & rng) {
-    const Params & p = s_.p;
-    if (slot < 0 || slot >= max_slots_) {
-        throw std::logic_error("moshi-s2s-streaming: slot " + std::to_string(slot) + " outside the LM's " +
-                               std::to_string(max_slots_) + " slots");
+    const bool cpu = ggml_backend_dev_type(gr_.device()) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    auto * gen = sampling_.greedy ? nullptr : &rng;
+    HeadSampler text{sampling_.temp_text, sampling_.top_k_text, gen};
+    HeadSampler audio{sampling_.temp_audio, sampling_.top_k_audio, gen};
+    ggml_tensor * draws = nullptr;
+    if (!cpu) {
+        std::vector<float> values;
+        for (int i = 0; i < p.n_outputs(); ++i) {
+            // The high 24 bits convert to float without rounding up to 1.
+            if ((i == 0 ? text : audio).stochastic()) values.push_back(float(rng() >> 40) * 0x1.0p-24f);
+        }
+        if (!values.empty()) draws = in.f32(ctx, std::move(values));
     }
-    if (int(tokens.size()) != p.n_inputs()) {
-        throw std::logic_error("moshi-s2s-streaming: the LM takes " + std::to_string(p.n_inputs()) + " tokens per step, got " +
-                               std::to_string(tokens.size()));
-    }
-    const Sampling &   sm  = sampling_;
-    std::mt19937_64 *  gen = sm.greedy ? nullptr : &rng;
-    std::vector<float> hidden, logits;
-    temporal(slot, position, tokens, hidden, logits);
-    std::vector<int32_t> out{pick_token(logits.data(), int(logits.size()), sm.temp_text, sm.top_k_text, gen)};
-    metrics::Span span("depformer");
+    size_t next = 0;
+    auto sample = [&](ggml_tensor * logits, HeadSampler & head) {
+        if (cpu) {
+            return ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, &logits, 1, HeadSampler::draw_cpu, 1, &head);
+        }
+        auto * u = head.stochastic() ? ggml_view_1d(ctx, draws, 1, next++ * sizeof(float)) : nullptr;
+        return sample_token(ctx, logits, u, head.temperature, head.top_k);
+    };
+
+    ggml_tensor * token = sample(ggml_mul_mat(ctx, w.text_linear, x), text);
+    ggml_tensor * frame = token;
     for (uint32_t i = 0; i < p.dep_q; ++i) {
-        depformer(hidden, i, out.back(), logits);
-        out.push_back(pick_token(logits.data(), int(logits.size()), sm.temp_audio, sm.top_k_audio, gen));
+        const auto & step = w.steps[i];
+        auto * h = ggml_add(ctx, ggml_mul_mat(ctx, step.linear_in, x), ggml_get_rows(ctx, step.emb, token));
+        // Expanding the cache writes in codebook order makes positions 0..i
+        // visible to the current query before the next codebook starts.
+        h = transformer(ctx, gf, h, step.layers, depth_, 0, i, nullptr);
+        token = sample(ggml_mul_mat(ctx, step.linear_out, h), audio);
+        frame = ggml_concat(ctx, frame, token, 0);
     }
+    ggml_set_output(frame);
+    ggml_build_forward_expand(gf, frame);
+    gr_.alloc(gf);
+    in.upload();
+    gr_.compute(gf);
+    std::vector<int32_t> out(size_t(p.n_outputs()));
+    ggml_backend_tensor_get(frame, out.data(), 0, ggml_nbytes(frame));
     return out;
 }
 
