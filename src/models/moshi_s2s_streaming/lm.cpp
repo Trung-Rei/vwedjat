@@ -7,7 +7,8 @@
 // Temporal Transformer reads the summed embeddings of the text token and every audio
 // codebook and predicts the text token; the DepFormer then predicts the generated
 // audio codebooks one after the other, each from the Temporal hidden state and the
-// token before it. Greedy: every token is the argmax of its logits.
+// token before it. Each token is drawn from its logits on the host (Sampling), so the
+// DepFormer runs one graph per codebook.
 //
 // The two run as separate graphs, so that they can become stages of their own.
 
@@ -17,6 +18,9 @@
 
 #include "core/graph.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -48,6 +52,27 @@ ggml_tensor * rms_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * alpha)
 
 } // namespace
 
+int32_t pick_token(const float * logits, int n, float temp, int top_k, std::mt19937_64 * rng) {
+    if (n <= 0) throw std::logic_error("moshi-s2s-streaming: pick_token over no logits");
+    if (!rng || temp <= 0.0f || top_k < 2) return int32_t(std::max_element(logits, logits + n) - logits);
+    const int k = std::min(top_k, n);
+    std::vector<int32_t> ids(static_cast<size_t>(n));
+    std::iota(ids.begin(), ids.end(), 0);
+    // ties go to the lower id, so the draw does not depend on the sort
+    std::partial_sort(ids.begin(), ids.begin() + k, ids.end(), [logits](int32_t a, int32_t b) {
+        return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
+    });
+    std::vector<double> w(static_cast<size_t>(k));
+    double sum = 0;
+    for (int j = 0; j < k; ++j) sum += w[size_t(j)] = std::exp(double(logits[ids[size_t(j)]] - logits[ids[0]]) / temp);
+    // 53 random bits: the same draw on every standard library
+    double u = double((*rng)() >> 11) * 0x1.0p-53 * sum;
+    for (int j = 0; j < k - 1; ++j) {
+        if ((u -= w[size_t(j)]) < 0) return ids[size_t(j)];
+    }
+    return ids[size_t(k - 1)];
+}
+
 LmWeights LmWeights::declare(ModelLoader & ml, const Params & p) {
     const int64_t dim = p.dim, dep = p.dep_dim;
     LmWeights w;
@@ -71,7 +96,7 @@ LmWeights LmWeights::declare(ModelLoader & ml, const Params & p) {
 }
 
 Lm::Lm(const Shared & s, GraphRunner & gr, int max_slots)
-    : s_(s), gr_(gr), max_slots_(max_slots), state_(2 * (size_t(s.p.n_layers) + s.p.dep_layers)) {
+    : s_(s), sampling_(s.sampling), gr_(gr), max_slots_(max_slots), state_(2 * (size_t(s.p.n_layers) + s.p.dep_layers)) {
     const Params & p = s.p;
     main_  = KvCache::create(state_.ctx(), int(p.n_layers), p.dim, int(p.n_heads), int(p.context), max_slots);
     // positions 0 .. dep_q - 1 of one frame
@@ -92,7 +117,8 @@ ggml_tensor * Lm::transformer(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor 
     return x;
 }
 
-int32_t Lm::temporal(int slot, int64_t position, const std::vector<int32_t> & tokens, std::vector<float> & hidden) {
+void Lm::temporal(int slot, int64_t position, const std::vector<int32_t> & tokens, std::vector<float> & hidden,
+                  std::vector<float> & logits) {
     metrics::Span span("temporal");
     const Params &    p = s_.p;
     const LmWeights & w = s_.lm;
@@ -110,7 +136,7 @@ int32_t Lm::temporal(int slot, int64_t position, const std::vector<int32_t> & to
     x = transformer(ctx, gf, x, w.layers, main_, slot, position, in.i32(ctx, int32_t(position)));
     x = rms_norm(ctx, x, w.out_norm);
     ggml_set_output(x);
-    ggml_tensor * text = ggml_argmax(ctx, ggml_mul_mat(ctx, w.text_linear, x));
+    ggml_tensor * text = ggml_mul_mat(ctx, w.text_linear, x);
     ggml_set_output(text);
     ggml_build_forward_expand(gf, x);
     ggml_build_forward_expand(gf, text);
@@ -120,46 +146,32 @@ int32_t Lm::temporal(int slot, int64_t position, const std::vector<int32_t> & to
     gr_.compute(gf);
     hidden.resize(size_t(p.dim));
     ggml_backend_tensor_get(x, hidden.data(), 0, ggml_nbytes(x));
-    int32_t id = 0;
-    ggml_backend_tensor_get(text, &id, 0, sizeof(id));
-    return id;
+    logits.resize(size_t(p.text_card));
+    ggml_backend_tensor_get(text, logits.data(), 0, ggml_nbytes(text));
 }
 
-std::vector<int32_t> Lm::depformer(const std::vector<float> & hidden, int32_t text) {
-    metrics::Span span("depformer");
-    const Params &    p = s_.p;
-    const LmWeights & w = s_.lm;
-    ggml_context *    ctx = gr_.begin();
-    ggml_cgraph *     gf  = ggml_new_graph_custom(ctx, GraphRunner::kMaxNodes, false);
-    GraphInputs       in;
+void Lm::depformer(const std::vector<float> & hidden, uint32_t i, int32_t prev, std::vector<float> & logits) {
+    const LmWeights::Step & s = s_.lm.steps[i];
+    ggml_context *          ctx = gr_.begin();
+    ggml_cgraph *           gf  = ggml_new_graph_custom(ctx, GraphRunner::kMaxNodes, false);
+    GraphInputs             in;
 
-    ggml_tensor *              x    = in.f32(ctx, hidden);
-    ggml_tensor *              prev = in.i32(ctx, text);
-    std::vector<ggml_tensor *> ids;
-    for (uint32_t i = 0; i < p.dep_q; ++i) {
-        const LmWeights::Step & s = w.steps[i];
-        ggml_tensor * h = ggml_mul_mat(ctx, s.linear_in, x);
-        h = ggml_add(ctx, h, ggml_get_rows(ctx, s.emb, prev));
-        h = transformer(ctx, gf, h, s.layers, depth_, 0, i, nullptr);
-        prev = ggml_argmax(ctx, ggml_mul_mat(ctx, s.linear_out, h));
-        ggml_set_output(prev);
-        ggml_build_forward_expand(gf, prev);
-        ids.push_back(prev);
-    }
+    ggml_tensor * h = ggml_mul_mat(ctx, s.linear_in, in.f32(ctx, hidden));
+    h = ggml_add(ctx, h, ggml_get_rows(ctx, s.emb, in.i32(ctx, prev)));
+    // position i of the one-frame cache: steps 0 .. i - 1 of this frame wrote the rest
+    h = transformer(ctx, gf, h, s.layers, depth_, 0, i, nullptr);
+    ggml_tensor * out = ggml_mul_mat(ctx, s.linear_out, h);
+    ggml_set_output(out);
+    ggml_build_forward_expand(gf, out);
 
     gr_.alloc(gf);
     in.upload();
     gr_.compute(gf);
-    std::vector<int32_t> out;
-    for (ggml_tensor * t : ids) {
-        int32_t id = 0;
-        ggml_backend_tensor_get(t, &id, 0, sizeof(id));
-        out.push_back(id);
-    }
-    return out;
+    logits.resize(size_t(s_.p.card));
+    ggml_backend_tensor_get(out, logits.data(), 0, ggml_nbytes(out));
 }
 
-std::vector<int32_t> Lm::step(int slot, int64_t position, const std::vector<int32_t> & tokens) {
+std::vector<int32_t> Lm::step(int slot, int64_t position, const std::vector<int32_t> & tokens, std::mt19937_64 & rng) {
     const Params & p = s_.p;
     if (slot < 0 || slot >= max_slots_) {
         throw std::logic_error("moshi-s2s-streaming: slot " + std::to_string(slot) + " outside the LM's " +
@@ -169,9 +181,16 @@ std::vector<int32_t> Lm::step(int slot, int64_t position, const std::vector<int3
         throw std::logic_error("moshi-s2s-streaming: the LM takes " + std::to_string(p.n_inputs()) + " tokens per step, got " +
                                std::to_string(tokens.size()));
     }
-    std::vector<float> hidden;
-    std::vector<int32_t> out{temporal(slot, position, tokens, hidden)};
-    for (int32_t id : depformer(hidden, out[0])) out.push_back(id);
+    const Sampling &   sm  = sampling_;
+    std::mt19937_64 *  gen = sm.greedy ? nullptr : &rng;
+    std::vector<float> hidden, logits;
+    temporal(slot, position, tokens, hidden, logits);
+    std::vector<int32_t> out{pick_token(logits.data(), int(logits.size()), sm.temp_text, sm.top_k_text, gen)};
+    metrics::Span span("depformer");
+    for (uint32_t i = 0; i < p.dep_q; ++i) {
+        depformer(hidden, i, out.back(), logits);
+        out.push_back(pick_token(logits.data(), int(logits.size()), sm.temp_audio, sm.top_k_audio, gen));
+    }
     return out;
 }
 

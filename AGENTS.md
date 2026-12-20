@@ -134,6 +134,9 @@ Causes of wrong results found so far. Add one whenever you find another.
   G[t]; the aligned frame (text and codebook 0 of G[t-1], codebooks 1.. of G[t]) only goes
   to the decoder. Feeding the aligned frame back shifts the codebooks against each other.
   The LM's first step reads initial tokens only and outputs nothing.
+- **Moshi run greedy barely speaks.** With argmax tokens it greets, then stays silent through
+  the user's turns; it needs sampling (`Sampling`, Moshi's defaults). Greedy is only for
+  comparing with a reference (`set_sampling`).
 - **Mimi's downsampling conv pads its first frame by repeating the first sample**; the
   SEANet convs pad with zeros.
 - **Mimi's attention ring at wraparound.** Mimi stores both keys of a 25 Hz pair before

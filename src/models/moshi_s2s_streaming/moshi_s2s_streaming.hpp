@@ -19,6 +19,7 @@
 #include <ggml.h>
 
 #include <cstdint>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -27,6 +28,7 @@
 namespace vwedjat {
 
 class GraphRunner;
+class Model;
 
 namespace moshi_s2s_streaming {
 
@@ -107,8 +109,27 @@ struct MimiWeights {
     static MimiWeights declare(ModelLoader & ml);
 };
 
+// How the LM picks its tokens: Moshi's own defaults (LMGen in moshi/models/lm.py).
+// Run greedy, Moshi greets and then rarely speaks, whatever the user says.
+struct Sampling {
+    bool  greedy      = false; // the most likely token: only to compare with a reference run greedy
+    float temp_text   = 0.7f;
+    int   top_k_text  = 25;
+    float temp_audio  = 0.8f;
+    int   top_k_audio = 250;
+};
+
+// One token from n logits: the first maximum when rng is null, top_k < 2 or temp <= 0;
+// else a draw from the top_k most likely at temperature temp.
+int32_t pick_token(const float * logits, int n, float temp, int top_k, std::mt19937_64 * rng);
+
+// Sets how a loaded moshi-s2s-streaming model picks its tokens, for the stage runners it
+// creates afterwards. Throws std::invalid_argument for another model.
+void set_sampling(Model & model, const Sampling & sampling);
+
 struct Shared {
     Params                   p;
+    Sampling                 sampling;
     LmWeights                lm;
     MimiWeights              mimi;
     std::vector<std::string> pieces;          // SentencePiece pieces, by text token id
@@ -208,18 +229,22 @@ class Lm {
 public:
     Lm(const Shared & s, GraphRunner & gr, int max_slots);
 
-    // One step of `slot` at `position`: the n_inputs() tokens -> G (text + dep_q codes).
-    std::vector<int32_t> step(int slot, int64_t position, const std::vector<int32_t> & tokens);
+    // One step of `slot` at `position`: the n_inputs() tokens -> G (text + dep_q codes),
+    // drawn with `rng` unless the sampling is greedy.
+    std::vector<int32_t> step(int slot, int64_t position, const std::vector<int32_t> & tokens, std::mt19937_64 & rng);
 
 private:
     ggml_tensor * transformer(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * x, const std::vector<LayerWeights> & layers,
                               const KvCache & cache, int slot, int64_t offset, ggml_tensor * rope_pos) const;
-    // Temporal Transformer + text head: the normalized hidden state and the text token
-    int32_t temporal(int slot, int64_t position, const std::vector<int32_t> & tokens, std::vector<float> & hidden);
-    // DepFormer: dep_q codes, each conditioned on the token before it
-    std::vector<int32_t> depformer(const std::vector<float> & hidden, int32_t text);
+    // Temporal Transformer + text head: the normalized hidden state and the text logits
+    void temporal(int slot, int64_t position, const std::vector<int32_t> & tokens, std::vector<float> & hidden,
+                  std::vector<float> & logits);
+    // DepFormer step i: the logits of codebook i, from the hidden state and the token before
+    // it (the text token for i = 0). One graph per step: the token is picked on the host.
+    void depformer(const std::vector<float> & hidden, uint32_t i, int32_t prev, std::vector<float> & logits);
 
     const Shared & s_;
+    const Sampling sampling_; // as it was when the runner was made
     GraphRunner &  gr_;
     int            max_slots_;
     StateBuffer    state_;
