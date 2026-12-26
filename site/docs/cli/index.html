@@ -32,7 +32,7 @@ vwedjat devices                          # CPU, CUDA0, Metal, ...</code></pre>
         <code>*.safetensors</code>), or a Hugging Face repo. A repo is downloaded once to the Hugging Face cache
         (<code>$HF_HUB_CACHE</code>, else <code>~/.cache/huggingface/hub</code>), the same one vLLM and the Python
         tools use. When the repo has more than one choice, pick it; the error lists what the repo has.</p>
-      <pre><code class="language-bash">--model dotieuthien/zipformer-streaming-en                          # one choice: nothing to add
+      <pre><code class="language-bash">--model dotieuthien/zipformer-en                                    # one choice: nothing to add
 --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf  # repo has GGUF and safetensors
 --model unsloth/Qwen3-0.6B-GGUF:Q4_K_M                              # repo has several GGUF files
 --model models/nemotron.q8_0.gguf                                   # a local file</code></pre>

@@ -10,9 +10,6 @@
 //   encoder.cpp                Conv2dSubsampling + Zipformer2 encoder over whole utterances,
 //                              a batch padded to its longest; optionally the fbank in the graph
 //   decoder.cpp                stateless decoder + joiner, greedy search on the CPU or in graphs
-//
-// TODO: share the Zipformer2 blocks, the fbank and the decoder with
-// zipformer_asr_streaming in src/layers/.
 
 #pragma once
 

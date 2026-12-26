@@ -107,8 +107,7 @@ step between them (Nemotron's encoder gives each uploaded file the same power of
 chunks).
 Streaming ASR that runs a stream in fixed chunks through a cache has those hooks in
 `scheduling/chunked_session.hpp` (a full chunk, one a step, only chunks of the same length
-in a batch): `ZipformerStreamingAsrSessionScheduler` calls them, with a Decode flush at
-the end.
+in a batch).
 
 A scheduler sees a `Request`, not the runner's state. When the shape of an item depends
 on that state, the runner groups the batch itself in `run_batch()` and runs one graph

@@ -2,23 +2,19 @@
 # requires-python = ">=3.10"
 # dependencies = ["torch", "safetensors", "sentencepiece", "numpy"]
 # ///
-"""Convert an icefall Zipformer transducer, streaming or offline, to a vwedjat model folder.
+"""Convert an offline icefall Zipformer transducer to a vwedjat model folder.
 
     uv run tools/convert/zipformer_to_safetensors.py \
-        --checkpoint pretrained.pt --bpe-model bpe.model --out models/zipformer-streaming-en
+        --checkpoint pretrained.pt --bpe-model bpe.model --out models/zipformer-en
 
 writes
 
-    config.json        architecture, fbank and streaming settings, tokens
+    config.json        architecture, fbank settings, tokens
     model.safetensors  the inference weights (float32), named as in icefall
     bpe.model          the SentencePiece model, unchanged
     README.md          model card: source and license
 
-The architecture values are icefall's zipformer/train.py defaults, which the
-reference checkpoints use: Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17
-(trained with --causal 1, the default here) and, with --causal 0,
-Zengwei/icefall-asr-librispeech-zipformer-2023-05-15. Pass --encoder-* to convert one
-trained with others.
+The defaults match Zengwei/icefall-asr-librispeech-zipformer-2023-05-15.
 """
 
 import argparse
@@ -52,7 +48,7 @@ def main():
     p.add_argument("--checkpoint", required=True, help="icefall pretrained.pt ({'model': state_dict})")
     p.add_argument("--bpe-model", required=True, help="data/lang_bpe_500/bpe.model")
     p.add_argument("--out", required=True, help="output folder")
-    p.add_argument("--source", default="Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17",
+    p.add_argument("--source", default="Zengwei/icefall-asr-librispeech-zipformer-2023-05-15",
                    help="where the checkpoint comes from, for config.json and the model card")
     # icefall zipformer/train.py defaults
     p.add_argument("--num-encoder-layers", default="2,2,3,4,3,2")
@@ -69,14 +65,14 @@ def main():
     p.add_argument("--decoder-dim", type=int, default=512)
     p.add_argument("--joiner-dim", type=int, default=512)
     p.add_argument("--context-size", type=int, default=2)
-    p.add_argument("--causal", type=int, choices=[0, 1], default=1, help="1: streaming (causal) model, 0: offline")
-    # streaming settings of the release (its export.sh)
-    p.add_argument("--chunk-size", type=int, default=16, help="encoder frames per chunk, after the x2 embed")
-    p.add_argument("--left-context-frames", type=int, default=128)
+    p.add_argument("--causal", type=int, choices=[0], default=0, help="only offline checkpoints are supported")
     args = p.parse_args()
 
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     state = checkpoint.get("model", checkpoint)
+    for key in state:
+        if ".depthwise_conv.causal_conv." in key:
+            raise SystemExit(f"{args.checkpoint}: {key} belongs to a causal model, expected offline Zipformer")
     weights = {k: v.detach().to(torch.float32).contiguous() for k, v in state.items() if not k.startswith(TRAINING_ONLY)}
     dropped = sorted(k for k in state if k.startswith(TRAINING_ONLY))
 
@@ -140,10 +136,6 @@ def main():
         "joiner": {"joiner_dim": args.joiner_dim},
         "tokens": tokens,
     }
-    if args.causal:
-        config["encoder"]["chunk_size"] = args.chunk_size
-        config["encoder"]["left_context_frames"] = args.left_context_frames
-
     os.makedirs(args.out, exist_ok=True)
     weights_path = os.path.join(args.out, "model.safetensors")
     save_file(weights, weights_path, metadata={"format": "pt", "source": args.source})
@@ -166,7 +158,6 @@ def main():
 
 def model_card(config, n_tensors, n_params, dropped):
     src = config["source"]["repo"]
-    enc = config["encoder"]
     dec = config["decoder"]
     fb = config["fbank"]
     training_only = ", ".join(f"`{k}`" for k in sorted(set(k.split(".")[0] for k in dropped)))
@@ -174,12 +165,12 @@ def model_card(config, n_tensors, n_params, dropped):
 license: apache-2.0
 language: en
 pipeline_tag: automatic-speech-recognition
-tags: [zipformer, transducer, rnnt, {'streaming' if enc['causal'] else 'offline'}, icefall, k2, safetensors]
+tags: [zipformer, transducer, rnnt, offline, icefall, k2, safetensors]
 ---
 
-# {'Streaming ' if enc['causal'] else ''}Zipformer transducer (English)
+# Zipformer transducer (English)
 
-{'Causal Zipformer transducer for streaming' if enc['causal'] else 'Zipformer transducer for offline (whole-utterance)'} speech recognition,
+Zipformer transducer for offline (whole-utterance) speech recognition,
 trained by the k2-fsa / icefall team on LibriSpeech (960 h).
 
 Original checkpoint: [{src}](https://huggingface.co/{src})
@@ -192,14 +183,14 @@ Original checkpoint: [{src}](https://huggingface.co/{src})
 | Parameters | {n_params / 1e6:.1f} M |
 | Input | {fb['num_mel_bins']}-dim Kaldi fbank, {config['sample_rate'] // 1000} kHz |
 | Output | {dec['vocab_size']} BPE tokens |
-| {'Streaming' if enc['causal'] else 'Decoding'} | {f"chunks of {enc['chunk_size']} encoder frames (320 ms), {enc['left_context_frames']} frames of left context" if enc['causal'] else 'the whole utterance at once'} |
+| Decoding | the whole utterance at once |
 
 ## Files
 
 | File | |
 |---|---|
 | `model.safetensors` | weights, float32, {n_tensors} tensors with their original names |
-| `config.json` | architecture, fbank {'and streaming ' if enc['causal'] else ''}settings, tokens |
+| `config.json` | architecture, fbank settings, tokens |
 | `bpe.model` | SentencePiece model |
 
 ## Notes

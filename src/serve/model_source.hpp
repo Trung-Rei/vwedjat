@@ -10,7 +10,7 @@
 //   --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf
 //                                                              GGUF and safetensors in the repo
 //   --model unsloth/X-GGUF:Q4_K_M                             several GGUF files
-//   --model dotieuthien/zipformer-streaming-en                 only config.json + *.safetensors
+//   --model dotieuthien/zipformer-en                           only config.json + *.safetensors
 //
 // The tag matches a whole token of the GGUF path, case ignored, as llama.cpp does (so
 // F16 does not match BF16), and implies --load-format gguf. Files are downloaded once into the Hugging Face cache

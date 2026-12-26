@@ -7,7 +7,7 @@ Read [the base contract](../../../../include/vwedjat/scheduler.hpp), [the core h
 | Workload | Core class | Existing stage |
 | --- | --- | --- |
 | Whole closed input in one step | SimpleScheduler | Zipformer offline encoder and decoder, CosyVoice3 preprocessing |
-| Client appends input to an open session | SessionScheduler | Nemotron features, Zipformer streaming ASR |
+| Client appends input to an open session | SessionScheduler | Nemotron features |
 | Upstream stage emits incremental input | StreamingSimpleScheduler | Nemotron encoder and decoder |
 | Autoregressive generation with prefill and token decoding | OmniScheduler | CosyVoice3 tts_engine |
 | Speech tokens to audio with distinct initial and subsequent chunk sizes | StreamingVocoderScheduler | CosyVoice3 vocoder |
