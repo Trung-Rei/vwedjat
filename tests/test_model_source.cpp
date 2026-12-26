@@ -77,10 +77,10 @@ int main() {
     const std::vector<HfFile> zipformer = {
         {"README.md", 1}, {"bpe.model", 1}, {"config.json", 1}, {"model.safetensors", 262}, {".gitattributes", 1},
     };
-    p = plan_hf_download(zipformer, {"dotieuthien/zipformer-streaming-en", ""});
+    p = plan_hf_download(zipformer, {"dotieuthien/zipformer-en", ""});
     CHECK(p.load.empty() && p.files.size() == 3);
-    CHECK(contains(error_of(zipformer, {"dotieuthien/zipformer-streaming-en", "gguf"}), "no GGUF"));
-    CHECK(contains(error_of(zipformer, {"dotieuthien/zipformer-streaming-en:Q8_0", ""}), "no GGUF file for the :Q8_0 tag"));
+    CHECK(contains(error_of(zipformer, {"dotieuthien/zipformer-en", "gguf"}), "no GGUF"));
+    CHECK(contains(error_of(zipformer, {"dotieuthien/zipformer-en:Q8_0", ""}), "no GGUF file for the :Q8_0 tag"));
 
     // several GGUF files: a tag is needed, matched as a whole token (f16 is not bf16);
     // imatrix and mmproj files are not models

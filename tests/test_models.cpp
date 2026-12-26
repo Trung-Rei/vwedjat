@@ -12,6 +12,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -245,7 +246,7 @@ int main(int argc, char ** argv) {
     check_nemotron(*load_model(nemotron_st, header_only));
 
     // Zipformer2, safetensors with the config.json of tools/convert/zipformer_to_safetensors.py:
-    // encoder.causal picks the streaming or the offline model
+    // A causal checkpoint must never fall through to the offline model.
     auto zipformer_config = [](bool causal) {
         return std::string(R"({
             "architecture": "zipformer2-transducer", "sample_rate": 16000,
@@ -260,25 +261,19 @@ int main(int argc, char ** argv) {
             "joiner": {"joiner_dim": 512}
         })";
     };
-    auto check_zipformer = [](const Model & m, const char * arch) {
-        CHECK(std::string(m.arch()) == arch);
-        CHECK(m.task() == Task::ASR);
-        CHECK(m.sample_rate() == 16000);
-        PipelineRunner runner(m);
-        return m.pipeline_config();
-    };
-    const PipelineConfig streaming = check_zipformer(
-        *load_model(write_safetensors_dir(dir / "zipformer_streaming", zipformer_config(true)), header_only),
-        "zipformer-asr-streaming");
-    CHECK(streaming.stages.size() == 1);
-    CHECK(scheduler_names(*load_model((dir / "zipformer_streaming").string(), header_only)) ==
-          std::vector<std::string>{"zipformer_streaming_asr_session_scheduler"});
-    CHECK(load_model((dir / "zipformer_streaming").string(), header_only)->capabilities().realtime);
-    CHECK(streaming.stages[0].name == "asr" && streaming.stages[0].scheduler == SchedulerKind::Session);
-    CHECK(streaming.stages[0].params.chunk == 32 * 160); // 2 * chunk_size fbank frames of 160 samples
-    CHECK(!streaming.audio_chunking.enabled); // a stream takes its audio as it comes
+    const auto causal_path = write_safetensors_dir(dir / "zipformer_causal", zipformer_config(true));
+    try {
+        load_model(causal_path, header_only);
+        CHECK(false);
+    } catch (const std::runtime_error & e) {
+        CHECK(std::string(e.what()).find("no model matches") != std::string::npos);
+    }
     const auto offline = load_model(write_safetensors_dir(dir / "zipformer_offline", zipformer_config(false)), header_only);
-    const PipelineConfig offline_config = check_zipformer(*offline, "zipformer-asr-offline");
+    CHECK(std::string(offline->arch()) == "zipformer-asr-offline");
+    CHECK(offline->task() == Task::ASR);
+    CHECK(offline->sample_rate() == 16000);
+    { PipelineRunner runner(*offline); }
+    const PipelineConfig offline_config = offline->pipeline_config();
     // the encoder on one thread, the greedy search on another
     CHECK(offline_config.stages.size() == 2);
     CHECK(offline_config.stages[0].name == "encoder" && offline_config.stages[0].next == "decoder");
