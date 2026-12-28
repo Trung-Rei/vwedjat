@@ -249,41 +249,144 @@ def backlog(snapshots: list[tuple[float, dict]], t0: float, t1: float, windows: 
                 windows=[sum(p) / len(p) for p in parts] if all(parts) else None)
 
 
-class GpuMonitor:
-    """GPU utilization and memory every 0.5 s on the first NVIDIA GPU; empty elsewhere."""
+class ResourceMonitor:
+    """Sample a local server (the process and its descendants: an engine may run its stages in
+    processes of their own) and the client's first NVIDIA device independently."""
 
-    def __init__(self):
-        self.rows: list[tuple[float, float, float]] = []  # perf_counter, util %, used MiB
+    def __init__(self, pid: int | None = None):
+        self.pid = pid
+        self.process = None
+        if pid is not None:
+            try:
+                import psutil
+            except ImportError as exc:
+                raise SystemExit("--server-pid requires psutil") from exc
+            self._psutil = psutil
+            try:
+                self.process = psutil.Process(pid)
+                self.process.cpu_times()
+                self.process.memory_info()
+            except (psutil.Error, ValueError) as exc:
+                raise SystemExit(f"cannot monitor server PID {pid}: {exc}") from exc
+        self.reset()
         self._stop = threading.Event()
+        self._nvml = None
         try:
             import pynvml
 
             pynvml.nvmlInit()
-            self._nvml, self._h = pynvml, pynvml.nvmlDeviceGetHandleByIndex(0)
-        except Exception:  # noqa: BLE001 - no NVIDIA GPU or no pynvml
-            self._nvml = None
+            self._h = pynvml.nvmlDeviceGetHandleByIndex(0)
+            self._nvml = pynvml
+        except Exception:  # no NVIDIA GPU or pynvml
+            pass
 
     def __enter__(self):
-        if self._nvml:
-            threading.Thread(target=self._run, daemon=True).start()
+        if self.process or self._nvml:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
         return self
 
     def __exit__(self, *exc):
         self._stop.set()
+        if hasattr(self, "_thread"):
+            self._thread.join()
+        if self._nvml:
+            self._nvml.nvmlShutdown()
 
     def reset(self) -> None:
-        self.rows = []
+        self.host = []
+        self.device = []
+
+    def _tree(self) -> tuple:
+        """CPU seconds and RSS (MiB) of the server and its descendants. The descendants are
+        listed every few seconds, since that reads all of /proc; one that ended keeps the CPU
+        seconds it had, so that the sum never goes back. A page shared by several counts in each."""
+        now = time.perf_counter()
+        if now >= self._listed + 5:
+            self._children, self._listed = self.process.children(recursive=True), now
+        rss = 0
+        for p in [self.process, *self._children]:
+            try:
+                cpu = p.cpu_times()
+                self._cpu[p.pid] = cpu.user + cpu.system
+                rss += p.memory_info().rss
+            except self._psutil.Error:
+                if p is self.process:
+                    raise
+        return sum(self._cpu.values()), rss / 2**20
 
     def _run(self):
-        while not self._stop.wait(0.5):
-            u = self._nvml.nvmlDeviceGetUtilizationRates(self._h)
-            m = self._nvml.nvmlDeviceGetMemoryInfo(self._h)
-            self.rows.append((time.perf_counter(), float(u.gpu), m.used / 2**20))
+        self._children, self._listed, self._cpu = [], float("-inf"), {}
+        while not self._stop.wait(0.1):
+            if self.process:
+                try:
+                    if not self.process.is_running():  # also detects PID reuse
+                        self.process = None
+                        continue
+                    self.host.append((time.perf_counter(), *self._tree()))
+                except self._psutil.Error:
+                    self.process = None
+            if self._nvml:
+                try:
+                    util = self._nvml.nvmlDeviceGetUtilizationRates(self._h)
+                    mem = self._nvml.nvmlDeviceGetMemoryInfo(self._h)
+                    self.device.append((time.perf_counter(), util.gpu, mem.used / 2**20, *self._sensors()))
+                except self._nvml.NVMLError:
+                    continue
 
-    def between(self, t0: float, t1: float) -> dict | None:
-        xs = [r for r in self.rows if t0 <= r[0] <= t1]
-        if not xs:
-            return None
-        # the whole device: every process and model on it, not the benchmarked model alone
-        return dict(util_mean=sum(r[1] for r in xs) / len(xs), mem_max_mib=max(r[2] for r in xs),
-                    scope="GPU 0, every process on it")
+    def _sensors(self) -> tuple:
+        """Power (W), SM and memory clock (MHz), temperature (C), throttle reasons (bits) and
+        the energy counter (J); None for each one this device does not report."""
+        n, h = self._nvml, self._h
+
+        def read(f, *args):
+            try:
+                return f(h, *args)
+            except n.NVMLError:
+                return None
+
+        power, energy = read(n.nvmlDeviceGetPowerUsage), read(n.nvmlDeviceGetTotalEnergyConsumption)
+        return (None if power is None else power / 1e3, read(n.nvmlDeviceGetClockInfo, n.NVML_CLOCK_SM),
+                read(n.nvmlDeviceGetClockInfo, n.NVML_CLOCK_MEM), read(n.nvmlDeviceGetTemperature, n.NVML_TEMPERATURE_GPU),
+                read(n.nvmlDeviceGetCurrentClocksThrottleReasons), None if energy is None else energy / 1e3)
+
+    def between(self, t0: float, t1: float) -> dict:
+        out = dict(gpu=None)
+        xs = [r for r in self.host if t0 <= r[0] <= t1]
+        if self.pid is not None:
+            cores = peak = None
+            if len(xs) > 1 and xs[-1][0] > xs[0][0] and xs[-1][1] >= xs[0][1]:
+                cores = (xs[-1][1] - xs[0][1]) / (xs[-1][0] - xs[0][0])
+                peak = max(busiest_second(xs), cores)
+            rss = [r[2] for r in xs]
+            out["server_process"] = dict(pid=self.pid, samples=len(xs), cpu_cores=cores, cpu_cores_peak_1s=peak,
+                                         rss_mean_mib=sum(rss) / len(rss) if rss else None,
+                                         rss_max_mib=max(rss, default=None))
+        xs = [r for r in self.device if t0 <= r[0] <= t1]
+        if xs:
+            col = lambda i: [r[i] for r in xs if len(r) > i and r[i] is not None]  # noqa: E731
+            mean = lambda v: sum(v) / len(v) if v else None  # noqa: E731
+            p95 = lambda v: sorted(v)[min(len(v) - 1, int(0.95 * len(v)))] if v else None  # noqa: E731
+            power, energy, reasons = col(3), col(8), 0
+            for bits in col(7):
+                reasons |= bits
+            span = xs[-1][0] - xs[0][0]
+            out["gpu"] = dict(util_mean=mean(col(1)), util_p95=p95(col(1)), util_max=max(col(1)),
+                              mem_mean_mib=mean(col(2)), mem_max_mib=max(col(2)),
+                              power_mean_w=mean(power), power_p95_w=p95(power), power_max_w=max(power, default=None),
+                              sm_clock_mean_mhz=mean(col(4)), mem_clock_mean_mhz=mean(col(5)),
+                              temperature_max_c=max(col(6), default=None), throttle_reasons=reasons if col(7) else None,
+                              energy_j=energy[-1] - energy[0] if len(energy) > 1 else None, energy_span_s=span,
+                              samples=len(xs), scope="client host GPU 0, every process on it")
+        return out
+
+
+def busiest_second(xs: list[tuple]) -> float:
+    """The most cores used over any stretch of about a second: xs rows start with (time, CPU s)."""
+    best, i = 0.0, 0
+    for j in range(len(xs)):
+        while i + 1 < j and xs[j][0] - xs[i + 1][0] >= 1.0:
+            i += 1
+        if xs[j][0] - xs[i][0] >= 1.0:
+            best = max(best, (xs[j][1] - xs[i][1]) / (xs[j][0] - xs[i][0]))
+    return best

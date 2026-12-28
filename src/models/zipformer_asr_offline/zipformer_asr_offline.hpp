@@ -177,9 +177,13 @@ private:
     ggml_tensor * graph_fbank(Batch & in, const std::vector<const std::vector<float> *> & pcm, int64_t N);
     void          run(Batch & in, ggml_tensor * feats, std::vector<std::vector<float>> & out);
 
-    const Shared & s_;
-    GraphRunner &  gr_;
-    Fbank          fb_;
+    std::vector<float> positions(int64_t T); // the relative positional encoding of T frames
+
+    const Shared &     s_;
+    GraphRunner &      gr_;
+    Fbank              fb_;
+    std::vector<float> positions_; // of positions_frames_ frames, the longest so far
+    int64_t            positions_frames_ = 0;
 };
 
 // Greedy search, one hypothesis per slot. Calls on disjoint slots may run on different threads.

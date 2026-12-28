@@ -1,6 +1,7 @@
 #include <vwedjat/proto.hpp>
 
 #include <algorithm>
+#include <utility>
 
 namespace vwedjat {
 
@@ -11,7 +12,20 @@ void StagePayload::append(const StagePayload & other) {
     features.insert(features.end(), other.features.begin(), other.features.end());
 }
 
+void StagePayload::append(StagePayload && other) {
+    if (empty()) {
+        *this = std::move(other);
+    } else {
+        append(static_cast<const StagePayload &>(other));
+    }
+}
+
 StagePayload StagePayload::take_front(int64_t n_units) {
+    if (n_units >= this->n_units()) { // all of it: the buffers move, no copy
+        StagePayload all;
+        std::swap(all, *this);
+        return all;
+    }
     // one field is in use, so taking from each in turn takes from that one
     StagePayload out;
     auto n = size_t(std::max<int64_t>(n_units, 0));

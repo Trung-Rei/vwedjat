@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nemotron · vwedjat</title>
+  <meta name="description" content="Start Nemotron streaming ASR and choose slots and batch size for concurrent streams.">
+  <link rel="icon" href="../../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Oswald:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="../../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../../assets/site.js"></script>
+</head>
+<body data-root="../../../" data-doc="nemotron">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <a href="../">All models</a>
+      <h1>Nemotron 3.5 ASR Streaming 0.6B</h1>
+      <p class="lead">Count all open microphone sessions, including pauses. Each stream holds a slot until it closes.</p>
+      <h2>Start the server</h2>
+      <p>Run one command below. Use <code>vwedjat devices</code> to check the names in your <a href="../../installation/">build</a>. Omit <code>--device</code> to let vwedjat choose a GPU or fall back to CPU.</p>
+      <h3 id="cuda">CUDA</h3>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
+  --device CUDA0 --port 8080</code></pre>
+      <h3 id="cpu">CPU</h3>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
+  --device CPU --port 8080</code></pre>
+      <h3 id="metal">Metal (Apple silicon)</h3>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
+  --device MTL0 --port 8080</code></pre>
+      <p>These commands use NVIDIA’s <a href="https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b">Q8 GGUF</a>. For FP32, replace <code>--load-format gguf</code> with <code>--load-format safetensors</code>.</p>
+      <h2 id="cuda-slots-and-batch-size">CUDA slots and batch size</h2>
+      <p>Count the microphones you expect to have open at peak times. Set the request limit and the slot count to that number, plus any spare connections you want. For 64 or more streams on an RTX 4090, start with a batch limit of 64.</p>
+      <h3>Example for 256 live streams</h3>
+      <p>Reserve 264 slots for 256 streams and eight spare connections. Each stage can process up to 64 ready streams per turn. It can start with fewer.</p>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b \
+  --device CUDA0 --port 8080 \
+  --load-format gguf --max-running-requests 264 \
+  --asr.engine.max_slots 264 --asr.engine.max_batch_size 64</code></pre>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Option</th><th>Default</th><th>What it controls</th></tr></thead>
+        <tbody>
+          <tr><td><code>--max-running-requests</code></td><td>256</td><td>How many requests can enter the model pipeline at once.</td></tr>
+          <tr><td><code>--asr.engine.max_slots</code></td><td>64</td><td>How many streams each stage can hold in memory. Space for stream history is reserved at startup.</td></tr>
+          <tr><td><code>--asr.engine.max_batch_size</code></td><td>16</td><td>How many ready streams a stage can process together.</td></tr>
+        </tbody>
+      </table></div>
+      <h3>Peak VRAM and latency with Q8</h3>
+      <p>We ran one server on one RTX 4090 for 40 seconds per load after a 15-second warm-up. Use the slots column for both the request limit and slot count. The eight extra slots in each test are optional.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Streams</th><th>Slots</th><th>Batch limit</th><th>Peak VRAM</th><th>First P95</th><th>Final P95</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">16</th><td>24</td><td>16</td><td>1.97 GiB</td><td>1.31 s</td><td>14 ms</td></tr>
+          <tr><th scope="row">64</th><td>72</td><td>64</td><td>2.79 GiB</td><td>1.31 s</td><td>16 ms</td></tr>
+          <tr><th scope="row">128</th><td>136</td><td>64</td><td>3.54 GiB</td><td>1.31 s</td><td>18 ms</td></tr>
+          <tr><th scope="row">256</th><td>264</td><td>64</td><td>5.32 GiB</td><td>1.33 s</td><td>22 ms</td></tr>
+          <tr><th scope="row">384</th><td>392</td><td>64</td><td>6.82 GiB</td><td>1.31 s</td><td>26 ms</td></tr>
+          <tr><th scope="row">512</th><td>520</td><td>64</td><td>9.13 GiB</td><td>1.32 s</td><td>31 ms</td></tr>
+          <tr><th scope="row">768</th><td>776</td><td>64</td><td>12.13 GiB</td><td>1.33 s</td><td>52 ms</td></tr>
+          <tr><th scope="row">1,024</th><td>1,032</td><td>64</td><td>15.14 GiB</td><td>1.34 s</td><td>143 ms</td></tr>
+        </tbody>
+      </table></div>
+      <p>First P95 measures the wait from audio start to the first text. Final P95 measures the wait after audio ends. Every stream kept pace in these short runs, but <strong>first text exceeded one second at P95 at every load shown</strong>. Run the <a href="../../benchmarking/#live">five-minute streaming test</a> with your latency target before choosing a load limit.</p>
+      <h3>When to adjust the settings</h3>
+      <ul>
+        <li><strong>VRAM is tight.</strong> Reduce spare slots first. At 1,024 streams, batch 64 used 15.14 GiB with a final P95 of 143 ms. Batch 128 used 16.34 GiB with a final P95 of 133 ms.</li>
+        <li><strong>New streams wait.</strong> Check <a href="../../monitoring/#diagnose">stage queues and slot usage</a>. If slots stay full and the GPU has memory and compute capacity to spare, raise both the slot count and the request limit.</li>
+        <li><strong>Clients should retry sooner.</strong> Lower <code>--max-queued-requests</code> from its default of 256 to limit how many requests wait for admission.</li>
+      </ul>
+      <h2 id="check">Check the server</h2>
+      <p>Keep the server running. In another terminal, check that the model is loaded, then send a 16 kHz mono WAV file. Replace <code>speech.wav</code> with your recording.</p>
+      <pre><code class="language-bash">curl -fsS http://127.0.0.1:8080/v1/models
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@speech.wav -F response_format=text</code></pre>
+      <p>This upload checks transcription. For live microphones, run the <a href="../../benchmarking/#live">streaming test</a>. Measure CPU and Metal on your own machine before choosing a load limit.</p>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

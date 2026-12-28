@@ -3,6 +3,7 @@
 #include "pipeline/stage.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace vwedjat {
 
@@ -83,7 +84,7 @@ void Coordinator::register_stage(Stage * stage) {
     stages_.push_back(stage);
 }
 
-std::string Coordinator::submit(const OmniRequest & request, bool input_done) {
+std::string Coordinator::submit(OmniRequest request, bool input_done) {
     std::lock_guard<std::mutex> lock(mu_);
     const std::string id = "req-" + std::to_string(next_id_++);
     auto info       = std::make_shared<RequestInfo>();
@@ -97,14 +98,14 @@ std::string Coordinator::submit(const OmniRequest & request, bool input_done) {
 
     // TODO: request.params for stages that read them (voice, language)
     Stage * entry = stages_.front();
-    entry->submit({id, IncomingMessage::Type::NewRequest, request.inputs});
+    entry->submit({id, IncomingMessage::Type::NewRequest, std::move(request.inputs)});
     if (input_done) {
         entry->submit({id, IncomingMessage::Type::StreamDone, {}});
     }
     return id;
 }
 
-void Coordinator::append(const std::string & request_id, const StagePayload & chunk, bool input_done) {
+void Coordinator::append(const std::string & request_id, StagePayload chunk, bool input_done) {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = requests_.find(request_id);
     if (it == requests_.end() || ended(it->second->state)) {
@@ -113,7 +114,7 @@ void Coordinator::append(const std::string & request_id, const StagePayload & ch
     count_input(*it->second, chunk, input_done);
     Stage * entry = stages_.front();
     if (!chunk.empty()) {
-        entry->submit({request_id, IncomingMessage::Type::StreamChunk, chunk});
+        entry->submit({request_id, IncomingMessage::Type::StreamChunk, std::move(chunk)});
     }
     if (input_done) {
         entry->submit({request_id, IncomingMessage::Type::StreamDone, {}});

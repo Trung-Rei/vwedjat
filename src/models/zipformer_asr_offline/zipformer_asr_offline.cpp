@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <stdexcept>
 #include <thread>
@@ -293,15 +294,19 @@ private:
 // schedulers
 //
 
-// encoder: a request joins while the batch padded to its longest request stays within
-// max_batch_units samples: the encoder's memory and work follow the padded size, and a
-// short request would wait for a long one.
+// encoder: its memory and work follow the batch padded to its longest request. So the
+// requests closest in length to the oldest join it first, while the padded batch stays
+// within max_batch_units samples.
 class ZipformerOfflineEncoderSimpleScheduler : public SimpleScheduler {
 public:
     using SimpleScheduler::SimpleScheduler;
     const char * name() const override { return "zipformer_offline_encoder_simple_scheduler"; }
 
 protected:
+    void order_tail(const Request & oldest, ReadyIterator first, ReadyIterator last) const override {
+        const auto distance = [&](const Request * r) { return std::abs(r->n_pending - oldest.n_pending); };
+        std::stable_sort(first, last, [&](const Request * a, const Request * b) { return distance(a) < distance(b); });
+    }
     bool fits(const ScheduleBatch & batch, const Request & /*r*/, int64_t n) const override {
         int64_t longest = n;
         for (const BatchItem & item : batch.items) longest = std::max(longest, item.n_units);
@@ -347,15 +352,16 @@ public:
     }
 
     PipelineConfig pipeline_config() const override {
-        // Big batches: a batch costs some 2000 kernel launches whatever its size, so the
-        // more audio each carries the better. The slots let requests queue here while a
-        // batch runs.
+        // Big batches: a batch costs some 2000 kernel launches whatever its size. The padded
+        // budget bounds its time and memory: long clips run in smaller batches, and past it
+        // mixed lengths only add padding. The slots are the requests the encoder's scheduler
+        // chooses from: with several batches' worth it finds clips of similar length.
         SchedulerParams enc; // units: PCM samples in, encoder floats out
-        enc.max_slots       = 64;
-        enc.max_batch_size  = 16;
+        enc.max_slots       = 128;
+        enc.max_batch_size  = 32;
         enc.max_batch_units = int64_t(240) * s_.p.sample_rate; // padded audio per batch (the encoder's scheduler); a longer one runs alone
         SchedulerParams dec; // units: encoder floats in, text bytes out
-        dec.max_slots       = 64;
+        dec.max_slots       = 128;
         dec.max_batch_size  = 64;
         dec.max_batch_units = int64_t(64) * 30 * 25 * s_.p.joiner_dim; // 64 requests of 30 s at 25 encoder frames per second
         PipelineConfig config{{

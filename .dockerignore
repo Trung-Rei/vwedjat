@@ -1,0 +1,13 @@
+# Only what the build reads: never .env, models/, experiments/ or build/.
+*
+!CMakeLists.txt
+!CMakePresets.json
+!LICENSE
+!cmake
+!include
+!licenses
+!src
+!tools
+**/.env*
+**/.DS_Store
+**/__pycache__

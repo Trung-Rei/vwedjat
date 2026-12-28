@@ -40,8 +40,9 @@ namespace vwedjat {
 class Model;
 struct StageConfig;
 
-// Whole requests in arrival order: preprocessing, one-shot encoders. Each step takes the
-// ready requests in arrival order, all of each one's input, until one does not fit.
+// Whole requests: preprocessing, one-shot encoders. Each step takes the oldest ready
+// request, then the others in order_tail() order (default: arrival order), all of each one's
+// input, until one does not fit.
 class SimpleScheduler : public Scheduler {
 public:
     explicit SimpleScheduler(const SchedulerParams & params) : Scheduler(params) {}
@@ -50,9 +51,12 @@ public:
 protected:
     // may run: all its input has come
     virtual bool is_ready(const Request & r) const { return r.input_closed; }
-    // whether `n` units of `r` join `batch`, which is never empty: the first ready request
-    // always runs. Here the first request that does not ends the batch, so a long one is
-    // not passed over. Default: within max_batch_units.
+    // The first ready request always runs. A model may reorder the rest around it.
+    using ReadyIterator = std::vector<const Request *>::iterator;
+    virtual void order_tail(const Request &, ReadyIterator, ReadyIterator) const {}
+    // whether `n` units of `r` join `batch`, which is never empty: the oldest ready request
+    // always runs. The first request that does not fit ends the batch.
+    // Default: within max_batch_units.
     virtual bool fits(const ScheduleBatch & batch, const Request & r, int64_t n) const;
     // `ready`: the requests that may run, never empty. How long to wait for more before
     // running them; zero runs now.

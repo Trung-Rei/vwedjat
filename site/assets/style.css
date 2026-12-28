@@ -216,6 +216,29 @@ pre:hover .copy-btn, .copy-btn:focus { opacity: 1; }
 .docs-nav .docs-section { font-size: 0.7rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); margin: 1.3rem 0 0.4rem; }
 .docs-nav .docs-section:first-child { margin-top: 0; }
 .docs-nav a { display: block; color: var(--text); padding: 0.3rem 0.75rem; border-left: 2px solid transparent; font-weight: 500; }
+[data-doc="monitoring"] td code { overflow-wrap: anywhere; white-space: normal; }
+.docs .prose details { border-bottom: 1px solid var(--border); }
+.docs .prose details:last-of-type { margin-bottom: 1rem; }
+.docs .prose summary { cursor: pointer; padding: 0.85rem 0; font-weight: 600; }
+.docs .prose summary::marker { color: var(--muted); }
+.docs-nav summary { display: flex; align-items: center; cursor: pointer; list-style: none; }
+.docs-nav summary a { padding-right: 0.5rem; }
+.docs-nav summary:has(a.active) { background: var(--subtle); }
+.docs-nav summary::-webkit-details-marker { display: none; }
+.docs-nav summary::after {
+  content: "";
+  width: 0.45rem;
+  height: 0.45rem;
+  margin: 0 0.85rem 0 0;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.docs-nav details[open] summary::after { transform: rotate(45deg); }
+.docs-nav summary:hover { background: var(--subtle); }
+.docs-children { margin-left: 0.85rem; border-left: 1px solid var(--border); font-size: 0.93em; }
+@media (max-width: 899px) { .docs-nav details[open] { flex-basis: 100%; } }
+.docs .prose tbody th[scope="row"] { font: inherit; color: inherit; border-bottom: 1px solid var(--border); }
 .docs-nav a:hover { color: var(--text); background: var(--subtle); }
 .docs-nav a.active { border-left-color: var(--yellow); background: var(--yellow-soft); color: var(--text); font-weight: 700; }
 @media (max-width: 899px) {
@@ -397,6 +420,7 @@ pre:hover .copy-btn, .copy-btn:focus { opacity: 1; }
 
 .feature-post img { border: 0; background: var(--subtle); }
 .feature-post h3 { text-transform: none; }
+.feature-post + .feature-post { margin-top: 3rem; }
 
 /* footer: light, like the rest of the page */
 .footer { background: var(--subtle); color: var(--text); }

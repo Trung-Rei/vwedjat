@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -84,7 +85,7 @@ ggml_tensor * linear(ggml_context * ctx, ggml_tensor * x, const Linear & l) {
 // log-mel values off by up to ~0.6. So both operands are split into three bfloat16
 // pieces, w = w1 + w2 + w3 and x = x1 + x2 + x3, each exact in TF32 and bfloat16, and
 // the six products down to 2^-24 are summed by one product over six blocks along K:
-// [w1; w2; w1; w3; w2; w1] (split_weights, on the host) times [x1; x1; x2; x1; x2; x3].
+// [w1; w1; w2; w2; w3; w1] (split_weights, on the host) times [x1; x2; x1; x2; x1; x3].
 
 float round_bf16(float x) { // to the nearest bfloat16, ties to even
     uint32_t u;
@@ -101,7 +102,7 @@ std::vector<float> split_weights(const std::vector<float> & w, int64_t K, int64_
     for (int64_t m = 0; m < M; ++m) {
         for (int64_t k = 0; k < K; ++k) {
             const float v = w[size_t(m * K + k)], v1 = round_bf16(v), v2 = round_bf16(v - v1), v3 = v - v1 - v2;
-            const float blocks[6] = {v1, v2, v1, v3, v2, v1};
+            const float blocks[6] = {v1, v1, v2, v2, v3, v1};
             for (int j = 0; j < 6; ++j) out[size_t(m * 6 * K + j * K + k)] = blocks[j];
         }
     }
@@ -115,8 +116,8 @@ ggml_tensor * split_mul_mat(ggml_context * ctx, ggml_tensor * w6, ggml_tensor * 
     ggml_tensor * r  = ggml_sub(ctx, x, x1);
     ggml_tensor * x2 = bf16(r);
     ggml_tensor * x3 = ggml_sub(ctx, r, x2);
-    ggml_tensor * x6 = x1;
-    for (ggml_tensor * piece : {x1, x2, x1, x2, x3}) x6 = ggml_concat(ctx, x6, piece, 0);
+    ggml_tensor * x12 = ggml_concat(ctx, x1, x2, 0);
+    ggml_tensor * x6 = ggml_concat(ctx, ggml_concat(ctx, x12, x12, 0), ggml_concat(ctx, x1, x3, 0), 0);
     ggml_tensor * y = ggml_mul_mat(ctx, w6, x6);
     ggml_prec_set_acc(y, GGML_PREC_F32);
     return y;
@@ -185,14 +186,9 @@ ggml_tensor * upsample(ggml_context * ctx, ggml_tensor * x, int64_t ds, int64_t 
     return frames == ds * T ? y : ggml_cont(ctx, ggml_view_3d(ctx, y, d, frames, B, y->nb[1], y->nb[2], 0));
 }
 
-// The convs of ggml with an F32 im2col: ggml's own make it F16, which costs the
-// activations precision.
+// a [KW, KH, IC, OC], b [W, H, IC, N] -> [OW, OH, OC, N], in one kernel without an im2col
 ggml_tensor * conv2d(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b, int s0, int s1, int p0, int p1) {
-    ggml_tensor * im2col = ggml_im2col(ctx, a, b, s0, s1, p0, p1, 1, 1, true, GGML_TYPE_F32); // [N, OH, OW, IC * KH * KW]
-    ggml_tensor * r = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
-                                   ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1] * a->ne[2], a->ne[3]));
-    r = ggml_reshape_4d(ctx, r, im2col->ne[1], im2col->ne[2], im2col->ne[3], a->ne[3]);
-    return ggml_cont(ctx, ggml_permute(ctx, r, 0, 1, 3, 2)); // [OW, OH, OC, N]
+    return ggml_conv_2d_direct(ctx, a, b, s0, s1, p0, p1, 1, 1);
 }
 
 // Depthwise conv of x [C, W, H, B] (channels innermost) with kernel a [KW, KH, 1, C], padded
@@ -328,6 +324,18 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
     return w;
 }
 
+// compact_rel_pos(T): the middle rows of the longest one computed so far, whose values do not
+// depend on its length
+std::vector<float> Encoder::positions(int64_t T) {
+    const int64_t d = s_.p.pos_dim;
+    if (T > positions_frames_) {
+        positions_        = compact_rel_pos(d, T);
+        positions_frames_ = T;
+    }
+    const auto first = positions_.begin() + (positions_frames_ - T) * d;
+    return {first, first + (2 * T - 1) * d};
+}
+
 struct Encoder::Batch {
     ggml_context *       ctx = nullptr;
     std::vector<size_t>  run; // the utterances with at least one encoder_embed frame
@@ -427,16 +435,24 @@ ggml_tensor * Encoder::graph_fbank(Batch & in, const std::vector<const std::vect
     std::vector<float> seg(size_t(S * B), 0.0f);
     for (int64_t b = 0; b < B; ++b) {
         const std::vector<float> & a = *pcm[size_t(b)];
-        const int64_t n_total = int64_t(a.size()), first = fb_.first_sample(0);
-        for (int64_t i = 0; i < (in.n[size_t(b)] - 1) * shift + len; ++i) {
-            int64_t s = first + i;
-            if (s < 0) s = -s - 1;
-            if (s >= n_total) s = 2 * n_total - 1 - s;
-            if (s < 0 || s >= n_total) {
-                throw std::runtime_error("zipformer-asr-offline: " + std::to_string(n_total) + " samples are too few for a frame");
+        const int64_t n_total = int64_t(a.size()), first = fb_.first_sample(0), n_seg = (in.n[size_t(b)] - 1) * shift + len;
+        float * out = seg.data() + b * S;
+        auto reflected = [&](int64_t from, int64_t to) {
+            for (int64_t i = from; i < to; ++i) {
+                int64_t s = first + i;
+                if (s < 0) s = -s - 1;
+                if (s >= n_total) s = 2 * n_total - 1 - s;
+                if (s < 0 || s >= n_total) {
+                    throw std::runtime_error("zipformer-asr-offline: " + std::to_string(n_total) + " samples are too few for a frame");
+                }
+                out[i] = a[size_t(s)];
             }
-            seg[size_t(b * S + i)] = a[size_t(s)];
-        }
+        };
+        // the samples in between are copied as they are
+        const int64_t head = std::min(std::max<int64_t>(-first, 0), n_seg), tail = std::max(head, std::min(n_seg, n_total - first));
+        reflected(0, head);
+        std::copy(a.begin() + first + head, a.begin() + first + tail, out + head);
+        reflected(tail, n_seg);
     }
     ggml_tensor * x = in.input(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, B), std::move(seg));
     x = ggml_cont(ctx, ggml_view_3d(ctx, x, len, N, B, size_t(shift) * sizeof(float), x->nb[1], 0)); // [len, N, B]
@@ -471,17 +487,17 @@ void Encoder::run(Batch & in, ggml_tensor * feats, std::vector<std::vector<float
         for (size_t b = 0; b < t0.size(); ++b) n[b] = (t0[b] + ds - 1) / ds;
         return n;
     };
-    // [T keys, T queries, 1, B]: -inf for the keys past the end (null when nothing is padded)
+    // [T keys, T queries, 1, B]: -inf for the keys past the end (null when nothing is padded).
+    // The same for every query, so only one row per utterance is uploaded.
     auto key_mask = [&](int64_t T, const std::vector<int64_t> & len) -> ggml_tensor * {
         if (!padded) return nullptr;
-        std::vector<float> m(size_t(T * T * B), 0.0f);
-        for (int64_t b = 0; b < B; ++b) {
-            for (int64_t q = 0; q < T; ++q) {
-                std::fill(m.begin() + (b * T + q) * T + len[size_t(b)], m.begin() + (b * T + q + 1) * T, -INFINITY);
-            }
-        }
-        return input(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T, T, 1, B), std::move(m));
+        std::vector<float> m(size_t(T * B), 0.0f);
+        for (int64_t b = 0; b < B; ++b) std::fill(m.begin() + b * T + len[size_t(b)], m.begin() + (b + 1) * T, -INFINITY);
+        return ggml_repeat_4d(ctx, input(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T, 1, 1, B), std::move(m)), T, T, 1, B);
     };
+    // what the stacks at the same downsampling share
+    struct StackInputs { ggml_tensor * kmask, * fmask, * pe; };
+    std::map<int64_t, StackInputs> stack_inputs;
     // rows of [d, T_in * B] for downsample(): T groups of ds frames per utterance, the
     // frames past its last one (len) repeating it
     auto group_rows = [&](int64_t T_in, const std::vector<int64_t> & len, int64_t ds) {
@@ -527,12 +543,14 @@ void Encoder::run(Batch & in, ggml_tensor * feats, std::vector<std::vector<float
         const StackWeights & sw = w.stacks[i];
         const int64_t T = (T0 + g.ds - 1) / g.ds;
         const std::vector<int64_t> len = lengths(g.ds);
-        ggml_tensor * kmask = key_mask(T, len);
-        ggml_tensor * fmask = in.frame_mask(T, len);
-
         // relative positions -(T - 1) .. T - 1, the same for every layer of the stack; an
         // utterance shorter than T uses the middle rows, the same values as alone
-        ggml_tensor * pe = input(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.pos_dim, 2 * T - 1), compact_rel_pos(p.pos_dim, T));
+        if (!stack_inputs.count(g.ds)) {
+            ggml_tensor * pos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.pos_dim, 2 * T - 1);
+            stack_inputs[g.ds] = {key_mask(T, len), in.frame_mask(T, len), input(pos, positions(T))};
+        }
+        const StackInputs & shared = stack_inputs.at(g.ds);
+        ggml_tensor * kmask = shared.kmask, * fmask = shared.fmask, * pe = shared.pe;
 
         ggml_tensor * src_orig = to_channels(ctx, x, g.d);
         ggml_tensor * src = g.ds == 1 ? src_orig : downsample(ctx, src_orig, sw.downsample, g.ds, group_rows(T0, t0, g.ds));

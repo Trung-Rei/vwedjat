@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="../../assets/style.css">
   <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
   <script src="../../assets/site.js"></script>
+  <script src="../../assets/sched-anim.js"></script>
   <style>
     .diagram, figure.figure-wide { margin: 1.6rem 0; }
     .diagram svg { display: block; width: 100%; max-width: 640px; height: auto; margin: 0 auto; color: var(--text); }
@@ -22,6 +23,50 @@
     .diagram .title { font-weight: 700; font-size: 14px; }
     .diagram .note { font-size: 12px; fill: var(--muted); }
     .diagram .edge { stroke: currentColor; stroke-width: 1.2; fill: none; }
+
+    /* the scheduler animation (assets/sched-anim.js) */
+    .sched-anim { margin: 1.6rem 0; padding: 1rem; background: var(--subtle); }
+    .sa-tabs { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.8rem; }
+    .sa-tab { font: 600 0.8rem var(--font-mono); padding: 0.35rem 0.6rem; border: 1px solid var(--text); background: var(--surface); color: var(--text); cursor: pointer; }
+    .sa-tab[aria-selected="true"] { background: var(--ink); color: var(--on-ink); }
+    .sa-id { font-size: 0.85rem; }
+    .sa-id code { font-size: 0.8rem; }
+    .sa-intro { margin: 0.4rem 0 0.9rem; font-size: 0.9rem; color: var(--muted); }
+    .sa-grid { display: grid; gap: 0.9rem; }
+    @media (min-width: 760px) { .sa-grid { grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr); } }
+    .sa-layers { display: flex; flex-direction: column; }
+    .sa-layer { background: var(--surface); border: 1px solid var(--border); padding: 0.45rem 0.6rem; transition: background 0.3s; }
+    .sa-layer.on { background: var(--yellow-soft); border-color: var(--text); }
+    .sa-layer-name { display: flex; justify-content: space-between; gap: 0.6rem; font-size: 0.8rem; }
+    .sa-layer-name span { color: var(--muted); font-size: 0.72rem; text-align: right; }
+    .sa-calls { display: flex; flex-direction: column; gap: 0.15rem; margin-top: 0.25rem; min-height: 1.1rem; }
+    .sa-calls code { font-size: 0.72rem; background: none; padding: 0; white-space: normal; overflow-wrap: anywhere; }
+    .sa-calls code.up { color: #1f5fa8; }
+    .sa-arrow { text-align: center; font-size: 0.7rem; color: var(--muted); line-height: 1.1rem; }
+    .sa-idle { color: var(--muted); font-size: 0.8rem; }
+    .sa-stage { align-self: start; background: var(--surface); border: 1px solid var(--border); padding: 0.6rem; display: flex; flex-direction: column; gap: 0.55rem; }
+    .sa-title { font-family: var(--font-head); text-transform: uppercase; letter-spacing: 0.05em; font-size: 0.78rem; color: var(--muted); }
+    .sa-req { display: grid; grid-template-columns: 6.2rem minmax(0, 1fr); gap: 0.15rem 0.5rem; align-items: center; }
+    .sa-req-name { display: flex; gap: 0.35rem; align-items: baseline; font-size: 0.85rem; grid-row: span 2; }
+    .sa-req-name span { font-size: 0.7rem; color: var(--muted); }
+    .sa-cells { display: flex; flex-wrap: wrap; gap: 2px; }
+    .sa-cells i, .sa-legend i { display: inline-block; width: 11px; height: 14px; border: 1px solid var(--text); }
+    .sa-cells i.done, .sa-legend i.done { background: #b9b4ab; border-color: #b9b4ab; }
+    .sa-cells i.pend, .sa-legend i.pend { background: var(--surface); }
+    .sa-cells i.pick, .sa-legend i.pick { background: var(--red); border-color: var(--red); }
+    .sa-cells i.gen, .sa-legend i.gen { background: var(--yellow); border-color: var(--text); border-radius: 50%; }
+    .sa-cells i.pick.gen { background: var(--red); border-color: var(--red); }
+    .sa-cells i.flush { border-style: dashed; }
+    .sa-state { font-size: 0.7rem; color: var(--muted); }
+    .sa-batch { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; padding-top: 0.5rem; border-top: 1px solid var(--rule); }
+    .sa-chip { font: 600 0.75rem var(--font-mono); background: var(--red); color: var(--on-red); padding: 0.15rem 0.45rem; }
+    .sa-legend { display: flex; flex-wrap: wrap; gap: 0.8rem; font-size: 0.72rem; color: var(--muted); }
+    .sa-legend span { display: inline-flex; align-items: center; gap: 0.3rem; }
+    .sa-caption { margin-top: 0.8rem; font-size: 0.88rem; min-height: 2.6em; }
+    .sa-progress { display: flex; gap: 4px; margin-top: 0.4rem; }
+    .sa-progress i { flex: 1; height: 3px; background: var(--border); }
+    .sa-progress i.past { background: #b9b4ab; }
+    .sa-progress i.on { background: var(--red); }
   </style>
 </head>
 <body data-root="../../" data-doc="architecture">
@@ -83,7 +128,7 @@
           <tr><td><strong>Server</strong></td><td>The OpenAI routes over HTTP, SSE and WebSocket; admission per model.</td></tr>
           <tr><td><strong>Coordinator</strong></td><td>One per model: request ids and states, input to the first stage, output back to the server, aborts. It does not batch.</td></tr>
           <tr><td><strong>Stage</strong></td><td>One thread with an inbox, a scheduler and a ModelRunner.</td></tr>
-          <tr><td><strong>Scheduler</strong></td><td>The requests of a stage (slots, input received, closed or not) and which of them run together. A default per kind of stage; a model derives its own from it.</td></tr>
+          <tr><td><strong>Scheduler</strong></td><td>The requests of a stage (slots, input received, closed or not) and which of them run together. Each stage runs the model's own subclass of one of five core schedulers (below).</td></tr>
           <tr><td><strong>ModelRunner</strong></td><td>The model's code for the stage: <code>run_batch(batch, inputs)</code> as ggml graphs.</td></tr>
         </tbody>
       </table></div>
@@ -100,16 +145,86 @@
 }</code></pre>
 
       <h2>Schedulers</h2>
+      <p>Every stage has one scheduler. It keeps the stage's requests (a slot each, the input received, whether more
+        will come) and, at each step of the stage loop, picks which requests run together and how much of each one's
+        input. Schedulers come in two layers:</p>
+      <ul>
+        <li><strong>Core schedulers</strong>: five of them, shared by every model. Each is one way of batching, and
+          its name says which. A model never changes them.</li>
+        <li><strong>The model's own</strong>: each stage of a model runs a subclass of the core scheduler that fits it.
+          The subclass changes a few hooks (when a request is ready, how much of it runs, what may share a batch) and
+          nothing else, so a change for one model cannot touch another.</li>
+      </ul>
+<pre><code class="language-text">Scheduler                        the requests of a stage: slots, input, finish, cancel
+  SimpleScheduler                whole requests
+  SessionScheduler               input that keeps coming from the client, with a state kept
+  StreamingSimpleScheduler       input that comes from the stage before
+    StreamingVocoderScheduler    speech tokens to audio, small first chunk
+  OmniScheduler                  autoregressive generation: decode, then prefill</code></pre>
+
+      <h3>The core schedulers</h3>
       <div class="table-scroll"><table>
-        <thead><tr><th>Scheduler</th><th>Used for</th><th>What it picks</th></tr></thead>
+        <thead><tr><th>Scheduler</th><th>For a stage that</th><th>Each step it runs</th><th>Used by</th></tr></thead>
         <tbody>
-          <tr><td><code>SimpleScheduler</code></td><td>Whole utterances, preprocessing</td><td>Closed requests in arrival order</td></tr>
-          <tr><td><code>SessionScheduler</code></td><td>Streaming ASR: live audio and uploads</td><td>Every ready request once a step, round-robin</td></tr>
-          <tr><td><code>StreamingSimpleScheduler</code></td><td>Chunks from the stage before</td><td>What each request has pending, longest wait first</td></tr>
-          <tr><td><code>OmniScheduler</code></td><td>Autoregressive LLMs</td><td>Decode tokens first, then chunked prefill</td></tr>
-          <tr><td><code>StreamingVocoderScheduler</code></td><td>Tokens to audio</td><td>A small first chunk for latency, bigger ones after</td></tr>
+          <tr><td><code>SimpleScheduler</code></td><td>takes a request whole</td><td>requests whose input is complete, in arrival order, each in full</td><td>Zipformer offline: <code>encoder</code>, <code>decoder</code>. CosyVoice3: <code>preprocessing</code></td></tr>
+          <tr><td><code>SessionScheduler</code></td><td>takes input as it arrives, from a microphone or an upload</td><td>every request with input once, round-robin, with what it has so far</td><td>Nemotron: <code>features</code></td></tr>
+          <tr><td><code>StreamingSimpleScheduler</code></td><td>is fed piece by piece by the stage before</td><td>every request with input once, longest wait first</td><td>Nemotron: <code>encoder</code>, <code>decoder</code></td></tr>
+          <tr><td><code>StreamingVocoderScheduler</code></td><td>turns speech tokens into audio</td><td>a small first chunk for each new request, bigger chunks after</td><td>CosyVoice3: <code>vocoder</code></td></tr>
+          <tr><td><code>OmniScheduler</code></td><td>generates tokens one by one</td><td>one token for every request decoding, then prefill of new prompts</td><td>CosyVoice3: <code>tts_engine</code></td></tr>
         </tbody>
       </table></div>
+      <ul>
+        <li><strong><code>SimpleScheduler</code></strong> waits until a request's input is complete, then runs all of
+          it. It adds requests in arrival order and stops at the first that does not fit the batch, so a long
+          request is never passed over by shorter ones.</li>
+        <li><strong><code>SessionScheduler</code></strong> runs a request as soon as it has input and keeps its state
+          in its slot between steps, so text comes out while the audio still arrives. An upload is a session whose
+          input is complete from the start. A request that does not fit the batch waits for the next step while the
+          others run.</li>
+        <li><strong><code>StreamingSimpleScheduler</code></strong> works the same way for input that comes from the
+          previous stage of the same request rather than from the client.</li>
+        <li><strong><code>StreamingVocoderScheduler</code></strong> runs requests that have no audio out yet first,
+          with a small chunk, so that playback starts early.</li>
+        <li><strong><code>OmniScheduler</code></strong> gives every decoding request its next token before it spends
+          what is left of the batch on new prompts, so generation keeps a steady pace while requests arrive.</li>
+      </ul>
+
+      <h3>Step by step, from the endpoint down</h3>
+      <p>Pick a scheduler; it plays on its own, one step every few seconds. On the left, the call each layer makes in that step, from the
+        endpoint down to the ModelRunner (↓ input) and back (<span style="color:#1f5fa8">↑ output</span>); on the right, the requests the stage keeps and the batch its
+        scheduler picks. Every batch is computed with that scheduler's rules.</p>
+      <figure class="sched-anim" data-sched-anim aria-label="Animation: a stage's scheduler picking batches, step by step, with the call each layer from the endpoint to the ModelRunner makes"></figure>
+
+      <h3>A scheduler of the model's own, per stage</h3>
+      <p>The model's scheduler is named <code>&lt;Model&gt;&lt;Stage&gt;&lt;Core&gt;</code>: which model, which stage,
+        and the core scheduler it derives from. <code>vwedjat inspect</code> shows the same name in snake case.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Model</th><th>Stage</th><th>Scheduler</th><th>What it changes</th></tr></thead>
+        <tbody>
+          <tr><td rowspan="3">Nemotron 3.5 ASR</td><td><code>features</code></td><td><code>NemotronFeaturesSessionScheduler</code></td><td>Runs on whatever audio has arrived</td></tr>
+          <tr><td><code>encoder</code></td><td><code>NemotronEncoderStreamingSimpleScheduler</code></td><td>One full chunk of each stream a step</td></tr>
+          <tr><td><code>decoder</code></td><td><code>NemotronDecoderStreamingSimpleScheduler</code></td><td>One full chunk of each stream a step</td></tr>
+          <tr><td rowspan="2">Zipformer offline</td><td><code>encoder</code></td><td><code>ZipformerOfflineEncoderSimpleScheduler</code></td><td>Batch bounded by padded audio</td></tr>
+          <tr><td><code>decoder</code></td><td><code>ZipformerOfflineDecoderSimpleScheduler</code></td><td>Nothing</td></tr>
+          <tr><td rowspan="3">CosyVoice3</td><td><code>preprocessing</code></td><td><code>CosyVoice3PreprocessingSimpleScheduler</code></td><td>Nothing</td></tr>
+          <tr><td><code>tts_engine</code></td><td><code>CosyVoice3TtsEngineOmniScheduler</code></td><td>Nothing</td></tr>
+          <tr><td><code>vocoder</code></td><td><code>CosyVoice3VocoderStreamingVocoderScheduler</code></td><td>Nothing</td></tr>
+        </tbody>
+      </table></div>
+      <p>One full chunk of each stream a step: a stream takes a place in the batch once it has a complete chunk
+        (320 ms of audio), and gives one chunk a step, since the next one needs the cache this one writes. The stream
+        that ran longest ago goes first, so one that fell behind has its turn like the others. When a stream closes,
+        its last chunk runs even if it is short, and a flush decodes the audio the encoder's lookahead still holds.</p>
+      <p>A stage whose scheduler changes nothing still has its own class: a model that later needs to batch
+        differently changes that class only. When the pipeline is built, vwedjat refuses a stage whose scheduler is
+        missing, derives from another core scheduler, is named otherwise, or was not built from the stage's limits.</p>
+
+      <h3>Which endpoints a model serves</h3>
+      <p>Each model declares what it serves: <code>transcription</code> (<code>/v1/audio/transcriptions</code>),
+        <code>realtime</code> (<code>/v1/realtime</code>) or <code>speech</code> (<code>/v1/audio/speech</code>).
+        Nemotron declares transcription and realtime; the offline Zipformer only
+        transcription, since its <code>SimpleScheduler</code> waits for the whole audio and a speaker would see no
+        text before the end.</p>
 
       <p>The <a href="https://github.com/dotieuthien/vwedjat/blob/main/docs/development.md">developer guide</a> has the
         code layout and how to add a model or customize a scheduler.</p>

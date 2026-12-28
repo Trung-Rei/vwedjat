@@ -1,0 +1,49 @@
+/* The figures of the blog posts: inline SVG and canvas in the site's colours. */
+
+.article > div { min-width: 0; }
+@media (max-width: 899px) { .article { grid-template-columns: minmax(0, 1fr); } }
+.prose figure.fig { margin: 1.8rem 0; }
+.fig-box { background: var(--surface); border: 1px solid var(--border); padding: 0.9rem; overflow-x: auto; }
+.fig-box > svg, .fig-box > img, .fig-box > canvas { display: block; width: 100%; min-width: 600px; max-width: 820px; height: auto; margin: 0 auto; }
+.prose figure.fig figcaption { margin: 0.6rem 0 0; font-size: 0.88rem; line-height: 1.55; color: var(--muted); }
+.prose figure.fig figcaption b { color: var(--text); }
+.fig-box svg text { font-family: var(--font-body); font-size: 12px; fill: var(--text); }
+.fig-box svg .b { font-weight: 600; font-size: 12.5px; }
+.fig-box svg .s { font-size: 11px; fill: var(--muted); }
+.fig-box svg .m { font-family: var(--font-mono); font-size: 11px; }
+.fig-box svg .bx { fill: var(--surface); stroke: var(--text); stroke-width: 1.1; }
+.fig-box svg .hl { fill: var(--yellow-soft); stroke: var(--text); stroke-width: 1.1; }
+.fig-box svg .ip { fill: var(--subtle); stroke: var(--text); stroke-width: 1.1; }
+.fig-box svg .st { fill: none; stroke: var(--muted); stroke-width: 1; stroke-dasharray: 5 4; }
+.fig-box svg .pd { fill: url(#hatch); stroke: var(--text); stroke-width: 0.8; }
+.fig-box svg .wn { fill: none; stroke: var(--red); stroke-width: 1.8; }
+.fig-box svg .ln { fill: none; stroke: var(--text); stroke-width: 1.2; }
+.fig-box svg .at { fill: none; stroke: var(--red); stroke-width: 1.5; }
+.fig-box svg .dv, .fig-box svg .gd, .fig-box svg .dt { fill: none; stroke: var(--border); stroke-width: 1; }
+.fig-box svg .ah { fill: var(--text); }
+.fig-box svg .tr { fill: var(--code-bg); stroke: var(--border); stroke-width: 0.8; }
+.fig-box svg .cf { fill: #cfe0f3; stroke: var(--text); stroke-width: 0.8; }
+.fig-box svg .ce { fill: var(--yellow-soft); stroke: var(--text); stroke-width: 0.8; }
+.fig-box svg .cg { fill: #f3c6cd; stroke: var(--text); stroke-width: 0.8; }
+.fig-box svg .ca { fill: var(--red); }
+.fig-box svg .cs { fill: #1f5fa8; }
+.fig-box svg .rg { fill: none; stroke: #1f5fa8; stroke-width: 2; }
+.fig-box svg .rb { fill: none; stroke: var(--red); stroke-width: 2; }
+.anim-controls { display: flex; gap: 0.8rem; align-items: center; margin: 0.6rem 0 0; font-size: 0.88rem; }
+.anim-controls input { flex: 1; min-width: 0; accent-color: var(--red); }
+.anim-controls button { font: inherit; padding: 0.2rem 0.8rem; border: 1px solid var(--text); background: var(--surface); color: var(--text); cursor: pointer; }
+.anim-controls span { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.prose a.cite { text-decoration: none; }
+.prose .refs { font-size: 0.92rem; }
+.prose .refs li { scroll-margin-top: 84px; margin-bottom: 0.35rem; }
+.prose details { margin: 0 0 1.1rem; }
+.prose summary { cursor: pointer; font-size: 0.93rem; }
+.prose td .nowrap, .prose .num { white-space: nowrap; }
+
+.zip-capacity th[rowspan] { vertical-align: middle; }
+.zip-capacity th[colspan] { text-align: center; border-bottom: 1px solid var(--border); }
+.zip-capacity thead tr:first-child th:last-child,
+.zip-capacity thead tr:last-child th:nth-child(3),
+.zip-capacity tbody td:nth-child(4) { border-left: 2px solid var(--border); }
+
+.zip-capacity .zip-workload { background: var(--subtle); }

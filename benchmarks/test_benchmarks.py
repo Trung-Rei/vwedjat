@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from array import array
 from pathlib import Path
@@ -285,6 +286,66 @@ class Fake:
                 break
         await ws.close()
         return ws
+
+
+class ResourceWindow(unittest.TestCase):
+    def test_resource_monitor_counts_the_processes_of_the_server(self):
+        class Gone(Exception):
+            pass
+
+        class Process:
+            def __init__(self, pid, cpu, rss, children=()):
+                self.pid, self.cpu, self.rss, self.kids = pid, cpu, rss, list(children)
+
+            def children(self, recursive):
+                assert recursive
+                return self.kids
+
+            def cpu_times(self):
+                if self.cpu is None:
+                    raise Gone
+                return types.SimpleNamespace(user=self.cpu, system=1.0)
+
+            def memory_info(self):
+                return types.SimpleNamespace(rss=self.rss * 2**20)
+
+        worker = Process(2, 4.0, 300)
+        monitor = server.ResourceMonitor.__new__(server.ResourceMonitor)
+        monitor._psutil, monitor.process = types.SimpleNamespace(Error=Gone), Process(1, 2.0, 100, [worker])
+        monitor._children, monitor._listed, monitor._cpu = [], float("-inf"), {}
+        self.assertEqual(monitor._tree(), (8.0, 400.0))
+        worker.cpu = None  # ended: its CPU seconds stay, its memory does not
+        self.assertEqual(monitor._tree(), (8.0, 100.0))
+
+    def test_excludes_warmup_and_drain(self):
+        monitor = server.ResourceMonitor.__new__(server.ResourceMonitor)
+        monitor.pid = 123
+        monitor.host = [(0, 0, 900), (1, 1, 10), (3, 6, 30), (4, 8, 800)]
+        monitor.device = [(0, 100, 800), (1, 20, 60), (3, 60, 80), (4, 100, 900)]
+        seen = monitor.between(1, 3)
+        self.assertEqual(seen["server_process"], dict(pid=123, samples=2, cpu_cores=2.5, cpu_cores_peak_1s=2.5,
+                                                      rss_mean_mib=20, rss_max_mib=30))
+        self.assertEqual(seen["gpu"]["util_mean"], 40)
+        self.assertEqual(seen["gpu"]["mem_max_mib"], 80)
+        self.assertIsNone(monitor.between(1, 2)["server_process"]["cpu_cores"])
+        monitor.reset()
+        self.assertIsNone(monitor.between(1, 3)["server_process"]["rss_max_mib"])
+        self.assertIsNone(monitor.between(1, 3)["gpu"])
+
+    def test_power_energy_and_unknown_sensors(self):
+        monitor = server.ResourceMonitor.__new__(server.ResourceMonitor)
+        monitor.pid, monitor.host = None, []
+        # time, util, MiB, W, SM MHz, memory MHz, C, throttle bits, J
+        monitor.device = [(0, 9, 9, 999, 1, 1, 99, 8, 0), (1, 50, 60, 200, 2500, 10501, 60, 4, 1000),
+                          (2, 50, 60, 300, 2700, 10501, 64, 0, 1250), (3, 50, 60, None, None, None, None, None, None)]
+        seen = monitor.between(1, 3)["gpu"]
+        self.assertEqual((seen["power_mean_w"], seen["power_max_w"], seen["energy_j"]), (250, 300, 250))
+        self.assertEqual((seen["sm_clock_mean_mhz"], seen["temperature_max_c"], seen["throttle_reasons"]), (2600, 64, 4))
+        self.assertIsNone(monitor.between(3, 3)["gpu"]["power_mean_w"])  # not reported is unknown, not 0
+
+    def test_busiest_second(self):
+        idle_then_busy = [(t / 10, max(0, t - 20) * 0.4) for t in range(41)]  # 4 cores after 2 s
+        self.assertAlmostEqual(server.busiest_second(idle_then_busy), 4)
 
 
 class Metrics(unittest.TestCase):
