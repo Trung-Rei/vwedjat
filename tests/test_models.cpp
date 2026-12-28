@@ -278,6 +278,62 @@ int main(int argc, char ** argv) {
     CHECK(offline_config.stages.size() == 2);
     CHECK(offline_config.stages[0].name == "encoder" && offline_config.stages[0].next == "decoder");
     CHECK(offline_config.stages[1].name == "decoder" && offline_config.stages[1].next.empty());
+    {
+        // the encoder groups requests of similar length, without holding any back
+        using Ids = std::vector<RequestId>;
+        auto add = [](Scheduler & sched, const std::vector<int64_t> & secs) {
+            for (int64_t sec : secs) CHECK(sched.push_input(sched.submit(), sec * 16000, /*close=*/true));
+        };
+        auto next = [](Scheduler & sched) { // the requests of the next batch, in its order
+            ScheduleBatch batch;
+            Clock::duration wait;
+            Ids ids;
+            if (sched.next_batch(batch, &wait)) {
+                for (const BatchItem & item : batch.items) ids.push_back(item.id);
+                sched.commit(batch);
+            }
+            CHECK(wait == Clock::duration::zero());
+            return ids;
+        };
+        StageConfig stage = offline_config.stages[0];
+        stage.params.max_batch_size = 16; // the policy, whatever the default limit is
+        auto encoder = [&] { return stage_scheduler(*offline, stage); };
+
+        // 10 x 10 s, 30 s, 6 x 10 s: the 16 short ones, then the long one
+        auto sched = encoder();
+        add(*sched, {10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 30, 10, 10, 10, 10, 10, 10});
+        CHECK(next(*sched) == (Ids{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16}));
+        CHECK(next(*sched) == Ids{10});
+        CHECK(next(*sched).empty());
+
+        // mixed lengths: closest to the oldest first, arrival order for equal distances
+        sched = encoder();
+        add(*sched, {10, 14, 8, 12, 10, 30});
+        CHECK(next(*sched) == (Ids{0, 4, 2, 3, 1, 5}));
+
+        // fairness: a long request passed over once is the oldest of the next batch, however
+        // many short ones keep coming
+        sched = encoder();
+        add(*sched, {10, 30});
+        add(*sched, std::vector<int64_t>(20, 10));
+        CHECK(next(*sched) == (Ids{0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}));
+        add(*sched, std::vector<int64_t>(16, 10));
+        CHECK(next(*sched) == (Ids{1, 17, 18, 19, 20, 21, 22, 23})); // 8 x 30 s = 240 s
+
+        // budget: padded to the longest, whether that is the oldest or one that joins it
+        sched = encoder();
+        add(*sched, std::vector<int64_t>(9, 30));
+        CHECK(next(*sched) == (Ids{0, 1, 2, 3, 4, 5, 6, 7}));
+        CHECK(next(*sched) == Ids{8});
+        sched = encoder();
+        add(*sched, {100, 4, 130, 90});
+        CHECK(next(*sched) == (Ids{0, 3})); // 130 s would make 3 x 130 = 390 s
+
+        // the decoder keeps SimpleScheduler's arrival order
+        sched = stage_scheduler(*offline, offline_config.stages[1]);
+        add(*sched, {1, 3, 1});
+        CHECK(next(*sched) == (Ids{0, 1, 2}));
+    }
     CHECK(offline_config.stages[0].scheduler == SchedulerKind::Simple && offline_config.stages[1].scheduler == SchedulerKind::Simple);
     CHECK(scheduler_names(*offline) == (std::vector<std::string>{"zipformer_offline_encoder_simple_scheduler",
                                                                  "zipformer_offline_decoder_simple_scheduler"}));
@@ -302,10 +358,10 @@ int main(int argc, char ** argv) {
             CHECK(sched->next_batch(batch));
             return batch;
         };
-        // 80 s, then 40 s (2 x 80 = 160 s), then 100 s would make 3 x 100 = 300 s: the batch
-        // ends there, the 4 s request after it waits rather than pass the 100 s one
+        // 80 s, the oldest ready, then the closest in length: 100 s (2 x 100 = 200 s). Then
+        // 40 s would make 3 x 100 = 300 s: the batch ends there
         ScheduleBatch batch = batch_of(80);
-        CHECK(batch.items.size() == 2 && batch.items[0].id == 1 && batch.items[1].id == 2);
+        CHECK(batch.items.size() == 2 && batch.items[0].id == 1 && batch.items[1].id == 3);
         CHECK(batch.items[0].n_units == 80 * s && batch.items[0].pos == 0);
         // a request longer than the budget runs alone
         batch = batch_of(300);

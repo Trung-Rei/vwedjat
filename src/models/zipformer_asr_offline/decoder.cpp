@@ -6,8 +6,8 @@
 // Stateless decoder (decoder.py) and joiner (joiner.py), greedy search as icefall's
 // greedy_search (max_sym_per_frame = 1): at most one token per encoder frame. On the CPU:
 // per frame one [vocab x joiner_dim] product for every utterance, per token one [dim x dim].
-// In a graph (greedy_graph): every utterance takes a step each frame, masked once it is
-// past its end, so a graph of kGraphSteps frames has one shape per batch size and the
+// In a graph (greedy_graph): every utterance takes a step each frame, its tokens dropped once
+// it is past its end, so a graph of kGraphSteps frames has one shape per batch size and the
 // device can replay it (CUDA graphs).
 
 #include "models/zipformer_asr_offline/zipformer_asr_offline.hpp"
@@ -183,54 +183,56 @@ std::vector<std::vector<int32_t>> Decoder::greedy_graph(GraphRunner & gr, const 
         context[size_t(2 * b)]     = none;
         context[size_t(2 * b + 1)] = blank;
     }
-    std::vector<float>   frames(size_t(J * S * B)), live(size_t(S * B));
-    std::vector<int32_t> y(static_cast<size_t>(B));
+    // One graph for the whole call, computed once per S steps with new inputs. A graph input
+    // lives in host memory, and ggml's scheduler copies it to the device once per node that
+    // reads it, views included, waiting each time: so the graph first moves each input as a
+    // whole, and the steps read views of the device's copy.
+    ggml_context * ctx = gr.begin();
+    ggml_tensor * ids  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2 * B);
+    ggml_tensor * f_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, J, B, S);
+    for (ggml_tensor * t : {ids, f_in}) ggml_set_input(t);
+    ggml_tensor * f  = ggml_cont(ctx, f_in);
+    ggml_tensor * e  = ggml_reshape_2d(ctx, ggml_get_rows(ctx, w.g_embedding, ids), 2 * D, B); // [e0; e1] per utterance
+    ggml_tensor * tokens = nullptr; // [B * S], step by step: one tensor to read back
+    for (int64_t s = 0; s < S; ++s) {
+        ggml_tensor * dec = ggml_add(ctx, ggml_mul_mat(ctx, w.g_proj_w, ggml_relu(ctx, ggml_mul_mat(ctx, w.g_conv, e))), w.g_proj_b);
+        ggml_tensor * h   = ggml_tanh(ctx, ggml_add(ctx, dec, ggml_view_2d(ctx, f, J, B, f->nb[1], size_t(s) * f->nb[2])));
+        ggml_tensor * tok = ggml_argmax(ctx, ggml_add(ctx, ggml_mul_mat(ctx, w.g_out_w, h), w.g_out_b)); // [B]
+        tokens = tokens ? ggml_concat(ctx, tokens, tok, 0) : tok;
+        if (s + 1 == S) break;
+        // a token (not blank) shifts the context: [e1; its embedding]. Past an utterance's end
+        // too, which does not matter: those tokens are dropped below and `context` never sees them.
+        ggml_tensor * emit = ggml_get_rows(ctx, w.g_not_blank, tok); // [1, B]
+        ggml_tensor * next = ggml_concat(ctx, ggml_view_2d(ctx, e, D, B, e->nb[1], size_t(D) * ggml_element_size(e)),
+                                         ggml_get_rows(ctx, w.g_embedding, tok), 0);
+        e = ggml_add(ctx, e, ggml_mul(ctx, ggml_sub(ctx, next, e), emit));
+    }
+    ggml_set_output(tokens);
+    ggml_cgraph * gf = gr.graph(tokens);
+    gr.alloc(gf);
+
+    std::vector<float>   frames(size_t(J * B * S));
+    std::vector<int32_t> y(size_t(B * S));
     for (int t0 = 0; t0 < T; t0 += int(S)) {
         std::fill(frames.begin(), frames.end(), 0.0f);
-        std::fill(live.begin(), live.end(), 0.0f);
-        for (int64_t b = 0; b < n; ++b) {
-            for (int64_t s = 0; s < S && t0 + s < n_frames[size_t(b)]; ++s) {
-                std::copy_n(enc[size_t(b)] + (t0 + s) * J, J, frames.begin() + (b * S + s) * J);
-                live[size_t(b * S + s)] = 1.0f;
+        for (int64_t s = 0; s < S; ++s) {
+            for (int64_t b = 0; b < n; ++b) {
+                if (t0 + s >= n_frames[size_t(b)]) continue;
+                std::copy_n(enc[size_t(b)] + (t0 + s) * J, J, frames.begin() + (s * B + b) * J);
             }
         }
-
-        ggml_context * ctx = gr.begin();
-        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2 * B);
-        ggml_tensor * f   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, J, S, B);
-        ggml_tensor * lv  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, S, B);
-        for (ggml_tensor * t : {ids, f, lv}) ggml_set_input(t);
-        ggml_tensor * e = ggml_reshape_2d(ctx, ggml_get_rows(ctx, w.g_embedding, ids), 2 * D, B); // [e0; e1] per utterance
-        std::vector<ggml_tensor *> tokens;
-        for (int64_t s = 0; s < S; ++s) {
-            ggml_tensor * dec = ggml_add(ctx, ggml_mul_mat(ctx, w.g_proj_w, ggml_relu(ctx, ggml_mul_mat(ctx, w.g_conv, e))), w.g_proj_b);
-            ggml_tensor * h   = ggml_tanh(ctx, ggml_add(ctx, dec, ggml_view_2d(ctx, f, J, B, f->nb[2], size_t(s) * f->nb[1])));
-            ggml_tensor * tok = ggml_argmax(ctx, ggml_add(ctx, ggml_mul_mat(ctx, w.g_out_w, h), w.g_out_b)); // [B]
-            ggml_set_output(tok);
-            tokens.push_back(tok);
-            if (s + 1 == S) break;
-            // a token (not blank, within the utterance) shifts the context: [e1; its embedding]
-            ggml_tensor * emit = ggml_mul(ctx, ggml_get_rows(ctx, w.g_not_blank, tok),
-                                          ggml_view_2d(ctx, lv, 1, B, lv->nb[2], size_t(s) * lv->nb[1]));       // [1, B]
-            ggml_tensor * next = ggml_concat(ctx, ggml_view_2d(ctx, e, D, B, e->nb[1], size_t(D) * ggml_element_size(e)),
-                                             ggml_get_rows(ctx, w.g_embedding, tok), 0);
-            e = ggml_add(ctx, e, ggml_mul(ctx, ggml_sub(ctx, next, e), emit));
-        }
-        ggml_cgraph * gf = gr.graph(tokens.back());
-        for (ggml_tensor * t : tokens) ggml_build_forward_expand(gf, t);
-        gr.alloc(gf);
         ggml_backend_tensor_set(ids, context.data(), 0, context.size() * sizeof(int32_t));
-        ggml_backend_tensor_set(f, frames.data(), 0, frames.size() * sizeof(float));
-        ggml_backend_tensor_set(lv, live.data(), 0, live.size() * sizeof(float));
+        ggml_backend_tensor_set(f_in, frames.data(), 0, frames.size() * sizeof(float));
         gr.compute(gf);
+        ggml_backend_tensor_get(tokens, y.data(), 0, y.size() * sizeof(int32_t));
 
         for (int64_t s = 0; s < S; ++s) {
-            ggml_backend_tensor_get(tokens[size_t(s)], y.data(), 0, y.size() * sizeof(int32_t));
             for (int64_t b = 0; b < n; ++b) {
-                if (t0 + s >= n_frames[size_t(b)] || y[size_t(b)] == blank) continue;
-                out[size_t(b)].push_back(y[size_t(b)]);
+                const int32_t token = y[size_t(s * B + b)];
+                if (t0 + s >= n_frames[size_t(b)] || token == blank) continue;
+                out[size_t(b)].push_back(token);
                 context[size_t(2 * b)]     = context[size_t(2 * b + 1)];
-                context[size_t(2 * b + 1)] = y[size_t(b)];
+                context[size_t(2 * b + 1)] = token;
             }
         }
     }
