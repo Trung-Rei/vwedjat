@@ -36,7 +36,7 @@
       <article class="prose">
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="var(--surface)"/><path d="M0 0 V5" stroke="var(--muted)" stroke-width="1.4"/></pattern></defs></svg>
 <h2 id="introduction">1. Introduction</h2>
-<p>Streaming speech recognition has two user-visible latencies. <strong>First-text latency</strong> runs from the start of the audio to the first non-empty transcript. <strong>Final latency</strong> runs from the end of the audio to the final transcript.</p>
+<p>Consider a dictation client streaming the phrase “After early nightfall”. The user waits twice: for the first word to appear, and, after they stop speaking, for the last words to settle. We measure these waits separately because they have different causes. <strong>First-text latency</strong> runs from the start of the audio to the first non-empty transcript. <strong>Final latency</strong> runs from the end of the audio to the final transcript.</p>
 <p>On a single RTX 4090, vwedjat processes <strong>1,024 concurrent real-time streams</strong> with a P95 final latency of <strong>135 ms</strong> (Q8, 60-second measurement). Compared with other servers <a class="cite" href="#ref-5">[5]</a> on the same GPU, one instance each:</p>
 <ul>
 <li><strong>More than 8× the concurrent streams of SGLang-Omni</strong> (FP32): vwedjat kept pace with 1,024 streams at a P95 final latency below one second, while SGLang-Omni exceeded that limit at 128.</li>
