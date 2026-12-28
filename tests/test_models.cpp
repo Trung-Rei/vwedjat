@@ -12,6 +12,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -107,117 +108,83 @@ static void check_nemotron(const Model & m) {
         front.commit(batch);
     }
 
-    // the encoder runs a stream on the frames it has: waiting for a whole chunk of them
-    // would delay a live stream. Its first chunk is 9 mel frames, the others 16 more each.
-    const SchedulerParams & enc = config.stages[1].params;
+    // The encoder and the decoder run a stream a chunk of the model at a time, once it is
+    // complete, whatever packets its audio came in. The encoder's first chunk is 9 mel frames, the
+    // others 16 more each.
     const auto s_ptr = stage_scheduler(m, config.stages[1]);
     Scheduler & s = *s_ptr;
-    const int64_t chunk = enc.chunk / 32, frame = chunk / 16; // a stream gives a call up to 32 chunks
-    CHECK(chunk * 32 == enc.chunk && frame * 16 == chunk);
-    std::vector<RequestId> ids;
-    for (int i = 0; i < enc.max_batch_size + 1; ++i) {
-        ids.push_back(s.submit());
-        s.push_input(ids.back(), 8 * frame);
-    }
+    const int64_t chunk = config.stages[1].params.chunk, frame = chunk / 16;
+    CHECK(frame * 16 == chunk);
     ScheduleBatch batch;
-    CHECK(s.next_batch(batch));
-    CHECK(int(batch.items.size()) == enc.max_batch_size); // streams share a batch, up to max_batch_size
-    CHECK(batch.items[0].n_units == 8 * frame);
-    s.commit(batch);
-    CHECK(s.next_batch(batch)); // the one that found no place
-    CHECK(batch.items.size() == 1 && batch.items[0].id == ids.back());
-    s.commit(batch);
-
-    // A round is about one call: files share 32 chunks, the same power of two each, on whole
-    // chunks, and what they do not get waits for the next round. A stream with at most a chunk
-    // waiting comes first and gives all it has.
-    auto item = [&](RequestId id) {
-        const auto it = std::find_if(batch.items.begin(), batch.items.end(), [&](const BatchItem & x) { return x.id == id; });
-        CHECK(it != batch.items.end());
-        return *it;
-    };
-    const int64_t file = (9 + 16 * 99) * frame - 8 * frame + 5 * frame; // up to 100 chunks and 5 frames, after the 8 that ran
-    for (int i = 0; i < 4; ++i) s.push_input(ids[size_t(i)], file, /*close =*/ true);
-    s.push_input(ids[4], 9 * frame);  // a live stream: its first chunk is whole now
-    s.push_input(ids[5], 3 * frame);  // and one with no whole chunk
-    CHECK(s.next_batch(batch));
-    CHECK(batch.items.size() == 6);
-    CHECK(batch.items[0].id == ids[4] && batch.items[0].n_units == 9 * frame);
-    CHECK(batch.items[1].id == ids[5] && batch.items[1].n_units == 3 * frame);
-    for (int i = 0; i < 4; ++i) {
-        const BatchItem f = item(ids[size_t(i)]);
-        CHECK(f.phase == Phase::Prefill && f.pos + f.n_units == (9 + 16 * 7) * frame); // 4 files, 8 chunks each
-    }
-    s.commit(batch);
-    // two of them left: 16 chunks each
-    CHECK(s.cancel(ids[2]) && s.cancel(ids[3]));
-    CHECK(s.next_batch(batch));
-    CHECK(batch.items.size() == 2);
-    CHECK(item(ids[0]).pos + item(ids[0]).n_units == (9 + 16 * 23) * frame);
-    CHECK(item(ids[1]).n_units == 16 * chunk);
-    s.commit(batch);
-    // alone: 32 chunks a round, then the 12 that are left with the frames after them, then
-    // one Decode item to flush the stream
-    CHECK(s.cancel(ids[1]));
-    for (int i = 0; i < 2; ++i) {
-        CHECK(s.next_batch(batch));
-        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 32 * chunk);
-        s.commit(batch);
-    }
-    CHECK(s.next_batch(batch));
-    CHECK(batch.items.size() == 1 && batch.items[0].phase == Phase::Prefill && batch.items[0].n_units == (12 * 16 + 5) * frame);
-    s.commit(batch);
-    CHECK(s.next_batch(batch));
-    CHECK(batch.items.size() == 1 && batch.items[0].id == ids[0] && batch.items[0].phase == Phase::Decode);
-
-    // the decoder takes 8 chunks of a stream a round: its rounds cost by their longest item
     {
-        const SchedulerParams & dec = config.stages[2].params;
+        const RequestId a = s.submit(), b = s.submit(), c = s.submit();
+        s.push_input(a, 8 * frame); // a frame short: no place in a batch
+        CHECK(!s.next_batch(batch));
+        s.push_input(a, 3 * frame);              // the first chunk and 2 frames of the next
+        s.push_input(b, (9 + 16 * 3) * frame);   // 4 chunks at once: one a step, in order
+        s.push_input(c, 4 * frame, /*close =*/ true); // the end of a stream does not wait
+        CHECK(s.next_batch(batch));
+        CHECK(batch.items.size() == 3);
+        CHECK(batch.items[0].id == a && batch.items[0].pos == 0 && batch.items[0].n_units == 9 * frame);
+        CHECK(batch.items[1].id == b && batch.items[1].n_units == 9 * frame);
+        CHECK(batch.items[2].id == c && batch.items[2].n_units == 4 * frame && batch.items[2].phase == Phase::Prefill);
+        s.commit(batch);
+        s.push_input(a, 13 * frame); // 15 of 16
+        CHECK(s.next_batch(batch));
+        CHECK(batch.items.size() == 2);
+        CHECK(batch.items[0].id == b && batch.items[0].pos == 9 * frame && batch.items[0].n_units == chunk);
+        CHECK(batch.items[1].id == c && batch.items[1].phase == Phase::Decode); // the flush, once
+        CHECK(s.finish(c));
+        s.commit(batch);
+        s.push_input(a, frame);
+        CHECK(s.next_batch(batch));
+        CHECK(batch.items.size() == 2);
+        CHECK(batch.items[0].id == a && batch.items[0].pos == 9 * frame && batch.items[0].n_units == chunk);
+        CHECK(batch.items[1].id == b && batch.items[1].pos == (9 + 16) * frame);
+        s.commit(batch);
+        CHECK(s.cancel(a) && s.cancel(b));
+    }
+    // Overload: a stream far behind among more streams on time than a batch takes. 10 streams, 4 a
+    // step: whoever is ready runs again within 3 steps, on time or not.
+    {
+        TaskEngineArgs args;
+        args.asr.max_slots      = 16;
+        args.asr.max_batch_size = 4;
+        const StageConfig encoder = resolve_pipeline_config(m, args).stages[1];
+        const auto        e_ptr   = stage_scheduler(m, encoder);
+        Scheduler &       e       = *e_ptr;
+        std::vector<RequestId> ids;
+        for (int i = 0; i < 10; ++i) {
+            ids.push_back(e.submit());
+            e.push_input(ids.back(), 9 * frame);
+        }
+        e.push_input(ids[0], 100 * chunk);
+        std::map<RequestId, int> last;
+        for (int step = 0; step < 50; ++step) {
+            CHECK(e.next_batch(batch));
+            CHECK(batch.items.size() == 4);
+            for (const BatchItem & item : batch.items) {
+                CHECK(step - (last.count(item.id) ? last[item.id] : -1) <= 3);
+                last[item.id] = step;
+            }
+            e.commit(batch);
+            for (const BatchItem & item : batch.items) if (item.id != ids[0]) e.push_input(item.id, chunk); // on time again
+        }
+        for (RequestId id : ids) CHECK(last.at(id) >= 47);
+    }
+    // the decoder: 4 encoder frames a chunk, the first one too
+    {
         const auto d_ptr = stage_scheduler(m, config.stages[2]);
         Scheduler & d = *d_ptr;
-        const int64_t step = dec.chunk / 8;
+        const int64_t step = config.stages[2].params.chunk;
         const RequestId a = d.submit(), b = d.submit();
         d.push_input(a, 20 * step);
         d.push_input(b, step);
         CHECK(d.next_batch(batch));
-        CHECK(batch.items.size() == 2 && batch.items[0].id == b && batch.items[0].n_units == step);
-        CHECK(batch.items[1].id == a && batch.items[1].n_units == 8 * step);
+        CHECK(batch.items.size() == 2 && batch.items[0].n_units == step && batch.items[1].n_units == step);
     }
     for (const StageConfig & stage : config.stages) {
         CHECK(stage.params.max_slots == SchedulerParams{}.max_slots); // the engine's limit: nothing in the model needs another
-    }
-
-    // a batch larger than a round's 32 files (--asr.engine.max_batch_size 256): the files
-    // past them wait for the next round, and are the first of it
-    {
-        TaskEngineArgs args;
-        args.asr.max_slots      = 256;
-        args.asr.max_batch_size = 256;
-        const StageConfig encoder = resolve_pipeline_config(m, args).stages[1];
-        const auto        e_ptr   = stage_scheduler(m, encoder);
-        Scheduler &       e       = *e_ptr;
-        std::vector<RequestId> files;
-        for (int i = 0; i < 40; ++i) {
-            files.push_back(e.submit());
-            e.push_input(files.back(), (9 + 16 * 9) * frame, /*close =*/ true); // 10 chunks
-        }
-        ScheduleBatch round;
-        CHECK(e.next_batch(round));
-        CHECK(round.items.size() == 32);
-        for (const BatchItem & x : round.items) CHECK(x.n_units == 9 * frame); // a chunk each
-        std::vector<RequestId> left;
-        for (RequestId id : files) {
-            if (std::none_of(round.items.begin(), round.items.end(), [&](const BatchItem & x) { return x.id == id; })) {
-                left.push_back(id);
-            }
-        }
-        CHECK(left.size() == 8);
-        e.commit(round);
-        CHECK(e.next_batch(round));
-        CHECK(round.items.size() == 32);
-        for (RequestId id : left) {
-            CHECK(std::any_of(round.items.begin(), round.items.end(), [&](const BatchItem & x) { return x.id == id; }));
-        }
     }
 
     PipelineRunner runner(m);                         // every stage gets a model runner
@@ -278,6 +245,39 @@ int main(int argc, char ** argv) {
     CHECK(offline_config.stages.size() == 2);
     CHECK(offline_config.stages[0].name == "encoder" && offline_config.stages[0].next == "decoder");
     CHECK(offline_config.stages[1].name == "decoder" && offline_config.stages[1].next.empty());
+    CHECK(offline_config.stages[0].scheduler == SchedulerKind::Simple && offline_config.stages[1].scheduler == SchedulerKind::Simple);
+    CHECK(scheduler_names(*offline) == (std::vector<std::string>{"zipformer_offline_encoder_simple_scheduler",
+                                                                 "zipformer_offline_decoder_simple_scheduler"}));
+    CHECK(offline->capabilities().transcription && !offline->capabilities().realtime); // waits for whole utterances
+    CHECK(offline_config.audio_chunking.enabled); // the server splits long uploads into utterances
+    const SchedulerParams params = offline_config.stages[0].params;
+    {
+        // the offline stage batches whole requests while the batch padded to its longest fits
+        const int64_t s = 16000, budget = params.max_batch_units;
+        CHECK(budget == 240 * s);
+        const int64_t secs[5] = {40, 80, 40, 100, 4};
+        auto batch_of = [&](int64_t second) {
+            const auto sched = stage_scheduler(*offline, offline_config.stages[0]);
+            CHECK(std::string(sched->name()) == "zipformer_offline_encoder_simple_scheduler");
+            for (int i = 0; i < 5; ++i) {
+                const RequestId id = sched->submit();
+                CHECK(id == i);
+                // the first is still receiving: not ready
+                sched->push_input(id, (i == 1 ? second : secs[i]) * s, /*close=*/i != 0);
+            }
+            ScheduleBatch batch;
+            CHECK(sched->next_batch(batch));
+            return batch;
+        };
+        // 80 s, the oldest ready, then the closest in length: 100 s (2 x 100 = 200 s). Then
+        // 40 s would make 3 x 100 = 300 s: the batch ends there
+        ScheduleBatch batch = batch_of(80);
+        CHECK(batch.items.size() == 2 && batch.items[0].id == 1 && batch.items[1].id == 3);
+        CHECK(batch.items[0].n_units == 80 * s && batch.items[0].pos == 0);
+        // a request longer than the budget runs alone
+        batch = batch_of(300);
+        CHECK(batch.items.size() == 1 && batch.items[0].id == 1);
+    }
     {
         // the encoder groups requests of similar length, without holding any back
         using Ids = std::vector<RequestId>;
@@ -333,39 +333,6 @@ int main(int argc, char ** argv) {
         sched = stage_scheduler(*offline, offline_config.stages[1]);
         add(*sched, {1, 3, 1});
         CHECK(next(*sched) == (Ids{0, 1, 2}));
-    }
-    CHECK(offline_config.stages[0].scheduler == SchedulerKind::Simple && offline_config.stages[1].scheduler == SchedulerKind::Simple);
-    CHECK(scheduler_names(*offline) == (std::vector<std::string>{"zipformer_offline_encoder_simple_scheduler",
-                                                                 "zipformer_offline_decoder_simple_scheduler"}));
-    CHECK(offline->capabilities().transcription && !offline->capabilities().realtime); // waits for whole utterances
-    CHECK(offline_config.audio_chunking.enabled); // the server splits long uploads into utterances
-    const SchedulerParams params = offline_config.stages[0].params;
-    {
-        // the offline stage batches whole requests while the batch padded to its longest fits
-        const int64_t s = 16000, budget = params.max_batch_units;
-        CHECK(budget == 240 * s);
-        const int64_t secs[5] = {40, 80, 40, 100, 4};
-        auto batch_of = [&](int64_t second) {
-            const auto sched = stage_scheduler(*offline, offline_config.stages[0]);
-            CHECK(std::string(sched->name()) == "zipformer_offline_encoder_simple_scheduler");
-            for (int i = 0; i < 5; ++i) {
-                const RequestId id = sched->submit();
-                CHECK(id == i);
-                // the first is still receiving: not ready
-                sched->push_input(id, (i == 1 ? second : secs[i]) * s, /*close=*/i != 0);
-            }
-            ScheduleBatch batch;
-            CHECK(sched->next_batch(batch));
-            return batch;
-        };
-        // 80 s, the oldest ready, then the closest in length: 100 s (2 x 100 = 200 s). Then
-        // 40 s would make 3 x 100 = 300 s: the batch ends there
-        ScheduleBatch batch = batch_of(80);
-        CHECK(batch.items.size() == 2 && batch.items[0].id == 1 && batch.items[1].id == 3);
-        CHECK(batch.items[0].n_units == 80 * s && batch.items[0].pos == 0);
-        // a request longer than the budget runs alone
-        batch = batch_of(300);
-        CHECK(batch.items.size() == 1 && batch.items[0].id == 1);
     }
 
     // CosyVoice3, safetensors

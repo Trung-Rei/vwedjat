@@ -164,6 +164,11 @@ private:
     std::vector<int>                  fb_begin_, fb_end_; // nonzero span of each filter
 };
 
+// The batches of live streams have any size. The graphs run at the next of a few, 1, 2, 3, 4, 6,
+// 8, 12, 16, 24, 32, .. (at most `max`): each is built once and keeps its memory, and CUDA replays
+// it. What fills a batch up is ignored.
+int64_t batch_shape(int64_t n, int64_t max);
+
 // One stream's chunk for the encoder.
 struct EncoderInput {
     int           slot         = 0;
@@ -181,9 +186,9 @@ struct EncoderInput {
 // n_keys >= n_pos.
 ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys);
 
-// Cache-aware FastConformer, the same number of chunks of each of several streams per call.
+// Cache-aware FastConformer, one chunk of each of several streams per call.
 // Keeps the attention K/V and conv caches of `max_slots` streams on the device; a call takes
-// up to `max_batch` of them.
+// up to `max_batch` of them, in one of a few batch sizes.
 class Encoder {
 public:
     Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batch);
@@ -191,13 +196,10 @@ public:
     Encoder(const Encoder &) = delete;
     Encoder & operator=(const Encoder &) = delete;
 
-    // One graph for the items' chunks; the streams can be at different points. At most one
-    // item per slot. n_chunks: chunks of each item, chunk_mel() mel frames every
-    // chunk_frames() from item.mel; the weights are read once for all of them, and a chunk
-    // gives what it gives in a call of its own, up to rounding. out: for item i,
-    // n_chunks * chunk_enc() joint-projected frames of joint_dim floats from
-    // i * n_chunks * chunk_enc() * joint_dim.
-    void forward(const std::vector<EncoderInput> & items, std::vector<float> & out, int n_chunks = 1);
+    // One graph for the items' chunks, chunk_mel() mel frames from item.mel; the streams can
+    // be at different points. At most one item per slot. out: for item i, chunk_enc()
+    // joint-projected frames of joint_dim floats from i * chunk_enc() * joint_dim.
+    void forward(const std::vector<EncoderInput> & items, std::vector<float> & out);
 
     // A new stream starts in this slot. ring_block: the block of the attention cache its first
     // chunk goes to. Every position gives the same stream up to rounding; streams start at 0 so
@@ -206,7 +208,7 @@ public:
 
 private:
     void precompute();
-    void build(int64_t B, int64_t N, bool fuse, uint64_t key);
+    void build(int64_t B, bool fuse, uint64_t key);
 
     const Shared &        s_;
     GraphRunner &         gr_;
@@ -227,14 +229,15 @@ private:
     ggml_context *        ctx_ = nullptr;      // state tensors
     ggml_backend_buffer_t buf_ = nullptr;      // on the weights' device
     struct LayerState {
-        ggml_tensor * k, * v;                  // [n_embd, kv, max_slots] projected keys / values of the last kv = left_context +
+        ggml_tensor * k, * v;                  // [n_embd, kv, max_slots + 1] projected keys / values of the last kv = left_context +
                                                // chunk frames, a ring of chunks; a slot's row is [head_dim, kv, n_head] for k,
                                                // [kv, head_dim, n_head] for v
-        ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots] depthwise conv inputs
+        ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots + 1] depthwise conv inputs
         ggml_tensor * pos;                     // [head_dim, rows, n_head] linear_pos(pos_emb window), chunk-invariant
     };
     std::vector<LayerState> state_;
     std::vector<int>        block_;            // per slot: the ring block its next chunk overwrites
+    std::vector<float>      silence_;          // mel frames of the items that fill a batch up to a shape in use
 };
 
 // One slot's encoder frames for the decoder.
@@ -289,8 +292,8 @@ private:
     const Shared &    s_;
     GraphRunner &     gr_;
     std::vector<Slot> slots_;
-    std::map<int64_t, PredictorGraph> predictor_graphs_; // by batch size
-    std::map<int, JointGraph>         joint_graphs_;     // by number of frames
+    std::map<int64_t, PredictorGraph> predictor_graphs_; // by batch shape
+    std::map<int, JointGraph>         joint_graphs_;     // by shape of the number of frames
 };
 
 } // namespace nemotron_3_5_asr_streaming

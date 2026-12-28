@@ -5,8 +5,11 @@ scheduler, and the conventions. Coding agents: see also [AGENTS.md](../AGENTS.md
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/overview-dark.svg">
-  <img alt="vwedjat architecture: clients (OpenAI SDK, the web UI, a live microphone) call vwedjat serve; for each model a Coordinator sends requests through its stages, one thread each; in a stage the Scheduler keeps the requests, its subclass picks each batch and the ModelRunner runs it as ggml graphs on CPU, CUDA or Metal; results stream back the same way. Nemotron ASR has one stage, CosyVoice3 TTS three." src="images/overview-light.svg">
+  <img alt="vwedjat architecture: clients (OpenAI SDK, the web UI, a live microphone) call vwedjat serve; for each model a Coordinator sends requests through its stages, one thread each; in a stage the Scheduler keeps the requests, its subclass picks each batch and the ModelRunner runs it as ggml graphs on CPU, CUDA or Metal; results stream back the same way. Nemotron ASR and CosyVoice3 TTS have three stages." src="images/overview-light.svg">
 </picture>
+
+For the proposed stage schedulers and multi-turn session lifecycle, see the
+[scheduler and session design](scheduler-and-sessions.md).
 
 ## How it works
 
@@ -95,7 +98,7 @@ and the loop; here those are the `Scheduler`'s and the `Stage`'s, so it derives 
 
 | `SchedulerKind` | Core | Used for | What it picks | Hooks |
 |---|---|---|---|---|
-| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order, until one does not fit | `is_ready`, `fits`, `hold` |
+| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Oldest ready request first, then FIFO by default until one does not fit. Zipformer offline orders the rest by distance from the first clip’s length. | `is_ready`, `order_tail`, `fits`, `hold` |
 | `Session` | `SessionScheduler` | Live input (a microphone) and uploads in one stage: streaming ASR | Every ready request once a step with what it has, longest wait first; one that does not fit waits | as `StreamingSimple`; `decodes` for a flush |
 | `StreamingSimple` | `StreamingSimpleScheduler` | A stage fed chunk by chunk by the stage before, within one request | All the pending input of each ready request, longest wait first | `is_ready`, `step_units`, `before`, `fits`, `hold`, `plan` |
 | `StreamingVocoder` | `StreamingVocoderScheduler` | Tokens → audio | A small first chunk for low latency, bigger chunks after; new requests first | as `StreamingSimple`, `chunk_of` |
@@ -103,17 +106,17 @@ and the loop; here those are the `Scheduler`'s and the `Stage`'s, so it derives 
 
 None of the core schedulers waits: a batch runs as soon as something is ready.
 `plan()` sees a step's ready requests before any is sized, for a scheduler that shares a
-step between them (Nemotron's encoder gives each uploaded file the same power of two of
-chunks).
+step between them. Nemotron's encoder and decoder run one chunk of a stream a step, once it is
+complete (`is_ready`, `step_units`), the stream that ran longest ago first.
 Streaming ASR that runs a stream in fixed chunks through a cache has those hooks in
 `scheduling/chunked_session.hpp` (a full chunk, one a step, only chunks of the same length
 in a batch).
 
 A scheduler sees a `Request`, not the runner's state. When the shape of an item depends
 on that state, the runner groups the batch itself in `run_batch()` and runs one graph
-per group: Nemotron's streams have different numbers of chunks waiting, which only
-its runner knows. `vwedjat_stage_batch_size` then counts the scheduler's batch, which
-can be more than one graph.
+per group. `vwedjat_stage_batch_size` then counts the scheduler's batch, which can be more
+than one graph. Nemotron's runners also round a batch up to one of a few sizes
+(`batch_shape()`) and ignore the rows that fill it, so that batches of nearby sizes share a graph.
 
 A model sets each stage's limits in `pipeline_config()` (`SchedulerParams`). The command
 line can replace two of them for every stage of the models of a task, as sglang-omni's
@@ -140,8 +143,8 @@ CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sgla
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
 the CPU work of the first and the last does not hold back the encoder's thread. sglang-omni
 also has a second model path for uploaded files, which encodes a whole file in one call. Here a
-file and a live stream take the same path: a stream that has several chunks waiting gives up to
-32 of them to one encoder call, and the caches carry it into the next.
+file and a live stream take the same path: one chunk per encoder call, and the caches carry the
+stream into the next.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in

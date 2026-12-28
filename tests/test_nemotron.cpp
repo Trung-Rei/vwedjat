@@ -28,11 +28,13 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -544,86 +546,19 @@ static void test_encoder_ring(const char * model_path, const char * wav, const c
     if (!unchecked) CHECK(worst < 0.2);
 }
 
-// Several chunks of a stream in one encoder call give what the chunks give one call
-// each, and leave the caches the same for the calls after: slot 0 takes the stream a chunk
-// at a time, slot 1 in calls of different sizes, one of them longer than the ring. Slot 2
-// takes the same stream a call behind and shares slot 1's calls, at its own place in the
-// stream and in its ring.
-static void test_encoder_chunks(const char * model_path, const char * wav, const char * device_name) {
+static void test_encoder_first_chunk(const char * model_path, const char * wav, const char * device_name) {
     const ggml_backend_dev_t device = find_device(device_name);
     auto ml = ModelLoader::open(model_path);
     Shared s;
     std::unique_ptr<Weights> weights;
     load(*ml, device, s, weights);
     const Params & p = s.p;
-
-    const int T = int(p.chunk_enc()), window = int(p.left_context) / T + 1;
-    const std::vector<int> calls = {3, 2, 5, window + 2, 1, 3}; // the first has the stream's first chunk
-    int n_chunks = 0;
-    for (const int n : calls) n_chunks += n;
-    const std::vector<float> mel = stream_mel(s, wav, n_chunks);
-
+    const std::vector<float> mel = stream_mel(s, wav, 1);
     GraphRunner gr(device);
-    Encoder enc(s, gr, 3, 2);
+    Encoder enc(s, gr, 2, 1);
     const auto it = s.prompt_ids.find("auto");
     const int prompt = it == s.prompt_ids.end() ? -1 : it->second;
-    auto input = [&](int slot, int chunk) {
-        const float * frames = mel.data() + size_t(chunk) * p.chunk_frames() * p.n_mels;
-        return EncoderInput{slot, frames, std::min(chunk * T, int(p.left_context)), prompt, chunk == 0};
-    };
-    for (int slot = 0; slot < 3; ++slot) enc.reset_slot(slot);
-    std::vector<float> one, a, b;
-    for (int chunk = 0; chunk < n_chunks; ++chunk) {
-        enc.forward({input(0, chunk)}, one);
-        a.insert(a.end(), one.begin(), one.end());
-    }
-    const size_t chunk_floats = size_t(T) * p.joint_dim;
-    double worst = 0;
-    int at[2] = {0, 0}; // the chunks slots 1 and 2 have had
-    for (size_t k = 0; k < calls.size(); ++k) {
-        const int n = calls[k];
-        std::vector<EncoderInput> items;
-        for (int j = 0; j < (k == 0 ? 1 : 2); ++j) items.push_back(input(1 + j, at[j])); // slot 2 starts a call later
-        enc.forward(items, b, n);
-        CHECK(b.size() == items.size() * size_t(n) * chunk_floats);
-        for (size_t g = 0; g < items.size(); ++g) {
-            const size_t from = size_t(at[g]) * chunk_floats, to = g * size_t(n) * chunk_floats;
-            double err = 0, norm = 0;
-            for (size_t j = 0; j < size_t(n) * chunk_floats; ++j) {
-                err  += double(a[from + j] - b[to + j]) * (a[from + j] - b[to + j]);
-                norm += double(a[from + j]) * a[from + j];
-            }
-            CHECK(norm > 0);
-            worst = std::max(worst, std::sqrt(err / norm));
-            at[g] += n;
-        }
-    }
-    // The products of a longer call sum in another order: 1e-2 on CUDA with float weights.
-    // A mask that leaves a chunk the ring's oldest block gives 0.47, one that leaves it the
-    // chunks after it 1.0, the first stream's mask for the second 0.83.
-    const bool unchecked = quantized_activations(device, s);
-    std::printf("nemotron (%s): calls of several chunks against a chunk a call, relative error up to %.1e%s\n", model_path, worst,
-                unchecked ? " (not checked: quantized activations)" : "");
-    if (!unchecked) CHECK(worst < 0.2);
-
-    auto distance = [&](const std::vector<float> & got, size_t count) { // from the first frames of `a`
-        double err = 0, norm = 0;
-        for (size_t j = 0; j < count; ++j) {
-            err  += double(a[j] - got[j]) * (a[j] - got[j]);
-            norm += double(a[j]) * a[j];
-        }
-        return std::sqrt(err / norm);
-    };
-
-    // A stream at its end fills a longer call with zero frames: the chunks it has come out
-    // the same. Three chunks of the stream in a call of five.
-    std::vector<float> ending(mel.begin(), mel.begin() + std::ptrdiff_t((p.chunk_mel() + 2 * p.chunk_frames()) * p.n_mels));
-    ending.resize(size_t(p.chunk_mel() + 4 * p.chunk_frames()) * p.n_mels, 0.0f);
-    enc.reset_slot(1);
-    enc.forward({{1, ending.data(), 0, prompt, true}}, b, 5);
-    const double filled = distance(b, 3 * chunk_floats);
-    std::printf("nemotron (%s): three chunks in a call filled up to five, relative error %.1e\n", model_path, filled);
-    if (!unchecked) CHECK(filled < 0.2);
+    std::vector<float> one, b;
 
     // Nothing comes before a stream's first chunk: what stands in the zero frames in front
     // of it (all but the two the first convolution pads with) does not reach the output.
@@ -734,7 +669,7 @@ static void test_batches(const char * model_path, const char * wav, const char *
     opts.device = device;
     const auto model = load_model(model_path, opts);
     const StageConfig stage = model->pipeline_config().stages.at(0);
-    const size_t chunk = size_t(stage.params.chunk) / 32; // a step takes up to 32 chunks: feed one, so that the streams overlap
+    const size_t chunk = size_t(stage.params.chunk) / 32; // the front end takes up to 32 chunks: feed one, so that the streams overlap
     CHECK(chunk * 32 == size_t(stage.params.chunk));
     CHECK(stage.params.max_slots >= 6);
     const auto make_runner = [&] { return std::make_unique<Chain>(*model); };
@@ -848,6 +783,96 @@ static void test_batches(const char * model_path, const char * wav, const char *
 #endif
 }
 
+// The network packets a client cuts its audio into are not the model's chunks: whatever their
+// size and timing, a stream is the same stream. Through the whole pipeline, all streams at
+// once, each against the first one's audio alone in one piece.
+static void test_packets(const char * model_path, const char * wav, const char * device) {
+#ifdef VWEDJAT_TEST_HAS_WAV
+    std::ifstream file(wav, std::ios::binary);
+    CHECK(file);
+    std::stringstream bytes;
+    bytes << file.rdbuf();
+    const Audio audio = decode_wav(bytes.str());
+    LoadOptions opts;
+    opts.device = device;
+    const auto model = load_model(model_path, opts);
+    PipelineRunner runner(*model);
+    runner.start();
+    Client client(runner);
+    OmniRequest progress;
+    progress.report_progress = true;
+
+    // packet_ms: 0 for random packets of 1 to 700 ms, -1 for all of the audio at once
+    struct Stream {
+        int                packet_ms;
+        bool               stalls; // nothing for a while, then what was held back at once
+        std::vector<float> pcm;
+        std::string        id, text;
+        size_t             sent = 0;
+        int64_t            done = 0;
+    };
+    const auto cut = [&](size_t drop) { return std::vector<float>(audio.samples.begin(), audio.samples.end() - std::ptrdiff_t(drop)); };
+    const auto run = [&](std::vector<Stream> streams) {
+        std::mt19937 rng(7);
+        const size_t ms = size_t(audio.sample_rate) / 1000;
+        for (Stream & st : streams) st.id = client.open_session(progress);
+        for (size_t step = 0, open = streams.size(); open > 0; ++step) {
+            for (Stream & st : streams) {
+                if (st.sent > st.pcm.size() || (st.stalls && step % 9 != 8)) continue;
+                size_t n = st.packet_ms < 0 ? st.pcm.size() : ms * (st.packet_ms > 0 ? size_t(st.packet_ms) : 1 + rng() % 700);
+                if (st.stalls) n *= 9;
+                n = std::min(n, st.pcm.size() - st.sent);
+                StagePayload packet;
+                packet.pcm.assign(st.pcm.begin() + std::ptrdiff_t(st.sent), st.pcm.begin() + std::ptrdiff_t(st.sent + n));
+                client.append_session(st.id, std::move(packet));
+                st.sent += n;
+                if (st.sent == st.pcm.size()) {
+                    client.close_session(st.id);
+                    ++st.sent; // past the end: closed
+                    --open;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2)); // the stages run in between
+        }
+        for (Stream & st : streams) {
+            for (;;) {
+                const StreamItem item = client.recv(st.id);
+                CHECK(item.error.empty());
+                CHECK(item.audio_done >= st.done); // chunks in order
+                st.done = item.audio_done;
+                st.text += item.data.text;
+                if (item.done) break;
+            }
+            CHECK(st.done == int64_t(st.pcm.size())); // every sample once: none lost, none twice
+        }
+        return streams;
+    };
+
+    // ends in the middle of a chunk, just past one, and on one: 0.256 s + k * 0.32 s
+    const size_t chunk = 5120, whole = (audio.samples.size() - 4096) % chunk;
+    for (const size_t drop : {whole, whole + chunk - 1, whole + chunk / 2}) {
+        const std::string want = run({{-1, false, cut(drop), "", ""}})[0].text;
+        CHECK(!want.empty());
+        std::vector<Stream> streams;
+        for (const int packet_ms : {20, 50, 100, 160, 320, 0}) {
+            for (const bool stalls : {false, true}) streams.push_back({packet_ms, stalls, cut(drop), "", ""});
+        }
+        size_t differing = 0;
+        for (const Stream & st : run(std::move(streams))) {
+            const size_t n = word_distance(st.text, want);
+            if (n > 0) std::printf("packets of %d ms%s, %zu word(s) differ\n  %s\n  alone: %s\n", st.packet_ms, st.stalls ? ", stalling" : "", n, st.text.c_str(), want.c_str());
+            differing += n;
+        }
+        std::printf("nemotron (%s): 12 streams in packets of 20 to 700 ms, %zu word(s) differ from the audio in one piece\n", model_path, differing);
+        CHECK(differing == 0);
+    }
+#else
+    (void) model_path;
+    (void) wav;
+    (void) device;
+#endif
+}
+
 static void test_checkpoints() {
     const char * gguf = std::getenv("VWEDJAT_TEST_NEMOTRON");
     const char * st   = std::getenv("VWEDJAT_TEST_NEMOTRON_SAFETENSORS");
@@ -868,12 +893,13 @@ static void test_checkpoints() {
         if (path) test_encoder_batches(path, wav, device);
     }
     test_encoder_ring(st ? st : gguf, wav, device);
-    test_encoder_chunks(st ? st : gguf, wav, device);
+    test_encoder_first_chunk(st ? st : gguf, wav, device);
     if (!wav) {
         std::printf("skipped the transcription (set VWEDJAT_TEST_NEMOTRON_WAV)\n");
         return;
     }
     test_batches(gguf ? gguf : st, wav, device);
+    if (st) test_packets(st, wav, device); // float weights: another batch does not change a word
     const std::string a = gguf ? transcribe(gguf, wav, device) : "";
     const std::string b = st ? transcribe(st, wav, device) : "";
     if (gguf && st) CHECK(a == b);

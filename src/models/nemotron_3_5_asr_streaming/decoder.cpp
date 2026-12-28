@@ -124,9 +124,10 @@ void Decoder::predict(const std::vector<Slot *> & slots) {
     metrics::Span span("predictor");
     const Params & p = s_.p;
     const DecoderWeights & w = s_.dec;
-    const int64_t H = p.pred_hidden, B = int64_t(slots.size()), n_state = 2 * H * p.pred_layers;
+    const int64_t H = p.pred_hidden, n = int64_t(slots.size()), n_state = 2 * H * p.pred_layers;
+    const int64_t B = batch_shape(n, int64_t(slots_.size())); // the columns past n are ignored
 
-    // The batch changes from step to step: a graph per size, built and allocated once
+    // The batch changes from step to step: a graph per shape, built and allocated once
     const uint64_t key = kPredictorKey + uint64_t(B);
     const size_t es = sizeof(float);
     PredictorGraph & graph = predictor_graphs_[B];
@@ -173,8 +174,8 @@ void Decoder::predict(const std::vector<Slot *> & slots) {
     ggml_tensor * tok = graph.tok, * state = graph.state, * pred = graph.pred;
     const std::vector<ggml_tensor *> & outs = graph.outs;
 
-    std::vector<int32_t> toks(static_cast<size_t>(B));
-    for (int64_t b = 0; b < B; ++b) {
+    std::vector<int32_t> toks(static_cast<size_t>(B), int32_t(p.blank_id));
+    for (int64_t b = 0; b < n; ++b) {
         const Slot & st = *slots[size_t(b)];
         toks[size_t(b)] = st.prev;
         ggml_backend_tensor_set(state, st.state.data(), size_t(b * n_state) * es, size_t(n_state) * es);
@@ -182,16 +183,16 @@ void Decoder::predict(const std::vector<Slot *> & slots) {
     ggml_backend_tensor_set(tok, toks.data(), 0, ggml_nbytes(tok));
     gr_.compute(gf);
 
-    std::vector<float> buf(size_t(std::max<int64_t>(H, p.joint_dim) * B));
+    std::vector<float> buf(size_t(std::max<int64_t>(H, p.joint_dim) * n));
     for (Slot * st : slots) st->next.resize(size_t(n_state));
     for (size_t i = 0; i < outs.size(); ++i) {
-        ggml_backend_tensor_get(outs[i], buf.data(), 0, ggml_nbytes(outs[i]));
-        for (int64_t b = 0; b < B; ++b) {
+        ggml_backend_tensor_get(outs[i], buf.data(), 0, size_t(H * n) * es);
+        for (int64_t b = 0; b < n; ++b) {
             std::copy_n(buf.begin() + b * H, H, slots[size_t(b)]->next.begin() + std::ptrdiff_t(i) * H);
         }
     }
-    ggml_backend_tensor_get(pred, buf.data(), 0, ggml_nbytes(pred));
-    for (int64_t b = 0; b < B; ++b) {
+    ggml_backend_tensor_get(pred, buf.data(), 0, size_t(p.joint_dim * n) * es);
+    for (int64_t b = 0; b < n; ++b) {
         slots[size_t(b)]->pred.assign(buf.begin() + b * p.joint_dim, buf.begin() + (b + 1) * p.joint_dim);
     }
 }
@@ -203,16 +204,17 @@ void Decoder::joint_argmax(const float * enc, const float * pred, int n, int32_t
     const Params & p = s_.p;
     const DecoderWeights & w = s_.dec;
 
-    const uint64_t key = kJointKey + uint64_t(n);
-    JointGraph & graph = joint_graphs_[n];
+    const int      m   = int(batch_shape(n, int64_t(slots_.size()) * p.chunk_enc())); // the columns past n are ignored
+    const uint64_t key = kJointKey + uint64_t(m);
+    JointGraph & graph = joint_graphs_[m];
     if (!graph.gf || graph.generation != gr_.generation(key)) {
         ggml_context * ctx = gr_.begin(key, 64);
-        ggml_tensor * e = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, n);
-        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, n);
+        ggml_tensor * e = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, m);
+        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, m);
         ggml_set_input(e);
         ggml_set_input(g);
         ggml_tensor * act    = ggml_relu(ctx, ggml_add(ctx, e, g));
-        ggml_tensor * logits = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_out_w, act), w.joint_out_b); // [vocab, n]
+        ggml_tensor * logits = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_out_w, act), w.joint_out_b); // [vocab, m]
         ggml_tensor * best   = ggml_argmax(ctx, logits);
         ggml_set_output(best);
         ggml_cgraph * gf = gr_.graph(best);
@@ -221,10 +223,11 @@ void Decoder::joint_argmax(const float * enc, const float * pred, int n, int32_t
     }
     ggml_cgraph * gf = graph.gf;
     ggml_tensor * e = graph.e, * g = graph.g, * best = graph.best;
-    ggml_backend_tensor_set(e, enc, 0, ggml_nbytes(e));
-    ggml_backend_tensor_set(g, pred, 0, ggml_nbytes(g));
+    const size_t bytes = size_t(p.joint_dim) * size_t(n) * sizeof(float);
+    ggml_backend_tensor_set(e, enc, 0, bytes);
+    ggml_backend_tensor_set(g, pred, 0, bytes);
     gr_.compute(gf);
-    ggml_backend_tensor_get(best, ids, 0, ggml_nbytes(best));
+    ggml_backend_tensor_get(best, ids, 0, size_t(n) * sizeof(int32_t));
 }
 
 // Whether an emitted token is shown (the predictor takes it either way): no
