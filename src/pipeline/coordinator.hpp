@@ -36,8 +36,8 @@ public:
     void register_stage(Stage * stage); // the first one is the entry stage
 
     // a new request; more input follows through append() unless input_done
-    std::string submit(const OmniRequest & request, bool input_done);
-    void        append(const std::string & request_id, const StagePayload & chunk, bool input_done);
+    std::string submit(OmniRequest request, bool input_done);
+    void        append(const std::string & request_id, StagePayload chunk, bool input_done);
 
     StreamItem recv(const std::string & request_id); // blocks; a request is forgotten after its last item
     bool       abort(const std::string & request_id);

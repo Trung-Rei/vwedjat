@@ -169,7 +169,7 @@ struct ChunkedTranscription {
                 OmniRequest request;
                 request.inputs.pcm.assign(pcm.begin() + s.start, pcm.begin() + s.end);
                 if (!language.empty()) request.params["language"] = language;
-                in_flight.emplace_back(next_submit, client->submit(request));
+                in_flight.emplace_back(next_submit, client->submit(std::move(request)));
             }
             ++next_submit;
         }
@@ -288,7 +288,7 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
     OmniRequest request;
     request.inputs.pcm = std::move(audio.samples);
     if (!form.language.empty()) request.params["language"] = form.language;
-    auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(request), {}, true, "", std::move(place)});
+    auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(std::move(request)), {}, true, "", std::move(place)});
     st->first = client->recv(st->request_id);
     if (!st->first.error.empty()) {
         return send_failure(res, st->request_id, st->first);
@@ -348,7 +348,7 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
     OmniRequest request;
     request.inputs.text = body.input;
     if (!body.voice.empty()) request.params["voice"] = body.voice;
-    auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(request), {}, true, "", std::move(place)});
+    auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(std::move(request)), {}, true, "", std::move(place)});
     st->first = client->recv(st->request_id);
     if (!st->first.error.empty()) {
         return send_failure(res, st->request_id, st->first);
@@ -472,7 +472,7 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
         if (pcm.empty()) return;
         StagePayload chunk;
         chunk.pcm = std::move(pcm);
-        client.append_session(id, chunk);
+        client.append_session(id, std::move(chunk));
     };
     std::string msg;
     bool committed = false;

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <utility>
 
 namespace vwedjat {
 
@@ -113,8 +114,9 @@ bool Stage::process_input_requests(std::vector<IncomingMessage> & messages) {
         const bool done = msg.type == IncomingMessage::Type::StreamDone;
         auto it = id_of_.find(rid);
         if (it != id_of_.end()) {
-            input_[it->second].append(msg.data);
-            scheduler_->push_input(it->second, msg.data.n_units(), done);
+            const int64_t n_units = msg.data.n_units();
+            input_[it->second].append(std::move(msg.data));
+            scheduler_->push_input(it->second, n_units, done);
             continue;
         }
         // a new request (or more input for one that waits for a slot)
@@ -124,7 +126,7 @@ bool Stage::process_input_requests(std::vector<IncomingMessage> & messages) {
             waiting_queue_.push_back({rid, {}});
             w = waiting_queue_.end() - 1;
         }
-        w->second.data.append(msg.data);
+        w->second.data.append(std::move(msg.data));
         w->second.done = w->second.done || done;
     }
     return changed;
@@ -180,7 +182,7 @@ void Stage::run_batch(const ScheduleBatch & batch) {
                 scheduler_->finish(out.id); // applied at commit
             }
             if (!out.data.empty() || out.audio_done > 0) {
-                route(request_of_.at(out.id), out.data, false, out.audio_done);
+                route(request_of_.at(out.id), std::move(out.data), false, out.audio_done);
             }
         }
     } catch (const std::exception & e) {
@@ -209,10 +211,10 @@ bool Stage::retire_done() {
     return any;
 }
 
-void Stage::route(const std::string & request_id, const StagePayload & data, bool done, int64_t audio_done) {
+void Stage::route(const std::string & request_id, StagePayload data, bool done, int64_t audio_done) {
     if (next_) {
         if (!data.empty()) {
-            next_->submit({request_id, IncomingMessage::Type::StreamChunk, data});
+            next_->submit({request_id, IncomingMessage::Type::StreamChunk, std::move(data)});
         }
         if (done) {
             next_->submit({request_id, IncomingMessage::Type::StreamDone, {}});
@@ -220,7 +222,7 @@ void Stage::route(const std::string & request_id, const StagePayload & data, boo
         return;
     }
     if (!data.empty() || audio_done > 0) { // progress counts without output too: silence gives no text
-        coordinator_.handle_stream({request_id, name(), data, audio_done});
+        coordinator_.handle_stream({request_id, name(), std::move(data), audio_done});
     }
     if (done) {
         coordinator_.handle_completion({request_id, name(), true, ""});

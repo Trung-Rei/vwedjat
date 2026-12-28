@@ -22,6 +22,7 @@ struct StagePayload {
     bool    empty()   const { return n_units() == 0; }
 
     void append(const StagePayload & other);
+    void append(StagePayload && other); // takes over the buffers of `other` where this has none
     StagePayload take_front(int64_t n_units); // removes and returns the first n units
 };
 

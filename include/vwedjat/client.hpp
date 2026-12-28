@@ -29,11 +29,11 @@ public:
     const Model & model() const;
 
     // whole input at once; returns the request id
-    std::string submit(const OmniRequest & request);
+    std::string submit(OmniRequest request);
 
     // input streamed in pieces (e.g. live microphone ASR)
-    std::string open_session(const OmniRequest & request = {});
-    void        append_session(const std::string & request_id, const StagePayload & chunk);
+    std::string open_session(OmniRequest request = {});
+    void        append_session(const std::string & request_id, StagePayload chunk);
     void        close_session(const std::string & request_id);
 
     // next output of a request, blocking; the last one has done = true

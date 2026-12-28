@@ -342,6 +342,18 @@ int main() {
         CHECK((head.features == std::vector<float>{1, 2, 3, 4}));
         CHECK((a.features == std::vector<float>{5}));
     }
+    // whole payloads pass between the stages without a copy
+    {
+        StagePayload a = pcm(16000), inbox;
+        const float * samples = a.pcm.data();
+        inbox.append(std::move(a));
+        CHECK(inbox.pcm.data() == samples);
+        const StagePayload whole = inbox.take_front(16000);
+        CHECK(whole.pcm.data() == samples && whole.pcm.size() == 16000 && inbox.empty());
+        StagePayload more = pcm(2);
+        more.append(pcm(3));
+        CHECK(more.pcm.size() == 5);
+    }
 
     // TTS, streamed out: text -> tokens -> speech tokens -> PCM
     {
