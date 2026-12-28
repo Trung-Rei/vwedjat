@@ -36,8 +36,15 @@
       <article class="prose">
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="var(--surface)"/><path d="M0 0 V5" stroke="var(--muted)" stroke-width="1.4"/></pattern></defs></svg>
 <h2 id="introduction">1. Introduction</h2>
-<p>Imagine dictating a message. You say “After early nightfall” and watch for the first word on screen. When you finish, you wait again for the last few words to settle. Those two waits have very different causes.</p>
-<p>On one RTX 4090, vwedjat kept up with <strong>1,024 live streams in a 60-second measurement</strong>. At that load, 95% of streams received a final transcript within <strong>135 ms</strong> of finishing. The first text took <strong>1,368 ms</strong> at the same percentile. We missed our one-second target even though no stream fell behind.</p>
+<p>Consider a dictation client streaming the phrase “After early nightfall”. The user waits twice: for the first word to appear, and, after they stop speaking, for the last words to settle. We measure these waits separately because they have different causes. <strong>First-text latency</strong> runs from the start of the audio to the first non-empty transcript. <strong>Final latency</strong> runs from the end of the audio to the final transcript.</p>
+<p>On a single RTX 4090, vwedjat processes <strong>1,024 concurrent real-time streams</strong> with a P95 final latency of <strong>135 ms</strong> (Q8, 60-second measurement). Compared with other servers <a class="cite" href="#ref-5">[5]</a> on the same GPU, one instance each:</p>
+<ul>
+<li><strong>More than 8× the concurrent streams of SGLang-Omni</strong> (FP32): vwedjat kept pace with 1,024 streams at a P95 final latency below one second, while SGLang-Omni exceeded that limit at 128.</li>
+<li><strong>28× lower final latency than SGLang-Omni</strong> at 64 streams (FP32, P95): 25 ms against 719 ms.</li>
+<li><strong>More than 2× the concurrent streams of NeMo-Speech.cpp</strong> (Q8): 1,024 streams under the same limit in the 60-second measurement, while NeMo-Speech.cpp exceeded it at 512.</li>
+<li><strong>6.3× lower final latency than NeMo-Speech.cpp</strong> at 384 streams (Q8, P95): 26 ms against 165 ms.</li>
+</ul>
+<p>The other runs used 40 seconds of audio per stream; <a href="#results">section 6</a> gives the settings and full tables. First-text latency at P95 remains above our one-second target on all three servers from 16 streams up. For vwedjat it is 1,368 ms at 1,024 streams (Q8).</p>
 <p>In our <a href="../zipformer-asr-offline/">Zipformer post</a>, we could read each file from beginning to end before choosing a batch. Here we use ggml <a class="cite" href="#ref-1">[1]</a> to run NVIDIA’s Nemotron 3.5 ASR Streaming 0.6B <a class="cite" href="#ref-2">[2]</a>. The scheduler has to decide what to run while people are still speaking.</p>
 
 <h2 id="model">2. From the Microphone to the First Word</h2>
