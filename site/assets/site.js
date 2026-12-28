@@ -10,12 +10,18 @@ const DOCS = [
   { section: "Getting started", pages: [
     { id: "intro", title: "Introduction", path: "docs/" },
     { id: "installation", title: "Installation", path: "docs/installation/" },
-    { id: "quickstart", title: "Quick start", path: "docs/quickstart/" },
   ] },
   { section: "Using vwedjat", pages: [
     { id: "cli", title: "Command line", path: "docs/cli/" },
     { id: "server", title: "OpenAI-compatible server", path: "docs/server/" },
-    { id: "models", title: "Models", path: "docs/models/" },
+    { id: "models", title: "Models", path: "docs/models/", children: [
+      { id: "nemotron", title: "Nemotron", path: "docs/models/nemotron/" },
+      { id: "zipformer", title: "Zipformer", path: "docs/models/zipformer/" },
+      { id: "cohere-transcribe-2", title: "Cohere Transcribe 2", path: "docs/models/cohere-transcribe-2/" },
+      { id: "cosyvoice3", title: "CosyVoice3", path: "docs/models/cosyvoice3/" },
+      { id: "zerotts", title: "ZeroTTS", path: "docs/models/zerotts/" },
+      { id: "moshi", title: "Moshi", path: "docs/models/moshi/" },
+    ] },
   ] },
   { section: "Performance", pages: [
     { id: "benchmarking", title: "Benchmarking", path: "docs/benchmarking/" },
@@ -30,7 +36,9 @@ const GITHUB = "https://github.com/dotieuthien/vwedjat";
 
 // The posts, newest first: the blog menu on each post. Add a post here and as a card on blog/.
 const POSTS = [
-  { title: "Offline Zipformer ASR: from one request at a time to 768 users on one RTX 3060",
+  { title: "Optimizing Streaming Nemotron ASR in vwedjat",
+    path: "blog/nemotron-asr-streaming/", date: "Dec 26, 2026" },
+  { title: "Optimizing Offline Zipformer ASR in vwedjat",
     path: "blog/zipformer-asr-offline/", date: "Dec 14, 2026" },
 ];
 
@@ -39,7 +47,7 @@ const POSTS = [
 const STRINGS = {
   "nav.guide": "User guide", "nav.blog": "Blog", "nav.models": "Models",
   "foot.tagline": "Lightweight, fast speech inference on ggml.", "foot.docs": "Docs", "foot.project": "Project",
-  "foot.quickstart": "Quick start", "foot.api": "Server API", "foot.models": "Models",
+  "foot.api": "Server API", "foot.models": "Models",
   "foot.issues": "Issues", "foot.license": 'Code under the <a href="' + GITHUB + '/blob/main/LICENSE">MIT License</a>.',
   "foot.made": "Open source, built in Vietnam.",
   "pager.prev": "Previous", "pager.next": "Next", "toc": "On this page",
@@ -49,8 +57,6 @@ const STRINGS = {
   "hero.caption": "Serve a model, then call it",
   "welcome": "<strong>vwedjat</strong> is an inference engine for speech models built on <a href=\"https://github.com/ggml-org/ggml\">ggml</a>. It aims to be light enough for a laptop and fast enough to serve your users: no Python at runtime, every stage of a model batched, and the OpenAI audio API.",
   "read.title": "From the blog", "meta.blog": "Blog", "meta.guide": "User guide",
-  "card.quickstart.title": "Quick start: from a binary to transcripts in two commands",
-  "card.quickstart.text": "Start the server and call it from curl or any OpenAI client.",
   "card.arch.title": "How a request flows: coordinator, stages, schedulers",
   "card.arch.text": "Each model is a pipeline of stages, each with its own scheduler, so batches form per stage.",
   "quote.text": "A DFT is a matrix product. On Ampere GPUs a matrix product rounds its inputs to ten bits, and the quiet bands of a spectrum do not survive that. So we split every operand in three.",
@@ -60,13 +66,12 @@ const STRINGS = {
   "why.2.title": "Fast", "why.2.text": "ggml graphs on CPU, CUDA and Metal.",
   "why.3.title": "High throughput", "why.3.text": "Many streams batched on one GPU.",
   "blog.kicker": "From the blog", "blog.title": "Latest", "blog.all": "All posts →",
-  "post.zipformer.title": "Offline Zipformer ASR: from one request at a time to 768 users on one RTX 3060",
-  "post.zipformer.text": "Batching that keeps every answer, profiling instead of guessing, direct convolutions, two stages, and a filterbank and a greedy search on the GPU.",
-  "post.zipformer.meta": "Dec 14, 2026 · 15 min read",
-  "stat.1": "users talking at once, on one RTX 3060",
-  "stat.2": "to transcribe a 10 s utterance",
-  "stat.3": "real time at full load",
-  "stat.note": "Offline Zipformer, LibriSpeech test-clean, WER 2.00%. <a href=\"blog/zipformer-asr-offline/\">How we measured it</a>",
+  "post.nemotron.title": "Optimizing Streaming Nemotron ASR in vwedjat",
+  "post.nemotron.text": "Follow a voice from its first audio packet to the final transcript, then see how one RTX 4090 handled 1,024 live streams for 60 seconds and where listeners still had to wait.",
+  "post.nemotron.meta": "Dec 26, 2026 · 9 min read",
+  "post.zipformer.title": "Optimizing Offline Zipformer ASR in vwedjat",
+  "post.zipformer.text": "How we serve Zipformer offline speech recognition: a two-stage pipeline, length-aware batching, a GPU that no longer waits for the CPU, and a comparison with sherpa-onnx on an RTX 4090.",
+  "post.zipformer.meta": "Dec 14, 2026 · 11 min read",
   "who.title": "For your app, or for your users",
   "who.1.title": "Personal",
   "who.1.text": "Runs on your laptop. Your audio stays on your machine.",
@@ -111,7 +116,6 @@ function t(key) {
       <div class="cols">
         <div><h4>vwedjat</h4><p style="margin:0;color:#9b978f;">${t("foot.tagline")}</p></div>
         <div><h4>${t("foot.docs")}</h4><ul>
-          <li><a href="${r}docs/quickstart/">${t("foot.quickstart")}</a></li>
           <li><a href="${r}docs/server/">${t("foot.api")}</a></li>
           <li><a href="${r}docs/models/">${t("foot.models")}</a></li>
         </ul></div>
@@ -131,12 +135,21 @@ function t(key) {
   function docsNav(r, current) {
     let html = "";
     let prev = null, next = null, seen = false;
+    function link(p) {
+      const on = p.id === current;
+      if (on) seen = true; else if (!seen) prev = p; else if (!next) next = p;
+      return `<a ${on ? 'class="active" aria-current="page" ' : ''}href="${r}${p.path}">${p.title}</a>`;
+    }
     for (const s of DOCS) {
       html += `<div class="docs-section">${s.section}</div>`;
       for (const p of s.pages) {
-        const on = p.id === current;
-        if (on) seen = true; else if (!seen) prev = p; else if (!next) next = p;
-        html += `<a class="${on ? "active" : ""}" href="${r}${p.path}">${p.title}</a>`;
+        if (!p.children) {
+          html += link(p);
+          continue;
+        }
+        const open = p.id === current || p.children.some(child => child.id === current);
+        html += `<details${open ? " open" : ""}><summary>${link(p)}</summary>
+          <div class="docs-children">${p.children.map(link).join("")}</div></details>`;
       }
     }
     return { html, prev, next };

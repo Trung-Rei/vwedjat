@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Metrics and tracing · vwedjat</title>
-  <meta name="description" content="Prometheus metrics, the Grafana dashboard and Chrome traces.">
+  <meta name="description" content="Check ASR latency, audio backlog, stage queues, CPU, RAM and GPU use. Inspect a local trace in Perfetto.">
   <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -20,31 +20,110 @@
     <aside class="docs-nav" data-docs-nav></aside>
     <article class="prose">
       <h1>Metrics and tracing</h1>
-      <p class="lead">The runtime always records Prometheus metrics; <code>--enable-metrics</code> serves them at <code>/metrics</code>.</p>
-      <pre><code class="language-bash">vwedjat serve --model models/nemotron.gguf --enable-metrics --port 8080
-cd examples/monitoring &amp;&amp; docker compose up -d  # Grafana at http://localhost:3000</code></pre>
+      <p class="lead">When a transcript arrives late, first check whether audio is piling up. Then look for the stage where requests wait. These examples cover both streaming and offline ASR.</p>
 
-      <h2>Metrics</h2>
-      <p>Names start with <code>vwedjat_</code> and carry a <code>model</code> label, plus <code>stage</code> (and <code>span</code>) where they apply.</p>
+      <h2 id="setup">See live metrics</h2>
+      <p>If you already started a server with <code>--enable-metrics</code> in the <a href="../benchmarking/">benchmark guide</a>, keep it running. Otherwise start one server.</p>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
+  --port 8080 --enable-metrics</code></pre>
+      <p>In another terminal, check the number of available slots per stage.</p>
+      <pre><code class="language-bash">curl -fsS http://127.0.0.1:8080/metrics | grep &quot;^vwedjat_stage_max_slots&quot;</code></pre>
+      <p>With the default Nemotron settings, the encoder line looks like this.</p>
+      <pre><code class="language-plaintext">vwedjat_stage_max_slots{model=&quot;nemotron-3.5-asr-streaming&quot;,stage=&quot;encoder&quot;} 64</code></pre>
+      <p>That means up to 64 streams can hold encoder state. It tells you how much space the server reserved. To find out how many streams meet your latency target, run the <a href="../benchmarking/#live">streaming test</a>.</p>
+
+      <h2 id="dashboard">Open the dashboard</h2>
+      <p>From the repository root, start the included Prometheus and Grafana containers.</p>
+      <pre><code class="language-bash">docker compose -f examples/monitoring/docker-compose.yaml up -d</code></pre>
+      <p>Open <a href="http://localhost:3000">Grafana</a> and select your model. Run a benchmark while watching the charts. <a href="http://localhost:9090">Prometheus</a> samples the server every five seconds. Use its query page for the examples below.</p>
+      <details><summary>The dashboard is empty</summary>
+      <p>Check <a href="http://localhost:9090/targets">Prometheus targets</a>. The default target is <code>host.docker.internal:8080</code>. If curl works locally but the target is down, make sure the container can reach the server. The server binds to loopback by default. Use <code>--host</code> with a private address reachable from Docker and update <code>examples/monitoring/prometheus.yaml</code> to match. Restart Prometheus after editing it.</p>
+      <p>Some charts need completed requests. Send a file or close a stream, then check the model filter. The <code>model</code> label uses the architecture name from <code>/v1/models</code>.</p>
+      </details>
+      <details><summary>Stop the dashboard</summary>
+      <pre><code class="language-bash">docker compose -f examples/monitoring/docker-compose.yaml down</code></pre>
+      </details>
+
+      <h2 id="diagnose">Where is the wait?</h2>
       <div class="table-scroll"><table>
-        <thead><tr><th>Metric</th><th>Type</th><th></th></tr></thead>
+        <thead><tr><th scope="col">Symptom</th><th scope="col">Check first</th><th scope="col">What to try</th></tr></thead>
         <tbody>
-          <tr><td><code>vwedjat_num_requests_total</code>, <code>…_failed_…</code>, <code>…_aborted_…</code></td><td>counter</td><td>Requests</td></tr>
-          <tr><td><code>vwedjat_num_active_requests</code></td><td>gauge</td><td>Requests in the pipeline</td></tr>
-          <tr><td><code>vwedjat_time_to_first_output_seconds</code></td><td>histogram</td><td>Submit to the first output</td></tr>
-          <tr><td><code>vwedjat_final_latency_seconds</code></td><td>histogram</td><td>End of the input to the last output</td></tr>
-          <tr><td><code>vwedjat_e2e_request_latency_seconds</code></td><td>histogram</td><td>Submit to the last output</td></tr>
-          <tr><td><code>vwedjat_audio_input_seconds_total</code>, <code>…_output_…</code></td><td>counter</td><td>Work done; the rate is the throughput in x real time</td></tr>
-          <tr><td><code>vwedjat_stage_batch_latency_seconds</code>, <code>vwedjat_stage_batch_size</code></td><td>histogram</td><td>One batch of a stage</td></tr>
-          <tr><td><code>vwedjat_stage_busy_seconds_total</code></td><td>counter</td><td>Its rate is the stage's busy fraction</td></tr>
-          <tr><td><code>vwedjat_stage_running_reqs</code>, <code>…_queue_reqs</code>, <code>…_max_slots</code></td><td>gauge</td><td>Requests holding or waiting for a slot</td></tr>
-          <tr><td><code>vwedjat_model_span_seconds</code></td><td>histogram</td><td>A step of the model code (<code>span</code> label)</td></tr>
+          <tr><td>Live text starts late</td><td>First text P95 at one stream and under load</td><td>If both are slow, inspect leading silence and how much audio the model needs for its first word.</td></tr>
+          <tr><td>Live text drifts further behind</td><td>Audio backlog over time</td><td>Compare incoming and processed audio rates. Look for a growing stage queue.</td></tr>
+          <tr><td>File uploads finish late</td><td>Full request P95 and queue depth</td><td>Compare equal-length clips with mixed lengths at the same burst size.</td></tr>
+          <tr><td>New requests wait while others run</td><td>Running requests versus slots</td><td>If all slots stay occupied, check VRAM headroom before adding slots. Check admission limits for HTTP 503.</td></tr>
         </tbody>
       </table></div>
+      <h3>Is audio piling up?</h3>
+      <pre><code class="language-plaintext">vwedjat_audio_backlog_seconds</code></pre>
+      <p>This is the total number of seconds of audio waiting to finish across all requests. For example, 64 live streams with 0.25 seconds each still in progress add up to 16 seconds. No individual speaker in that example waits 16 seconds.</p>
+      <p>For streaming, look for a sustained rise under steady traffic. For offline uploads, a burst creates a spike that should drain. Compare the next two queries over the same minute.</p>
+      <pre><code class="language-plaintext">rate(vwedjat_audio_input_seconds_total[1m])</code></pre>
+      <pre><code class="language-plaintext">rate(vwedjat_audio_processed_seconds_total[1m])</code></pre>
+      <p>At 64 continuous streams sent at speaking speed, both rates should settle near 64 audio seconds per second. If the input rate is 64 and the processed rate is 60, the backlog grows by about four audio seconds each second, assuming no drops. Check <code>vwedjat_audio_dropped_seconds_total</code> for failed or aborted work.</p>
+      <h3>Which stage needs attention?</h3>
+      <pre><code class="language-plaintext">vwedjat_stage_queue_reqs</code></pre>
+      <pre><code class="language-plaintext">rate(vwedjat_stage_busy_seconds_total[1m])</code></pre>
+      <p>Compare the same <code>stage</code> in both charts. A busy fraction of 0.95 means the stage spent 95% of that minute running batches. If its queue also keeps growing, inspect its batch size and duration. This fraction measures stage time, not GPU utilization.</p>
+      <h3>How long do users wait?</h3>
+      <p>Use the benchmark client for user-visible latency. The following query estimates P95 on the server, in seconds, from the last five minutes of completed observations.</p>
+      <pre><code class="language-plaintext">histogram_quantile(0.95,
+  sum by (le, model) (
+    rate(vwedjat_final_latency_seconds_bucket[5m])
+  )
+)</code></pre>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">ASR question</th><th scope="col">Server histogram</th><th scope="col">Interval</th></tr></thead>
+        <tbody>
+          <tr><td>Streaming · first text</td><td><code>vwedjat_time_to_first_output_seconds</code></td><td>Submit to first output</td></tr>
+          <tr><td>Streaming · final text</td><td><code>vwedjat_final_latency_seconds</code></td><td>End of input to last output</td></tr>
+          <tr><td>Offline · full request</td><td><code>vwedjat_e2e_request_latency_seconds</code></td><td>Submit to last output</td></tr>
+        </tbody>
+      </table></div>
+      <p>To change the query, replace the histogram name and keep the <code>_bucket</code> suffix. A live session’s full duration includes the time someone spends speaking.</p>
 
-      <h2>Tracing</h2>
-      <p><code>vwedjat bench --trace out.json</code> writes a Chrome trace of every stage batch and model step of the
-        measured rounds. Open it in <a href="https://ui.perfetto.dev">Perfetto</a>.</p>
+      <h2 id="resources">Measure resource use</h2>
+      <p>Run the client on the server host for these readings. In the <a href="../benchmarking/#setup">benchmark environment</a>, install the optional samplers and find the server process.</p>
+      <pre><code class="language-bash">uv pip install psutil nvidia-ml-py
+pgrep -fl vwedjat</code></pre>
+      <p>Replace <code>12345</code> with the server PID. This example tests one offline ASR server. For streaming, add the same <code>--server-pid</code> option to the realtime command.</p>
+      <pre><code class="language-bash">python -m benchmarks --mode burst --lengths 10,mixed \
+  --concurrency 16,64 --server-pid 12345</code></pre>
+      <p><code>psutil</code> reports CPU in cores and peak resident RAM in MiB. On NVIDIA systems, <code>nvidia-ml-py</code> reports utilization, VRAM and available power readings for GPU 0, including other processes. Sampling every 100 ms can miss brief peaks. A missing value means no reading was available.</p>
+
+      <h2 id="metrics">Metric reference</h2>
+      <p>A counter adds up work since startup. Use <code>rate()</code> to see how fast it changes. A gauge shows the current value. A histogram groups observations into ranges so you can estimate percentiles.</p>
+      <details><summary>Requests and errors</summary>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">Metric</th><th scope="col">Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>vwedjat_num_requests_total</code></td><td>Requests received</td></tr>
+          <tr><td><code>vwedjat_num_active_requests</code></td><td>Requests currently in the pipeline</td></tr>
+          <tr><td><code>vwedjat_num_failed_requests_total</code></td><td>Requests that ended in error</td></tr>
+          <tr><td><code>vwedjat_num_aborted_requests_total</code></td><td>Requests cancelled by clients</td></tr>
+        </tbody>
+      </table></div>
+      </details>
+      <details><summary>Slots, batches and model steps</summary>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">Metric</th><th scope="col">Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>vwedjat_stage_running_reqs</code></td><td>Requests holding a slot</td></tr>
+          <tr><td><code>vwedjat_stage_max_slots</code></td><td>Slots configured for this stage</td></tr>
+          <tr><td><code>vwedjat_stage_queue_reqs</code></td><td>Requests waiting for a slot</td></tr>
+          <tr><td><code>vwedjat_stage_batch_size</code></td><td>Requests in each batch</td></tr>
+          <tr><td><code>vwedjat_stage_batch_latency_seconds</code></td><td>Time per batch</td></tr>
+          <tr><td><code>vwedjat_stage_busy_seconds_total</code></td><td>Total time running batches</td></tr>
+          <tr><td><code>vwedjat_model_span_seconds</code></td><td>Duration of a named model step, identified by the span label</td></tr>
+        </tbody>
+      </table></div>
+      </details>
+
+      <h2 id="tracing">Trace a single recording</h2>
+      <p>When you know which stage to investigate, run the model locally with a short WAV file. Replace <code>speech.wav</code> with your recording.</p>
+      <pre><code class="language-bash">vwedjat bench --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
+  --trace out.json speech.wav</code></pre>
+      <p>Open <code>out.json</code> in <a href="https://ui.perfetto.dev">Perfetto</a>. Zoom into a long batch and inspect the steps inside it. The trace covers measured model rounds in the local process. Network delays and other clients on the running server are outside this trace.</p>
       <nav class="pager" data-docs-pager></nav>
     </article>
     <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>

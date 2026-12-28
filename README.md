@@ -9,7 +9,6 @@
 
 <p align="center">
 | <a href="https://dotieuthien.github.io/vwedjat/docs/"><b>Documentation</b></a>
-| <a href="https://dotieuthien.github.io/vwedjat/docs/quickstart/"><b>Quick Start</b></a>
 | <a href="https://dotieuthien.github.io/vwedjat/docs/models/"><b>Models</b></a>
 | <a href="https://dotieuthien.github.io/vwedjat/blog/"><b>Blog</b></a> |
 </p>
@@ -61,8 +60,7 @@ cmake --preset cpu-release && cmake --build --preset cpu-release   # or cuda-rel
 ```
 
 Open http://localhost:8080 to upload audio, or record and see the text as you speak. See
-[Installation](https://dotieuthien.github.io/vwedjat/docs/installation/),
-[Quick start](https://dotieuthien.github.io/vwedjat/docs/quickstart/) and the
+[Installation](https://dotieuthien.github.io/vwedjat/docs/installation/) and the
 [command line](https://dotieuthien.github.io/vwedjat/docs/cli/) for more.
 
 ## Models

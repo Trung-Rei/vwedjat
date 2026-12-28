@@ -25,7 +25,7 @@
 vwedjat transcribe --model M speech.wav  # stream a WAV file through an ASR model
 vwedjat bench --model M speech.wav       # latency and throughput, in process
 vwedjat inspect --model M                # hparams and pipeline, without loading weights
-vwedjat devices                          # CPU, CUDA0, Metal, ...</code></pre>
+vwedjat devices                          # CPU, CUDA0, MTL0, ...</code></pre>
 
       <h2>Choosing a model</h2>
       <p><code>--model</code> is a local <code>.gguf</code> file, a model folder (<code>config.json</code> +
@@ -34,7 +34,7 @@ vwedjat devices                          # CPU, CUDA0, Metal, ...</code></pre>
         tools use. When the repo has more than one choice, pick it; the error lists what the repo has.</p>
       <pre><code class="language-bash">--model dotieuthien/zipformer-en                                    # one choice: nothing to add
 --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf  # repo has GGUF and safetensors
---model unsloth/Qwen3-0.6B-GGUF:Q4_K_M                              # repo has several GGUF files
+--model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0                # the GGUF file with this quantization
 --model models/nemotron.q8_0.gguf                                   # a local file</code></pre>
       <p>The <code>:QUANT</code> tag picks a GGUF file of the repo, as in vLLM and llama.cpp. It matches a whole
         token of the file name, case ignored, so <code>:F16</code> does not pick <code>BF16</code>.</p>
@@ -80,7 +80,7 @@ vwedjat devices                          # CPU, CUDA0, Metal, ...</code></pre>
         them at once as they have slots (<code>--asr.engine.max_slots</code>), and the others wait there for one.
         The two are set apart: to run 1024 sessions at once, raise both.</p>
       <pre><code>vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --max-running-requests 1024 \
-    --asr.engine.max_slots 1024 --asr.engine.max_batch_size 256</code></pre>
+    --asr.engine.max_slots 1024 --asr.engine.max_batch_size 64</code></pre>
 
       <h2>bench</h2>
       <div class="table-scroll"><table>

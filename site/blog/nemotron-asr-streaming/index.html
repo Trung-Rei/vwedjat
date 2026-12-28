@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Optimizing Streaming Nemotron ASR · vwedjat</title>
+  <meta name="description" content="Follow a voice from its first audio packet to the final transcript, then see how one RTX 4090 handled 1,024 live streams for 60 seconds and where listeners still had to wait.">
+  <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Oswald:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <link rel="stylesheet" href="../../assets/blog.css">
+  <script src="../../assets/site.js"></script>
+  <script src="../../assets/blog.js"></script>
+  <script src="figures.js"></script>
+</head>
+<body data-root="../../" data-section="blog">
+<header data-site-header></header>
+
+<main class="wrap">
+  <div class="article">
+    <aside class="docs-nav" data-blog-nav></aside>
+    <div>
+      <header class="article-head">
+        <div class="chips"><span class="chip">Nemotron</span><span class="chip">Streaming</span><span class="chip">ggml</span><span class="chip">Performance</span></div>
+        <h1>Optimizing Streaming Nemotron ASR in vwedjat</h1>
+        <div class="byline">
+          <div><span>Author</span>vwedjat</div>
+          <div><span>Published</span>Dec 26, 2026</div>
+          <div><span>Updated</span>Dec 28, 2026</div>
+          <div><span>Reading time</span>9 min</div>
+        </div>
+      </header>
+
+      <article class="prose">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="var(--surface)"/><path d="M0 0 V5" stroke="var(--muted)" stroke-width="1.4"/></pattern></defs></svg>
+<h2 id="introduction">1. Introduction</h2>
+<p>Imagine dictating a message. You say “After early nightfall” and watch for the first word on screen. When you finish, you wait again for the last few words to settle. Those two waits have very different causes.</p>
+<p>On one RTX 4090, vwedjat kept up with <strong>1,024 live streams in a 60-second measurement</strong>. At that load, 95% of streams received a final transcript within <strong>135 ms</strong> of finishing. The first text took <strong>1,368 ms</strong> at the same percentile. We missed our one-second target even though no stream fell behind.</p>
+<p>In our <a href="../zipformer-asr-offline/">Zipformer post</a>, we could read each file from beginning to end before choosing a batch. Here we use ggml <a class="cite" href="#ref-1">[1]</a> to run NVIDIA’s Nemotron 3.5 ASR Streaming 0.6B <a class="cite" href="#ref-2">[2]</a>. The scheduler has to decide what to run while people are still speaking.</p>
+
+<h2 id="model">2. From the Microphone to the First Word</h2>
+<p>Start with the same 6.6-second recording we used for Zipformer. Drag the slider to 0.8 seconds, then move it forward. The server has already processed some audio, but the first word appears only after the third chunk.</p>
+<figure class="fig"><div class="fig-box"><canvas id="stream-anim" style="aspect-ratio: 760 / 316" role="img" aria-label="Animation: audio arrives in 100 ms packets, the first chunk needs 256 ms of audio and subsequent chunks use 320 ms with up to 4.48 s of cached context, and the transcript grows with each chunk."></canvas></div><div class="anim-controls"><button type="button" id="stream-anim-play">Pause</button><input type="range" id="stream-anim-frame" min="0" value="0" aria-label="Position"><span id="stream-anim-label"></span></div><figcaption><b>Figure 1.</b> <b>One stream over time</b> (animated, real speed). The text events were recorded on the server with 256 open sessions.</figcaption></figure>
+<h3 id="packets">2.1 Why Three Packets Can Make One Chunk</h3>
+<p>A <strong>packet</strong> is what the client sends. A <strong>chunk</strong> is what the model processes in one step. Our client sends 100 ms of audio at a time. The model starts with 256 ms of real audio because the front end pads the beginning. Each later step needs another 320 ms.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 166" role="img" aria-label="Chunks need 256, 576, 896 and 1,216 ms of audio. Packets 3, 6, 9 and 13 complete them.">
+<text x="8" y="21" class="b" text-anchor="start">Audio needed</text>
+<text x="8" y="37" class="s" text-anchor="start">by the model</text>
+<text x="8" y="95" class="b" text-anchor="start">Packets</text>
+<text x="8" y="111" class="s" text-anchor="start">100 ms each</text>
+<rect x="124.0" y="8" width="112.63999999999999" height="39" class="ip"/>
+<text x="180.32" y="24" class="b" text-anchor="middle">Chunk 1</text>
+<text x="180.32" y="39" class="s" text-anchor="middle">256 ms</text>
+<path class="st" d="M236.64 47V62H256.0V83"/>
+<text x="253.0" y="130" class="s" text-anchor="end">300 ms</text>
+<rect x="236.64" y="8" width="140.8" height="39" class="ip"/>
+<text x="307.03999999999996" y="24" class="b" text-anchor="middle">Chunk 2</text>
+<text x="307.03999999999996" y="39" class="s" text-anchor="middle">576 ms</text>
+<path class="st" d="M377.44 47V62H388.0V83"/>
+<text x="385.0" y="130" class="s" text-anchor="end">600 ms</text>
+<rect x="377.44" y="8" width="140.8" height="39" class="hl"/>
+<text x="447.84000000000003" y="24" class="b" text-anchor="middle">Chunk 3</text>
+<text x="447.84000000000003" y="39" class="s" text-anchor="middle">896 ms</text>
+<path class="st" d="M518.24 47V62H520.0V83"/>
+<text x="517.0" y="130" class="s" text-anchor="end">900 ms</text>
+<rect x="518.24" y="8" width="140.79999999999995" height="39" class="ip"/>
+<text x="588.64" y="24" class="b" text-anchor="middle">Chunk 4</text>
+<text x="588.64" y="39" class="s" text-anchor="middle">1216 ms</text>
+<path class="st" d="M659.04 47V62H696.0V83"/>
+<text x="693.0" y="130" class="s" text-anchor="end">1300 ms</text>
+<rect x="124" y="84" width="42" height="27" class="ip"/><text x="145" y="102" class="m" text-anchor="middle">1</text>
+<rect x="168" y="84" width="42" height="27" class="ip"/><text x="189" y="102" class="m" text-anchor="middle">2</text>
+<rect x="212" y="84" width="42" height="27" class="hl"/><text x="233" y="102" class="m" text-anchor="middle">3</text>
+<rect x="256" y="84" width="42" height="27" class="ip"/><text x="277" y="102" class="m" text-anchor="middle">4</text>
+<rect x="300" y="84" width="42" height="27" class="ip"/><text x="321" y="102" class="m" text-anchor="middle">5</text>
+<rect x="344" y="84" width="42" height="27" class="hl"/><text x="365" y="102" class="m" text-anchor="middle">6</text>
+<rect x="388" y="84" width="42" height="27" class="ip"/><text x="409" y="102" class="m" text-anchor="middle">7</text>
+<rect x="432" y="84" width="42" height="27" class="ip"/><text x="453" y="102" class="m" text-anchor="middle">8</text>
+<rect x="476" y="84" width="42" height="27" class="hl"/><text x="497" y="102" class="m" text-anchor="middle">9</text>
+<rect x="520" y="84" width="42" height="27" class="ip"/><text x="541" y="102" class="m" text-anchor="middle">10</text>
+<rect x="564" y="84" width="42" height="27" class="ip"/><text x="585" y="102" class="m" text-anchor="middle">11</text>
+<rect x="608" y="84" width="42" height="27" class="ip"/><text x="629" y="102" class="m" text-anchor="middle">12</text>
+<rect x="652" y="84" width="42" height="27" class="hl"/><text x="673" y="102" class="m" text-anchor="middle">13</text>
+<text x="124" y="150" class="s" text-anchor="middle">0</text><path class="ln" d="M124 138H696"/><text x="695" y="155" class="s" text-anchor="end">Elapsed audio time</text>
+</svg></div><figcaption><b>Figure 2.</b> <b>Which packet unlocks each chunk?</b> Follow each dashed line to the packet that carries the last required sample. The first three chunks fit in nine packets.</figcaption></figure>
+<p>At 800 ms the server has eight packets. It needs 896 ms of audio for the third chunk. The ninth packet brings it to 900 ms. In this recording, “After” arrived at 910 ms. A different speaker might pause before speaking or need another chunk before the model emits anything.</p>
+<p>That distinction matters when reading a latency chart. A first word at 910 ms tells us how long the listener waited. It doesn’t mean the GPU spent 910 ms computing the word.</p>
+
+<h2 id="pipeline">3. Three Stages, One Conversation</h2>
+<p>Every stream carries a little history. A microphone packet can end halfway through a sound, a chunk can end halfway through a word, and the next packet has to pick up exactly where the last one stopped.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 316" role="img" aria-label="PCM packets enter the features stage, mel frames go to the encoder stage, encoder frames to the decoder stage and text returns. Each stage has its own thread, scheduler and per-stream state"><defs><marker id="n-pipe-a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0.6 L7.4 4 L0 7.4 z" class="ah"/></marker></defs><text x="4" y="118" class="b" text-anchor="start">packets</text><path d="M4 130 L59 130" class="ln" marker-end="url(#n-pipe-a)"/><rect x="60" y="10" width="206" height="262" class="st"/><text x="72" y="32" class="b" text-anchor="start">Features stage</text><text x="254" y="32" class="s" text-anchor="end">CPU</text><rect x="72" y="46" width="182" height="44" class="bx"/><text x="163" y="65" class="b" text-anchor="middle">SessionScheduler</text><text x="163" y="81" class="s" text-anchor="middle">own thread and queue</text><path d="M163 90 L163 107" class="ln" marker-end="url(#n-pipe-a)"/><rect x="72" y="108" width="182" height="44" class="hl"/><text x="163" y="127" class="b" text-anchor="middle">PCM → mel frames</text><text x="163" y="143" class="s" text-anchor="middle">one batch at a time</text><path d="M163 176 L163 153" class="ln" marker-end="url(#n-pipe-a)"/><path d="M163 152 L163 175" class="ln" marker-end="url(#n-pipe-a)"/><rect x="72" y="176" width="182" height="80" class="ip"/><text x="163" y="196" class="b" text-anchor="middle">state per stream (slot)</text><text x="163" y="216" class="s" text-anchor="middle">unused audio samples</text><rect x="286" y="10" width="206" height="262" class="st"/><text x="298" y="32" class="b" text-anchor="start">Encoder stage</text><text x="480" y="32" class="s" text-anchor="end">GPU</text><rect x="298" y="46" width="182" height="44" class="bx"/><text x="389" y="65" class="b" text-anchor="middle">StreamingSimpleScheduler</text><text x="389" y="81" class="s" text-anchor="middle">own thread and queue</text><path d="M389 90 L389 107" class="ln" marker-end="url(#n-pipe-a)"/><rect x="298" y="108" width="182" height="44" class="hl"/><text x="389" y="127" class="b" text-anchor="middle">mel → encoder frames</text><text x="389" y="143" class="s" text-anchor="middle">one batch at a time</text><path d="M389 176 L389 153" class="ln" marker-end="url(#n-pipe-a)"/><path d="M389 152 L389 175" class="ln" marker-end="url(#n-pipe-a)"/><rect x="298" y="176" width="182" height="80" class="ip"/><text x="389" y="196" class="b" text-anchor="middle">state per stream (slot)</text><text x="389" y="216" class="s" text-anchor="middle">attention cache, 4.48 s</text><text x="389" y="233" class="s" text-anchor="middle">convolution cache</text><path d="M254 130 L297 130" class="ln" marker-end="url(#n-pipe-a)"/><rect x="512" y="10" width="206" height="262" class="st"/><text x="524" y="32" class="b" text-anchor="start">Decoder stage</text><text x="706" y="32" class="s" text-anchor="end">CPU + GPU</text><rect x="524" y="46" width="182" height="44" class="bx"/><text x="615" y="65" class="b" text-anchor="middle">StreamingSimpleScheduler</text><text x="615" y="81" class="s" text-anchor="middle">own thread and queue</text><path d="M615 90 L615 107" class="ln" marker-end="url(#n-pipe-a)"/><rect x="524" y="108" width="182" height="44" class="hl"/><text x="615" y="127" class="b" text-anchor="middle">encoder frames → text</text><text x="615" y="143" class="s" text-anchor="middle">one batch at a time</text><path d="M615 176 L615 153" class="ln" marker-end="url(#n-pipe-a)"/><path d="M615 152 L615 175" class="ln" marker-end="url(#n-pipe-a)"/><rect x="524" y="176" width="182" height="80" class="ip"/><text x="615" y="196" class="b" text-anchor="middle">state per stream (slot)</text><text x="615" y="216" class="s" text-anchor="middle">last token</text><text x="615" y="233" class="s" text-anchor="middle">LSTM state</text><path d="M480 130 L523 130" class="ln" marker-end="url(#n-pipe-a)"/><path d="M615 272 L615 298 L30 298 L30 140" class="ln" marker-end="url(#n-pipe-a)"/><text x="322" y="292" class="s" text-anchor="middle">partial and final text</text></svg></div><figcaption><b>Figure 3.</b> <b>Streaming pipeline.</b> A stream keeps one slot in every stage until it ends.</figcaption></figure>
+<ol>
+<li><strong>Features.</strong> The CPU measures energy in 128 frequency bands every 10 ms. It keeps the samples that overlap the next analysis window, even when that window crosses a packet boundary.</li>
+<li><strong>Encoder.</strong> A full chunk produces four acoustic frames. Each layer keeps recent attention and convolution data on the GPU. The attention cache covers up to 56 previous frames, or 4.48 seconds of context <a class="cite" href="#ref-3">[3]</a>. The encoder can use that history without processing the same speech again.</li>
+<li><strong>Decoder.</strong> The joiner combines the sound in a frame with a prediction based on previous text. Each new token updates the decoder’s memory. A blank moves the search to the next frame. The server sends new text as it becomes available.</li>
+</ol>
+<p>We call the space reserved for one stream in a stage a <em>slot</em>. A slot lasts for the session. A place in a <em>batch</em> lasts for one turn. A thousand open microphones can need a thousand slots while only a few dozen have work ready right now.</p>
+
+<h2 id="optimization">4. Choosing the Next Batch</h2>
+<h3 id="batching">4.1 Wait for Audio Before Taking a Place</h3>
+<p>In a profile with 512 streams, we counted 161,831 turns given to streams by the encoder scheduler. Only <strong>53%</strong> brought a complete chunk. A new packet could put a stream into the batch even when the encoder had too little audio to process.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 224" role="img" aria-label="Only A and C have enough new audio for their next chunk. B and D keep their partial audio.">
+<rect x="4" y="5" width="208" height="32" class="ip"/><text x="108" y="25" class="b" text-anchor="middle">Features</text>
+<path class="ln" d="M212 21H250"/><path class="ah" d="M249 18l7 3 -7 3Z"/>
+<rect x="256" y="5" width="208" height="32" class="hl"/><text x="360" y="25" class="b" text-anchor="middle">Encoder</text>
+<path class="ln" d="M464 21H502"/><path class="ah" d="M501 18l7 3 -7 3Z"/>
+<rect x="508" y="5" width="208" height="32" class="ip"/><text x="612" y="25" class="b" text-anchor="middle">Decoder</text>
+<text x="10" y="96" class="b" text-anchor="start">A · 320 ms</text><rect x="115" y="79" width="320" height="24" class="ip"/><rect x="115" y="79" width="320" height="24" class="hl"/>
+<path class="ln" d="M435 91H544"/><path class="ah" d="M543 88l7 3 -7 3Z"/><rect x="550" y="79" width="155" height="24" class="hl"/><text x="627" y="96" class="b" text-anchor="middle">Stream A</text>
+<text x="10" y="132" class="b" text-anchor="start">B · 100 ms</text><rect x="115" y="115" width="320" height="24" class="ip"/><rect x="115" y="115" width="100" height="24" class="bx"/>
+<text x="445" y="132" class="s" text-anchor="start">wait for 220 ms more</text>
+<text x="10" y="168" class="b" text-anchor="start">C · 320 ms</text><rect x="115" y="151" width="320" height="24" class="ip"/><rect x="115" y="151" width="320" height="24" class="hl"/>
+<path class="ln" d="M435 163H544"/><path class="ah" d="M543 160l7 3 -7 3Z"/><rect x="550" y="151" width="155" height="24" class="hl"/><text x="627" y="168" class="b" text-anchor="middle">Stream C</text>
+<text x="10" y="204" class="b" text-anchor="start">D · 200 ms</text><rect x="115" y="187" width="320" height="24" class="ip"/><rect x="115" y="187" width="200" height="24" class="bx"/>
+<text x="445" y="204" class="s" text-anchor="start">wait for 120 ms more</text>
+<text x="115" y="65" class="s" text-anchor="start">Audio since the last chunk</text>
+<text x="627" y="65" class="b" text-anchor="middle">Next encoder batch</text>
+<path class="st" d="M435 66V220"/>
+</svg></div><figcaption><b>Figure 4.</b> <b>Four open streams, two ready chunks.</b> A and C run together. B and D keep their places in memory and wait for more audio.</figcaption></figure>
+<p>We moved the check into Nemotron’s scheduler. It counts the feature frames still needed for the next chunk. If stream B has only 100 ms, it keeps that audio and leaves room for a stream that can run now.</p>
+<p>There is one important exception. When the client signals the end of the recording, the server processes the remaining audio even if it falls short of a chunk. Otherwise the final syllable could disappear.</p>
+
+<h3 id="order">4.2 Catch Up Without Skipping Ahead</h3>
+<p>Suppose a network stall delays stream C. Three chunks arrive together. C2 needs the encoder state left by C1, and C3 needs the state left by C2. Meanwhile A and B can keep going.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 223" role="img" aria-label="The second batch contains A2, B2 and C1. Each stream advances by at most one chunk per turn.">
+<rect x="4" y="5" width="208" height="32" class="ip"/><text x="108" y="25" class="b" text-anchor="middle">Features</text>
+<path class="ln" d="M212 21H250"/><path class="ah" d="M249 18l7 3 -7 3Z"/>
+<rect x="256" y="5" width="208" height="32" class="hl"/><text x="360" y="25" class="b" text-anchor="middle">Encoder</text>
+<path class="ln" d="M464 21H502"/><path class="ah" d="M501 18l7 3 -7 3Z"/>
+<rect x="508" y="5" width="208" height="32" class="hl"/><text x="612" y="25" class="b" text-anchor="middle">Decoder</text>
+<text x="6" y="109" class="b" text-anchor="start">Stream A</text>
+<rect x="133" y="88" width="115" height="29" class="bx"/><text x="190" y="107" class="b" text-anchor="middle">A1</text>
+<rect x="281" y="88" width="115" height="29" class="hl"/><text x="338" y="107" class="b" text-anchor="middle">A2</text>
+<path class="ln" d="M248 102H275"/><path class="ah" d="M274 99l7 3 -7 3Z"/>
+<rect x="429" y="88" width="115" height="29" class="bx"/><text x="486" y="107" class="b" text-anchor="middle">A3</text>
+<path class="ln" d="M396 102H423"/><path class="ah" d="M422 99l7 3 -7 3Z"/>
+<text x="6" y="152" class="b" text-anchor="start">Stream B</text>
+<rect x="133" y="131" width="115" height="29" class="bx"/><text x="190" y="150" class="b" text-anchor="middle">B1</text>
+<rect x="281" y="131" width="115" height="29" class="hl"/><text x="338" y="150" class="b" text-anchor="middle">B2</text>
+<path class="ln" d="M248 145H275"/><path class="ah" d="M274 142l7 3 -7 3Z"/>
+<rect x="577" y="131" width="115" height="29" class="bx"/><text x="634" y="150" class="b" text-anchor="middle">B3</text>
+<path class="ln" d="M396 145H571"/><path class="ah" d="M570 142l7 3 -7 3Z"/>
+<text x="6" y="195" class="b" text-anchor="start">Stream C</text>
+<rect x="281" y="174" width="115" height="29" class="hl"/><text x="338" y="193" class="b" text-anchor="middle">C1</text>
+<rect x="429" y="174" width="115" height="29" class="bx"/><text x="486" y="193" class="b" text-anchor="middle">C2</text>
+<path class="ln" d="M396 188H423"/><path class="ah" d="M422 185l7 3 -7 3Z"/>
+<rect x="577" y="174" width="115" height="29" class="bx"/><text x="634" y="193" class="b" text-anchor="middle">C3</text>
+<path class="ln" d="M544 188H571"/><path class="ah" d="M570 185l7 3 -7 3Z"/>
+<text x="190" y="66" class="b" text-anchor="middle">Turn 1</text>
+<text x="338" y="66" class="b" text-anchor="middle">Turn 2</text>
+<text x="486" y="66" class="b" text-anchor="middle">Turn 3</text>
+<text x="634" y="66" class="b" text-anchor="middle">Turn 4</text>
+<rect x="271" y="73" width="135" height="142" class="st"/>
+</svg></div><figcaption><b>Figure 5.</b> <b>One chunk per stream per turn.</b> Arrows follow the state of a single stream. The highlighted column shows a batch. C joins late and starts with its own first chunk.</figcaption></figure>
+<p>The encoder and decoder each take at most one chunk from a stream per scheduling turn. C gets another turn for its next chunk. The three stages can work at the same time, so the CPU can prepare new features while the encoder and decoder handle earlier audio.</p>
+
+<h3 id="graphs">4.3 Reuse the GPU Work Across Batches</h3>
+<p>When 11 microphones are ready now and 12 are ready a moment later, the model does almost the same work. But changing a tensor’s dimensions can force ggml to build a new graph, the list of operations that runs on the GPU. In the 512-stream profile, we counted <strong>1,369 encoder graph builds</strong> across 4,093 calls.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 240" role="img" aria-label="Batches with nine, eleven and twelve streams reuse a graph for twelve rows. Thirteen streams use a sixteen-row graph.">
+<rect x="4" y="5" width="208" height="32" class="ip"/><text x="108" y="25" class="b" text-anchor="middle">Features</text>
+<path class="ln" d="M212 21H250"/><path class="ah" d="M249 18l7 3 -7 3Z"/>
+<rect x="256" y="5" width="208" height="32" class="hl"/><text x="360" y="25" class="b" text-anchor="middle">Encoder</text>
+<path class="ln" d="M464 21H502"/><path class="ah" d="M501 18l7 3 -7 3Z"/>
+<rect x="508" y="5" width="208" height="32" class="hl"/><text x="612" y="25" class="b" text-anchor="middle">Decoder</text>
+<text x="12" y="67" class="b" text-anchor="start">Ready streams</text>
+<text x="295" y="67" class="b" text-anchor="start">GPU batch</text>
+<text x="658" y="67" class="b" text-anchor="middle">Graph</text>
+<text x="63" y="99" class="b" text-anchor="middle">9</text><path class="ln" d="M130 94H184"/><path class="ah" d="M183 91l7 3 -7 3Z"/>
+<rect x="194" y="81" width="20" height="25" class="hl"/>
+<rect x="217" y="81" width="20" height="25" class="hl"/>
+<rect x="240" y="81" width="20" height="25" class="hl"/>
+<rect x="263" y="81" width="20" height="25" class="hl"/>
+<rect x="286" y="81" width="20" height="25" class="hl"/>
+<rect x="309" y="81" width="20" height="25" class="hl"/>
+<rect x="332" y="81" width="20" height="25" class="hl"/>
+<rect x="355" y="81" width="20" height="25" class="hl"/>
+<rect x="378" y="81" width="20" height="25" class="hl"/>
+<rect x="401" y="81" width="20" height="25" class="pd"/>
+<rect x="424" y="81" width="20" height="25" class="pd"/>
+<rect x="447" y="81" width="20" height="25" class="pd"/>
+<text x="658" y="99" class="b" text-anchor="middle">12 rows</text>
+<text x="63" y="136" class="b" text-anchor="middle">11</text><path class="ln" d="M130 131H184"/><path class="ah" d="M183 128l7 3 -7 3Z"/>
+<rect x="194" y="118" width="20" height="25" class="hl"/>
+<rect x="217" y="118" width="20" height="25" class="hl"/>
+<rect x="240" y="118" width="20" height="25" class="hl"/>
+<rect x="263" y="118" width="20" height="25" class="hl"/>
+<rect x="286" y="118" width="20" height="25" class="hl"/>
+<rect x="309" y="118" width="20" height="25" class="hl"/>
+<rect x="332" y="118" width="20" height="25" class="hl"/>
+<rect x="355" y="118" width="20" height="25" class="hl"/>
+<rect x="378" y="118" width="20" height="25" class="hl"/>
+<rect x="401" y="118" width="20" height="25" class="hl"/>
+<rect x="424" y="118" width="20" height="25" class="hl"/>
+<rect x="447" y="118" width="20" height="25" class="pd"/>
+<text x="658" y="136" class="b" text-anchor="middle">12 rows</text>
+<text x="63" y="173" class="b" text-anchor="middle">12</text><path class="ln" d="M130 168H184"/><path class="ah" d="M183 165l7 3 -7 3Z"/>
+<rect x="194" y="155" width="20" height="25" class="hl"/>
+<rect x="217" y="155" width="20" height="25" class="hl"/>
+<rect x="240" y="155" width="20" height="25" class="hl"/>
+<rect x="263" y="155" width="20" height="25" class="hl"/>
+<rect x="286" y="155" width="20" height="25" class="hl"/>
+<rect x="309" y="155" width="20" height="25" class="hl"/>
+<rect x="332" y="155" width="20" height="25" class="hl"/>
+<rect x="355" y="155" width="20" height="25" class="hl"/>
+<rect x="378" y="155" width="20" height="25" class="hl"/>
+<rect x="401" y="155" width="20" height="25" class="hl"/>
+<rect x="424" y="155" width="20" height="25" class="hl"/>
+<rect x="447" y="155" width="20" height="25" class="hl"/>
+<text x="658" y="173" class="b" text-anchor="middle">12 rows</text>
+<text x="63" y="210" class="b" text-anchor="middle">13</text><path class="ln" d="M130 205H184"/><path class="ah" d="M183 202l7 3 -7 3Z"/>
+<rect x="194" y="192" width="20" height="25" class="hl"/>
+<rect x="217" y="192" width="20" height="25" class="hl"/>
+<rect x="240" y="192" width="20" height="25" class="hl"/>
+<rect x="263" y="192" width="20" height="25" class="hl"/>
+<rect x="286" y="192" width="20" height="25" class="hl"/>
+<rect x="309" y="192" width="20" height="25" class="hl"/>
+<rect x="332" y="192" width="20" height="25" class="hl"/>
+<rect x="355" y="192" width="20" height="25" class="hl"/>
+<rect x="378" y="192" width="20" height="25" class="hl"/>
+<rect x="401" y="192" width="20" height="25" class="hl"/>
+<rect x="424" y="192" width="20" height="25" class="hl"/>
+<rect x="447" y="192" width="20" height="25" class="hl"/>
+<rect x="470" y="192" width="20" height="25" class="hl"/>
+<rect x="493" y="192" width="20" height="25" class="pd"/>
+<rect x="516" y="192" width="20" height="25" class="pd"/>
+<rect x="539" y="192" width="20" height="25" class="pd"/>
+<text x="658" y="210" class="b" text-anchor="middle">16 rows</text>
+<rect x="597" y="76" width="117" height="111" class="st"/><rect x="597" y="191" width="117" height="38" class="st"/>
+</svg></div><figcaption><b>Figure 6.</b> <b>Four arrivals, two graph sizes.</b> Yellow rows carry real chunks. Hatched rows fill the shape. The server ignores their output.</figcaption></figure>
+<p>We round the number of rows up to one of a small set of sizes. For example, nine streams can use a graph built for twelve. Three rows carry silence and produce no user text. The scheduler can start immediately, without waiting for three more speakers.</p>
+<p>Extra rows cost some computation. The benefit is that successive batches can reuse the same graph and its buffers. This also matters in the decoder, where the number of active streams changes as different speakers produce tokens.</p>
+<p>At 1,024 streams, applying the same sizing rule to the decoder lowered peak GPU memory from <strong>20.4 to 16.3 GiB</strong>. Final P95 moved from 134 to 135 ms in those two runs. The clear gain here was memory.</p>
+
+<h2 id="benchmark">5. How We Measured</h2>
+<p>We opened one WebSocket per stream and sent audio at speaking speed. Clients kept sending packets while waiting for text. Each stream played successive LibriSpeech test-clean utterances <a class="cite" href="#ref-4">[4]</a> without closing its session between utterances.</p>
+<div class="table-scroll"><table>
+<thead><tr><th>Test setup</th><th>Configuration</th></tr></thead>
+<tbody>
+<tr><td>Machine</td><td>One RTX 4090 with 24 GB of VRAM on a shared Linux host rented through VKong. AMD EPYC 7742, CPU quota equivalent to 30.6 cores.</td></tr>
+<tr><td>GPU</td><td>450 W power limit, CUDA Toolkit 12.8, driver 595.99.02. Power readings below cover the GPU board.</td></tr>
+<tr><td>Serving</td><td>One server instance and one model replica at a time. Client and server ran on the same host.</td></tr>
+<tr><td>Input</td><td>16 kHz mono, 100 ms packets, right context 3, 320 ms model chunks.</td></tr>
+<tr><td>Load test</td><td>Q8 GGUF, 1,024 slots per stage, maximum batch size 128.</td></tr>
+<tr><td>Audio per stream</td><td>60 seconds in sections 6.1 and 6.2, 40 seconds in the comparisons of 6.3 and 6.4</td></tr>
+</tbody></table></div>
+<h3 id="sla">5.1 What Counts as a Pass?</h3>
+<p>For <strong>first text</strong>, the clock starts with the audio, including any silence before speech. It stops at the first non-empty response. For <strong>final text</strong>, the clock starts when the client signals the end of audio and stops when the final transcript arrives. The first-text clock includes the start of the session, even when the first word arrives during warm-up.</p>
+<p>We require both P95 values to stay within one second. We also check that clients send on time, the server processes the incoming audio, and individual streams keep up. A fast average can hide a microphone that stopped receiving service.</p>
+
+<h2 id="results">6. What the Listener Waits For</h2>
+<h3 id="continuous">6.1 One RTX 4090, Up to 1,024 Live Streams</h3>
+<p>We tested four loads, from 640 to 1,024 streams, one run each. After a 15-second warm-up, every stream sent <strong>60 seconds of audio</strong> without a pause. That is long enough to see a server fall behind quickly, but too short to rule out a slow decline over several minutes. Read the numbers in this section and the next as a one-minute result.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 239" role="img" aria-label="First text P95 rises from 1,321 to 1,368 ms and final text P95 rises from 43 to 135 ms between 640 and 1,024 streams.">
+<text x="46" y="18" class="b" text-anchor="start">First text · P95</text>
+<path class="gd" d="M46 190h292"/><text x="40" y="194" class="s" text-anchor="end">0</text>
+<path class="gd" d="M46 140h292"/><text x="40" y="144" class="s" text-anchor="end">500</text>
+<path class="gd" d="M46 90h292"/><text x="40" y="94" class="s" text-anchor="end">1,000</text>
+<path class="gd" d="M46 40h292"/><text x="40" y="44" class="s" text-anchor="end">1,500</text>
+<path class="st" d="M46 90h292"/>
+<rect x="62" y="57.900000000000006" width="43" height="132.1" class="ip"/><text x="83" y="51.900000000000006" class="b" text-anchor="middle">1,321</text><text x="83" y="209" class="s" text-anchor="middle">640</text>
+<rect x="134" y="57.5" width="43" height="132.5" class="ip"/><text x="155" y="51.5" class="b" text-anchor="middle">1,325</text><text x="155" y="209" class="s" text-anchor="middle">768</text>
+<rect x="206" y="56.0" width="43" height="134.0" class="ip"/><text x="227" y="50.0" class="b" text-anchor="middle">1,340</text><text x="227" y="209" class="s" text-anchor="middle">896</text>
+<rect x="278" y="53.19999999999999" width="43" height="136.8" class="ip"/><text x="299" y="47.19999999999999" class="b" text-anchor="middle">1,368</text><text x="299" y="209" class="s" text-anchor="middle">1,024</text>
+<text x="192" y="230" class="s" text-anchor="middle">Live streams</text><text x="337" y="18" class="s" text-anchor="end">ms</text>
+<text x="406" y="18" class="b" text-anchor="start">Final text · P95</text>
+<path class="gd" d="M406 190h292"/><text x="400" y="194" class="s" text-anchor="end">0</text>
+<path class="gd" d="M406 140h292"/><text x="400" y="144" class="s" text-anchor="end">50</text>
+<path class="gd" d="M406 90h292"/><text x="400" y="94" class="s" text-anchor="end">100</text>
+<path class="gd" d="M406 40h292"/><text x="400" y="44" class="s" text-anchor="end">150</text>
+<rect x="422" y="147.0" width="43" height="43.0" class="hl"/><text x="443" y="141.0" class="b" text-anchor="middle">43</text><text x="443" y="209" class="s" text-anchor="middle">640</text>
+<rect x="494" y="136.0" width="43" height="54.0" class="hl"/><text x="515" y="130.0" class="b" text-anchor="middle">54</text><text x="515" y="209" class="s" text-anchor="middle">768</text>
+<rect x="566" y="102.0" width="43" height="88.0" class="hl"/><text x="587" y="96.0" class="b" text-anchor="middle">88</text><text x="587" y="209" class="s" text-anchor="middle">896</text>
+<rect x="638" y="55.0" width="43" height="135.0" class="hl"/><text x="659" y="49.0" class="b" text-anchor="middle">135</text><text x="659" y="209" class="s" text-anchor="middle">1,024</text>
+<text x="552" y="230" class="s" text-anchor="middle">Live streams</text><text x="697" y="18" class="s" text-anchor="end">ms</text>
+</svg></div><figcaption><b>Figure 7.</b> <b>Two clocks, both in milliseconds.</b> The left axis goes to 1,500 ms and the right to 150 ms. The dashed line marks the one-second target for first text.</figcaption></figure>
+<div class="table-scroll"><table>
+<thead><tr><th>Streams</th><th class="num">First P50</th><th class="num">First P95 ↓</th><th class="num">Final P95 ↓</th><th class="num">Final P99 ↓</th><th class="num">WER</th></tr></thead>
+<tbody>
+<tr><td>640</td><td class="num">910 ms</td><td class="num">1,321 ms</td><td class="num">43 ms</td><td class="num">52 ms</td><td class="num">3.39%</td></tr>
+<tr><td>768</td><td class="num">920 ms</td><td class="num">1,325 ms</td><td class="num">54 ms</td><td class="num">69 ms</td><td class="num">3.41%</td></tr>
+<tr><td>896</td><td class="num">920 ms</td><td class="num">1,340 ms</td><td class="num">88 ms</td><td class="num">120 ms</td><td class="num">3.41%</td></tr>
+<tr><td>1,024</td><td class="num">920 ms</td><td class="num">1,368 ms</td><td class="num">135 ms</td><td class="num">175 ms</td><td class="num">3.38%</td></tr>
+</tbody></table></div>
+<p>At 1,024 streams, the server received over 17 minutes of audio every second. All streams kept pace in this run, with no failed requests. But <strong>every row missed the first-text target</strong>. At 640 streams it was already 321 ms over the limit. Adding 384 more streams increased it by only 47 ms.</p>
+<p>The fourth chunk becomes available around 1.3 seconds in Figure 2. The first-text results cluster near that boundary. To tell how much of the delay came from silence, word length or the server, we would need to align each recording’s speech onset with its first emitted token.</p>
+
+<h3 id="resources">6.2 What One Server Used</h3>
+<div class="table-scroll"><table>
+<thead><tr><th>Streams</th><th class="num">CPU cores<br>mean</th><th class="num">RAM peak<br>GiB</th><th class="num">VRAM peak<br>GiB</th><th class="num">GPU use</th><th class="num">Power<br>mean / peak</th></tr></thead>
+<tbody>
+<tr><td>640</td><td class="num">3.8</td><td class="num">1.36</td><td class="num">14.96</td><td class="num">96%</td><td class="num">208 / 209 W</td></tr>
+<tr><td>768</td><td class="num">4.2</td><td class="num">1.64</td><td class="num">16.26</td><td class="num">95%</td><td class="num">223 / 228 W</td></tr>
+<tr><td>896</td><td class="num">4.0</td><td class="num">1.71</td><td class="num">16.26</td><td class="num">95%</td><td class="num">248 / 266 W</td></tr>
+<tr><td>1,024</td><td class="num">4.3</td><td class="num">1.79</td><td class="num">16.26</td><td class="num">94%</td><td class="num">267 / 269 W</td></tr>
+</tbody></table></div>
+<p>Why does VRAM barely change across the last three rows? We reserved 1,024 slots even when fewer people were speaking. Each slot needs room for the encoder’s history. Q8 compresses the weights, but the attention and convolution caches still hold 32-bit values. For a smaller deployment, size the slots for the number of open sessions you expect.</p>
+
+<h3 id="comparison">6.3 vwedjat and nemo.cpp at the Same Stream Count</h3>
+<p>We ran each server separately on one RTX 4090 with one model instance and eight spare slots. Both received the same LibriSpeech audio in 100 ms packets at speaking speed, with 320 ms model chunks. These runs are shorter than the ones above: <strong>40 seconds of audio per stream</strong> after a 15-second warm-up, one run per load. We kept them short so that we could try several settings for each server.</p>
+<p>Both servers used Nemotron 3.5 ASR 0.6B in Q8. vwedjat used NVIDIA’s standard GGUF throughout. NeMo-Speech.cpp (nemo.cpp) <a class="cite" href="#ref-5">[5]</a> used the same file through 128 streams and a planar Q8 conversion of the same checkpoint at 256, 384 and 512 streams.</p>
+<p>Each row shows one tuning run per server. Bold marks lower latency or resource use. We report word error rate (WER) to check transcription accuracy under load. First text is measured from the start of audio. Final text is measured from the end of audio.</p>
+<figure class="fig" id="fig-8"><div class="fig-box"><svg viewBox="0 0 820 294" role="img" aria-label="Final text P95 and peak VRAM in Q8. nemo.cpp stays under one second up to 384 streams and takes 1,073 ms at 512. vwedjat takes 31 ms at 512 and 143 ms at 1,024 streams."><rect x="54" y="6" width="16" height="4" fill="#c8102e"/><text x="76" y="12" class="s" text-anchor="start">vwedjat</text><rect x="154" y="6" width="16" height="4" fill="#1f5fa8"/><text x="176" y="12" class="s" text-anchor="start">nemo.cpp</text><circle cx="290" cy="8" r="3.6" fill="white" stroke="#1f5fa8" stroke-width="1.8"/><text x="300" y="12" class="s" text-anchor="start">streams fell behind</text><path d="M428 8h22" class="st"/><text x="458" y="12" class="s" text-anchor="start">1 s target</text><text x="54" y="34" class="b" text-anchor="start">Final text, P95</text><path class="gd" d="M54 250.0h330"/><text x="47" y="254.0" class="s" text-anchor="end">0 s</text><path class="gd" d="M54 216.0h330"/><text x="47" y="220.0" class="s" text-anchor="end">0.2 s</text><path class="gd" d="M54 182.0h330"/><text x="47" y="186.0" class="s" text-anchor="end">0.4 s</text><path class="gd" d="M54 148.0h330"/><text x="47" y="152.0" class="s" text-anchor="end">0.6 s</text><path class="gd" d="M54 114.0h330"/><text x="47" y="118.0" class="s" text-anchor="end">0.8 s</text><path class="st" d="M54 80.0h330"/><text x="47" y="84.0" class="s" text-anchor="end">1 s</text><path class="gd" d="M54 46.0h330"/><text x="47" y="50.0" class="s" text-anchor="end">1.2 s</text><text x="66.0" y="268" class="s" text-anchor="middle">1</text><text x="104.25" y="268" class="s" text-anchor="middle">16</text><text x="142.5" y="268" class="s" text-anchor="middle">64</text><text x="180.75" y="268" class="s" text-anchor="middle">128</text><text x="219.0" y="268" class="s" text-anchor="middle">256</text><text x="257.25" y="268" class="s" text-anchor="middle">384</text><text x="295.5" y="268" class="s" text-anchor="middle">512</text><text x="333.75" y="268" class="s" text-anchor="middle">768</text><text x="372.0" y="268" class="s" text-anchor="middle">1,024</text><text x="219" y="287" class="s" text-anchor="middle">Open streams</text><polyline points="66.0,248.77 104.25,247.69 142.5,247.35 180.75,247.16 219.0,246.32 257.25,245.58 295.5,244.65 333.75,241.02 372.0,225.71" fill="none" stroke="#c8102e" stroke-width="2" stroke-linejoin="round"/><circle cx="66.0" cy="248.77" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1 streams · 7 ms</title></circle><circle cx="104.25" cy="247.69" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 16 streams · 14 ms</title></circle><circle cx="142.5" cy="247.35" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 64 streams · 16 ms</title></circle><circle cx="180.75" cy="247.16" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 128 streams · 17 ms</title></circle><circle cx="219.0" cy="246.32" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 256 streams · 22 ms</title></circle><circle cx="257.25" cy="245.58" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 384 streams · 26 ms</title></circle><circle cx="295.5" cy="244.65" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 512 streams · 31 ms</title></circle><circle cx="333.75" cy="241.02" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 768 streams · 53 ms</title></circle><circle cx="372.0" cy="225.71" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1,024 streams · 143 ms</title></circle><polyline points="66.0,247.7 104.25,247.47 142.5,241.74 180.75,240.18 219.0,240.0 257.25,221.97 295.5,67.59" fill="none" stroke="#1f5fa8" stroke-width="2" stroke-linejoin="round"/><circle cx="66.0" cy="247.7" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 1 streams · 14 ms</title></circle><circle cx="104.25" cy="247.47" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 16 streams · 15 ms</title></circle><circle cx="142.5" cy="241.74" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 64 streams · 49 ms</title></circle><circle cx="180.75" cy="240.18" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 128 streams · 58 ms</title></circle><circle cx="219.0" cy="240.0" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 256 streams · 59 ms</title></circle><circle cx="257.25" cy="221.97" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 384 streams · 165 ms</title></circle><circle cx="295.5" cy="67.59" r="3.6" stroke="#1f5fa8" stroke-width="1.8" fill="white"><title>nemo.cpp · 512 streams · 1,073 ms</title></circle><text x="466" y="34" class="b" text-anchor="start">Peak VRAM, GiB</text><path class="gd" d="M466 250.0h330"/><text x="459" y="254.0" class="s" text-anchor="end">0</text><path class="gd" d="M466 209.2h330"/><text x="459" y="213.2" class="s" text-anchor="end">4</text><path class="gd" d="M466 168.4h330"/><text x="459" y="172.4" class="s" text-anchor="end">8</text><path class="gd" d="M466 127.6h330"/><text x="459" y="131.6" class="s" text-anchor="end">12</text><path class="gd" d="M466 86.8h330"/><text x="459" y="90.8" class="s" text-anchor="end">16</text><path class="gd" d="M466 46.0h330"/><text x="459" y="50.0" class="s" text-anchor="end">20</text><text x="478.0" y="268" class="s" text-anchor="middle">1</text><text x="516.25" y="268" class="s" text-anchor="middle">16</text><text x="554.5" y="268" class="s" text-anchor="middle">64</text><text x="592.75" y="268" class="s" text-anchor="middle">128</text><text x="631.0" y="268" class="s" text-anchor="middle">256</text><text x="669.25" y="268" class="s" text-anchor="middle">384</text><text x="707.5" y="268" class="s" text-anchor="middle">512</text><text x="745.75" y="268" class="s" text-anchor="middle">768</text><text x="784.0" y="268" class="s" text-anchor="middle">1,024</text><text x="631" y="287" class="s" text-anchor="middle">Open streams</text><polyline points="478.0,232.05 516.25,229.94 554.5,221.59 592.75,213.7 631.0,195.45 669.25,180.47 707.5,151.47 745.75,114.23 784.0,95.61" fill="none" stroke="#c8102e" stroke-width="2" stroke-linejoin="round"/><circle cx="478.0" cy="232.05" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1 streams · 1.8 GiB</title></circle><circle cx="516.25" cy="229.94" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 16 streams · 2.0 GiB</title></circle><circle cx="554.5" cy="221.59" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 64 streams · 2.8 GiB</title></circle><circle cx="592.75" cy="213.7" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 128 streams · 3.6 GiB</title></circle><circle cx="631.0" cy="195.45" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 256 streams · 5.3 GiB</title></circle><circle cx="669.25" cy="180.47" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 384 streams · 6.8 GiB</title></circle><circle cx="707.5" cy="151.47" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 512 streams · 9.7 GiB</title></circle><circle cx="745.75" cy="114.23" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 768 streams · 13.3 GiB</title></circle><circle cx="784.0" cy="95.61" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1,024 streams · 15.1 GiB</title></circle><polyline points="478.0,231.31 516.25,228.05 554.5,219.74 592.75,210.61 631.0,190.39 669.25,160.77 707.5,165.97" fill="none" stroke="#1f5fa8" stroke-width="2" stroke-linejoin="round"/><circle cx="478.0" cy="231.31" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 1 streams · 1.8 GiB</title></circle><circle cx="516.25" cy="228.05" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 16 streams · 2.2 GiB</title></circle><circle cx="554.5" cy="219.74" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 64 streams · 3.0 GiB</title></circle><circle cx="592.75" cy="210.61" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 128 streams · 3.9 GiB</title></circle><circle cx="631.0" cy="190.39" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 256 streams · 5.8 GiB</title></circle><circle cx="669.25" cy="160.77" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 384 streams · 8.7 GiB</title></circle><circle cx="707.5" cy="165.97" r="3.6" stroke="#1f5fa8" stroke-width="1.8" fill="white"><title>nemo.cpp · 512 streams · 8.2 GiB</title></circle></svg></div><figcaption><b>Figure 8.</b> <b>vwedjat and nemo.cpp, Q8.</b> Lower is better in both panels. The stream counts are the ones we tested, spaced evenly. nemo.cpp has no point after 512 because it fell behind there.</figcaption></figure>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Streams</th><th colspan="2" scope="colgroup">First P95 (s)</th><th colspan="2" scope="colgroup">Final P95 (ms)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num">0.91</td><td class="num">0.91</td><td class="num"><strong>7</strong></td><td class="num">14</td></tr>
+<tr><td>16</td><td class="num">1.31</td><td class="num">1.31</td><td class="num"><strong>14</strong></td><td class="num">15</td></tr>
+<tr><td>64</td><td class="num">1.31</td><td class="num">1.31</td><td class="num"><strong>16</strong></td><td class="num">49</td></tr>
+<tr><td>128</td><td class="num">1.31</td><td class="num">1.31</td><td class="num"><strong>17</strong></td><td class="num">58</td></tr>
+<tr><td>256</td><td class="num">1.32</td><td class="num">1.32</td><td class="num"><strong>22</strong></td><td class="num">59</td></tr>
+<tr><td>384</td><td class="num"><strong>1.31</strong></td><td class="num">1.62</td><td class="num"><strong>26</strong></td><td class="num">165</td></tr>
+<tr><td>512</td><td class="num"><strong>1.32</strong></td><td class="num">1.50</td><td class="num"><strong>31</strong></td><td class="num">1,073</td></tr>
+</tbody></table></div>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Streams</th><th colspan="2" scope="colgroup">Final P99 (ms)</th><th colspan="2" scope="colgroup">Word error rate (%)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num"><strong>7</strong></td><td class="num">14</td><td class="num">4.79</td><td class="num">4.79</td></tr>
+<tr><td>16</td><td class="num"><strong>14</strong></td><td class="num">19</td><td class="num">4.20</td><td class="num">4.32</td></tr>
+<tr><td>64</td><td class="num"><strong>17</strong></td><td class="num">71</td><td class="num">3.69</td><td class="num">3.72</td></tr>
+<tr><td>128</td><td class="num"><strong>19</strong></td><td class="num">72</td><td class="num">3.44</td><td class="num">3.45</td></tr>
+<tr><td>256</td><td class="num"><strong>27</strong></td><td class="num">65</td><td class="num">3.44</td><td class="num">3.45</td></tr>
+<tr><td>384</td><td class="num"><strong>32</strong></td><td class="num">273</td><td class="num">3.39</td><td class="num">3.40</td></tr>
+<tr><td>512</td><td class="num"><strong>38</strong></td><td class="num">1,410</td><td class="num">3.41</td><td class="num">3.44</td></tr>
+</tbody></table></div>
+<h4>Resource use at the same loads</h4>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Streams</th><th colspan="2" scope="colgroup">Mean CPU cores</th><th colspan="2" scope="colgroup">Mean GPU power (W)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num">0.0</td><td class="num">0.0</td><td class="num">67</td><td class="num">67</td></tr>
+<tr><td>16</td><td class="num">0.2</td><td class="num">0.2</td><td class="num">83</td><td class="num"><strong>80</strong></td></tr>
+<tr><td>64</td><td class="num">0.9</td><td class="num"><strong>0.7</strong></td><td class="num"><strong>132</strong></td><td class="num">133</td></tr>
+<tr><td>128</td><td class="num">1.3</td><td class="num"><strong>0.9</strong></td><td class="num">161</td><td class="num"><strong>151</strong></td></tr>
+<tr><td>256</td><td class="num">1.8</td><td class="num">1.8</td><td class="num"><strong>173</strong></td><td class="num">182</td></tr>
+<tr><td>384</td><td class="num">2.5</td><td class="num">2.5</td><td class="num">179</td><td class="num"><strong>142</strong></td></tr>
+<tr><td>512</td><td class="num">3.0</td><td class="num"><strong>2.7</strong></td><td class="num">192</td><td class="num"><strong>185</strong></td></tr>
+</tbody></table></div>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Streams</th><th colspan="2" scope="colgroup">Peak RAM (MiB)</th><th colspan="2" scope="colgroup">Peak VRAM (MiB)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num"><strong>638</strong></td><td class="num">710</td><td class="num"><strong>1,802</strong></td><td class="num">1,876</td></tr>
+<tr><td>16</td><td class="num"><strong>675</strong></td><td class="num">791</td><td class="num"><strong>2,014</strong></td><td class="num">2,204</td></tr>
+<tr><td>64</td><td class="num"><strong>825</strong></td><td class="num">963</td><td class="num"><strong>2,852</strong></td><td class="num">3,038</td></tr>
+<tr><td>128</td><td class="num"><strong>876</strong></td><td class="num">886</td><td class="num"><strong>3,644</strong></td><td class="num">3,954</td></tr>
+<tr><td>256</td><td class="num"><strong>1,015</strong></td><td class="num">1,026</td><td class="num"><strong>5,476</strong></td><td class="num">5,984</td></tr>
+<tr><td>384</td><td class="num"><strong>1,103</strong></td><td class="num">2,278</td><td class="num"><strong>6,980</strong></td><td class="num">8,958</td></tr>
+<tr><td>512</td><td class="num"><strong>1,364</strong></td><td class="num">1,529</td><td class="num">9,892</td><td class="num"><strong>8,436</strong></td></tr>
+</tbody></table></div>
+<p>For each server we selected settings with no failed streams, no reported lagging streams and final P95 within one second. Among settings within 5 ms or 10% of the fastest final P95, whichever margin was larger, we chose the lowest mean GPU power. At 512 streams no tested nemo.cpp setting met those checks, so the table shows its lowest final P95 there. Only vwedjat reported per-stream processing progress.</p>
+<p>The vwedjat batch limits in row order were 16, 16, 64, 32, 32, 64 and 128. For nemo.cpp the limit was 1,024 through 384 streams and 64 at 512. Its ingress and queue delays were both zero through 64 streams, 5 and 1 ms at 128 and 256, and 20 and 5 ms at 384 and 512.</p>
+<p>Both servers exceeded one second to first text at P95 at every shared load from 16 streams up. A 40-second run compares the two servers under the same load. It does not prove that either one would hold that load for longer.</p>
+
+<h3 id="fp32">6.4 vwedjat and SGLang-Omni in FP32</h3>
+<p>We ran one instance of each server separately on the same RTX 4090 using FP32 weights. The client sent the same audio in 100 ms packets over each server’s native WebSocket protocol. The runs have the same length as in section 6.3.</p>
+<p>At 64 streams, first text arrived in 1.31 s at P95 on vwedjat and 1.43 s on SGLang-Omni <a class="cite" href="#ref-5">[5]</a>. After audio ended, final P95 was 25 ms and 719 ms respectively. Both exceeded the one-second first-text target.</p>
+<figure class="fig" id="fig-9"><div class="fig-box"><svg viewBox="0 0 820 294" role="img" aria-label="Final text P95 and peak VRAM in FP32. SGLang-Omni takes 719 ms at 64 streams and 37.9 seconds at 128. vwedjat takes 29 ms at 128 and 252 ms at 1,024 streams."><rect x="54" y="6" width="16" height="4" fill="#c8102e"/><text x="76" y="12" class="s" text-anchor="start">vwedjat</text><rect x="154" y="6" width="16" height="4" fill="#1f5fa8"/><text x="176" y="12" class="s" text-anchor="start">SGLang-Omni</text><circle cx="290" cy="8" r="3.6" fill="white" stroke="#1f5fa8" stroke-width="1.8"/><text x="300" y="12" class="s" text-anchor="start">streams fell behind</text><path d="M428 8h22" class="st"/><text x="458" y="12" class="s" text-anchor="start">1 s target</text><text x="54" y="34" class="b" text-anchor="start">Final text, P95</text><path class="gd" d="M54 250.0h330"/><text x="47" y="254.0" class="s" text-anchor="end">0 s</text><path class="gd" d="M54 216.0h330"/><text x="47" y="220.0" class="s" text-anchor="end">0.2 s</text><path class="gd" d="M54 182.0h330"/><text x="47" y="186.0" class="s" text-anchor="end">0.4 s</text><path class="gd" d="M54 148.0h330"/><text x="47" y="152.0" class="s" text-anchor="end">0.6 s</text><path class="gd" d="M54 114.0h330"/><text x="47" y="118.0" class="s" text-anchor="end">0.8 s</text><path class="st" d="M54 80.0h330"/><text x="47" y="84.0" class="s" text-anchor="end">1 s</text><path class="gd" d="M54 46.0h330"/><text x="47" y="50.0" class="s" text-anchor="end">1.2 s</text><text x="66.0" y="268" class="s" text-anchor="middle">1</text><text x="104.25" y="268" class="s" text-anchor="middle">16</text><text x="142.5" y="268" class="s" text-anchor="middle">64</text><text x="180.75" y="268" class="s" text-anchor="middle">128</text><text x="219.0" y="268" class="s" text-anchor="middle">256</text><text x="257.25" y="268" class="s" text-anchor="middle">384</text><text x="295.5" y="268" class="s" text-anchor="middle">512</text><text x="333.75" y="268" class="s" text-anchor="middle">768</text><text x="372.0" y="268" class="s" text-anchor="middle">1,024</text><text x="219" y="287" class="s" text-anchor="middle">Open streams</text><polyline points="66.0,248.13 104.25,246.31 142.5,245.82 180.75,245.07 219.0,243.53 257.25,242.79 295.5,241.92 333.75,235.88 372.0,207.25" fill="none" stroke="#c8102e" stroke-width="2" stroke-linejoin="round"/><circle cx="66.0" cy="248.13" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1 streams · 11 ms</title></circle><circle cx="104.25" cy="246.31" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 16 streams · 22 ms</title></circle><circle cx="142.5" cy="245.82" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 64 streams · 25 ms</title></circle><circle cx="180.75" cy="245.07" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 128 streams · 29 ms</title></circle><circle cx="219.0" cy="243.53" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 256 streams · 38 ms</title></circle><circle cx="257.25" cy="242.79" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 384 streams · 42 ms</title></circle><circle cx="295.5" cy="241.92" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 512 streams · 48 ms</title></circle><circle cx="333.75" cy="235.88" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 768 streams · 83 ms</title></circle><circle cx="372.0" cy="207.25" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1,024 streams · 252 ms</title></circle><polyline points="66.0,246.29 104.25,241.24 142.5,127.74 180.75,46.0" fill="none" stroke="#1f5fa8" stroke-width="2" stroke-linejoin="round"/><circle cx="66.0" cy="246.29" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 1 streams · 22 ms</title></circle><circle cx="104.25" cy="241.24" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 16 streams · 52 ms</title></circle><circle cx="142.5" cy="127.74" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 64 streams · 719 ms</title></circle><circle cx="180.75" cy="46.0" r="3.6" stroke="#1f5fa8" stroke-width="1.8" fill="white"><title>SGLang-Omni · 128 streams · 37.9 s</title></circle><text x="189.75" y="63.0" class="s" text-anchor="start">37.9 s, off the scale</text><text x="466" y="34" class="b" text-anchor="start">Peak VRAM, GiB</text><path class="gd" d="M466 250.0h330"/><text x="459" y="254.0" class="s" text-anchor="end">0</text><path class="gd" d="M466 209.2h330"/><text x="459" y="213.2" class="s" text-anchor="end">4</text><path class="gd" d="M466 168.4h330"/><text x="459" y="172.4" class="s" text-anchor="end">8</text><path class="gd" d="M466 127.6h330"/><text x="459" y="131.6" class="s" text-anchor="end">12</text><path class="gd" d="M466 86.8h330"/><text x="459" y="90.8" class="s" text-anchor="end">16</text><path class="gd" d="M466 46.0h330"/><text x="459" y="50.0" class="s" text-anchor="end">20</text><text x="478.0" y="268" class="s" text-anchor="middle">1</text><text x="516.25" y="268" class="s" text-anchor="middle">16</text><text x="554.5" y="268" class="s" text-anchor="middle">64</text><text x="592.75" y="268" class="s" text-anchor="middle">128</text><text x="631.0" y="268" class="s" text-anchor="middle">256</text><text x="669.25" y="268" class="s" text-anchor="middle">384</text><text x="707.5" y="268" class="s" text-anchor="middle">512</text><text x="745.75" y="268" class="s" text-anchor="middle">768</text><text x="784.0" y="268" class="s" text-anchor="middle">1,024</text><text x="631" y="287" class="s" text-anchor="middle">Open streams</text><polyline points="478.0,214.58 516.25,212.55 554.5,204.98 592.75,195.77 631.0,179.93 669.25,163.14 707.5,128.28 745.75,96.8 784.0,66.52" fill="none" stroke="#c8102e" stroke-width="2" stroke-linejoin="round"/><circle cx="478.0" cy="214.58" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1 streams · 3.5 GiB</title></circle><circle cx="516.25" cy="212.55" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 16 streams · 3.7 GiB</title></circle><circle cx="554.5" cy="204.98" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 64 streams · 4.4 GiB</title></circle><circle cx="592.75" cy="195.77" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 128 streams · 5.3 GiB</title></circle><circle cx="631.0" cy="179.93" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 256 streams · 6.9 GiB</title></circle><circle cx="669.25" cy="163.14" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 384 streams · 8.5 GiB</title></circle><circle cx="707.5" cy="128.28" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 512 streams · 11.9 GiB</title></circle><circle cx="745.75" cy="96.8" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 768 streams · 15.0 GiB</title></circle><circle cx="784.0" cy="66.52" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1,024 streams · 18.0 GiB</title></circle><polyline points="478.0,212.81 516.25,209.92 554.5,195.41 592.75,187.9" fill="none" stroke="#1f5fa8" stroke-width="2" stroke-linejoin="round"/><circle cx="478.0" cy="212.81" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 1 streams · 3.6 GiB</title></circle><circle cx="516.25" cy="209.92" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 16 streams · 3.9 GiB</title></circle><circle cx="554.5" cy="195.41" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 64 streams · 5.4 GiB</title></circle><circle cx="592.75" cy="187.9" r="3.6" stroke="#1f5fa8" stroke-width="1.8" fill="white"><title>SGLang-Omni · 128 streams · 6.1 GiB</title></circle></svg></div><figcaption><b>Figure 9.</b> <b>vwedjat and SGLang-Omni, FP32.</b> Same axes as Figure 8. SGLang-Omni has no point after 128 because it fell behind there.</figcaption></figure>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Streams</th><th colspan="2" scope="colgroup">First P95 (s)</th><th colspan="2" scope="colgroup">Final P95 (ms)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num">0.92</td><td class="num">0.92</td><td class="num"><strong>11</strong></td><td class="num">22</td></tr>
+<tr><td>16</td><td class="num"><strong>1.31</strong></td><td class="num">1.33</td><td class="num"><strong>22</strong></td><td class="num">52</td></tr>
+<tr><td>64</td><td class="num"><strong>1.31</strong></td><td class="num">1.43</td><td class="num"><strong>25</strong></td><td class="num">719</td></tr>
+<tr><td>128</td><td class="num"><strong>1.31</strong></td><td class="num">2.38</td><td class="num"><strong>29</strong></td><td class="num">37,882</td></tr>
+</tbody></table></div>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Streams</th><th colspan="2" scope="colgroup">Final P99 (ms)</th><th colspan="2" scope="colgroup">Word error rate (%)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num"><strong>11</strong></td><td class="num">22</td><td class="num">4.79</td><td class="num">4.79</td></tr>
+<tr><td>16</td><td class="num"><strong>22</strong></td><td class="num">59</td><td class="num">4.24</td><td class="num">4.28</td></tr>
+<tr><td>64</td><td class="num"><strong>25</strong></td><td class="num">843</td><td class="num">3.65</td><td class="num">3.68</td></tr>
+<tr><td>128</td><td class="num"><strong>35</strong></td><td class="num">38,184</td><td class="num">3.41</td><td class="num">3.43</td></tr>
+</tbody></table></div>
+<h4>Resource use at the same loads</h4>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Streams</th><th colspan="2" scope="colgroup">Mean CPU cores</th><th colspan="2" scope="colgroup">Mean GPU power (W)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num"><strong>0.0</strong></td><td class="num">0.1</td><td class="num"><strong>69</strong></td><td class="num">70</td></tr>
+<tr><td>16</td><td class="num"><strong>0.3</strong></td><td class="num">1.0</td><td class="num"><strong>97</strong></td><td class="num">107</td></tr>
+<tr><td>64</td><td class="num"><strong>1.1</strong></td><td class="num">2.4</td><td class="num">171</td><td class="num"><strong>115</strong></td></tr>
+<tr><td>128</td><td class="num"><strong>1.7</strong></td><td class="num">2.6</td><td class="num">202</td><td class="num"><strong>111</strong></td></tr>
+</tbody></table></div>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Streams</th><th colspan="2" scope="colgroup">Peak RAM (MiB)</th><th colspan="2" scope="colgroup">Peak VRAM (MiB)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num"><strong>649</strong></td><td class="num">2,784</td><td class="num"><strong>3,556</strong></td><td class="num">3,734</td></tr>
+<tr><td>16</td><td class="num"><strong>688</strong></td><td class="num">2,874</td><td class="num"><strong>3,760</strong></td><td class="num">4,024</td></tr>
+<tr><td>64</td><td class="num"><strong>795</strong></td><td class="num">3,392</td><td class="num"><strong>4,520</strong></td><td class="num">5,480</td></tr>
+<tr><td>128</td><td class="num"><strong>866</strong></td><td class="num">3,494</td><td class="num"><strong>5,444</strong></td><td class="num">6,234</td></tr>
+</tbody></table></div>
+<p>Each server had eight spare slots. At 1, 16, 64 and 128 streams, vwedjat used batch limits of 16, 16, 64 and 64. SGLang-Omni used 8, 16, 64 and 64. Its internal audio input unit was 100 ms for one stream and 320 ms for the other loads. The default is 20 ms, and with it the server fell behind at 16 streams. We also raised its limit of 64 realtime connections.</p>
+<p>One instance is not SGLang-Omni’s recommended setup for this class of GPU. <a href="https://github.com/sgl-project/sglang-omni/blob/main/docs/basic_usage/mps_dp.md">Its documentation</a> runs two replicas of this model on an RTX 4090 D by default. We gave every server in this post one instance, so these numbers do not show what SGLang-Omni reaches with replicas.</p>
+<p>SGLang-Omni used a 2 ms batching delay through 64 streams. At 128 streams, none of the tested settings met the one-second final target. The table shows the lowest final P95 we measured there, 37.882 s with a 10 ms delay. With the same batch limit and a 2 ms delay, final P95 was 43.378 s.</p>
+
+<h4>vwedjat beyond 128 streams</h4>
+<p>We stopped SGLang-Omni at 128 streams because none of its settings kept up there. We did not measure the loads between 64 and 128, so its limit with one instance lies somewhere in that range. vwedjat went on in FP32 with runs of the same length, and every stream kept pace up to 1,024, the highest load we tried.</p>
+<div class="table-scroll"><table>
+<thead><tr><th>Streams</th><th class="num">First P95<br>s</th><th class="num">Final P95<br>ms</th><th class="num">WER<br>%</th><th class="num">CPU cores<br>mean</th><th class="num">RAM peak<br>MiB</th><th class="num">VRAM peak<br>MiB</th><th class="num">Power mean<br>W</th></tr></thead>
+<tbody>
+<tr><td>256</td><td class="num">1.32</td><td class="num">38</td><td class="num">3.44</td><td class="num">2.3</td><td class="num">989</td><td class="num">7,034</td><td class="num">230</td></tr>
+<tr><td>384</td><td class="num">1.32</td><td class="num">42</td><td class="num">3.40</td><td class="num">2.5</td><td class="num">1,096</td><td class="num">8,720</td><td class="num">243</td></tr>
+<tr><td>512</td><td class="num">1.32</td><td class="num">48</td><td class="num">3.42</td><td class="num">3.4</td><td class="num">1,352</td><td class="num">12,218</td><td class="num">253</td></tr>
+<tr><td>768</td><td class="num">1.34</td><td class="num">83</td><td class="num">3.39</td><td class="num">3.8</td><td class="num">1,570</td><td class="num">15,380</td><td class="num">281</td></tr>
+<tr><td>1,024</td><td class="num">1.38</td><td class="num">252</td><td class="num">3.38</td><td class="num">4.7</td><td class="num">1,703</td><td class="num">18,418</td><td class="num">298</td></tr>
+</tbody></table></div>
+<p>The batch limit was 64 at 256 streams and 128 above that. First text stayed above one second at P95 at every load, as it did in Q8. FP32 needs more memory and power than Q8: at 1,024 streams it used 18.0 GiB of VRAM and 298 W, against 15.1 GiB and 251 W for Q8 with a batch limit of 64.</p>
+<h2 id="conclusion">7. What the One-Minute Run Tells Us</h2>
+<p>One RTX 4090 kept up with 1,024 microphones for 60 seconds. That answers a throughput question. For a voice assistant, the more useful finding is that even at 16 streams the first words took over a second at P95. Reducing the final wait alone won’t fix that.</p>
+<p>Our next measurement would separate the silence before speech, the wait for enough audio to complete a chunk, and the time the server spends processing it. That would tell us where an earlier first word is possible.</p>
+<p>These tests used read English speech on a local connection. They leave out Internet delays and the time a voice assistant takes to detect that someone has finished speaking. <strong>We have no verified capacity under the one-second target yet.</strong> That requires a five-minute run that passes both latency checks and keeps every stream on pace.</p>
+
+<h2 id="references">References</h2>
+<ol class="refs">
+  <li id="ref-1">ggml contributors. <a href="https://github.com/ggml-org/ggml">ggml: Tensor library for machine learning</a>.</li>
+  <li id="ref-2">NVIDIA. <a href="https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b">nemotron-3.5-asr-streaming-0.6b</a>. Model card, 2026.</li>
+  <li id="ref-3">V. Noroozi et al. <a href="https://arxiv.org/abs/2312.17279">Stateful Conformer with Cache-based Inference for Streaming Automatic Speech Recognition</a>. ICASSP 2024.</li>
+  <li id="ref-4">V. Panayotov et al. <a href="https://www.openslr.org/12">LibriSpeech: An ASR corpus based on public domain audio books</a>. ICASSP 2015.</li>
+  <li id="ref-5">Server implementations used in the comparison. <a href="https://github.com/NVIDIA/NeMo-Speech.cpp/tree/v0.4.0">NeMo-Speech.cpp v0.4.0</a> and <a href="https://github.com/sgl-project/sglang-omni">SGLang-Omni</a>.</li>
+</ol>
+      </article>
+    </div>
+
+    <aside class="toc">
+      <div class="toc-title">On this page</div>
+      <nav data-toc></nav>
+    </aside>
+  </div>
+</main>
+
+<footer data-site-footer></footer>
+</body>
+</html>
