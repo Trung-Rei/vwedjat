@@ -6,3 +6,4 @@ numpy
 soundfile
 whisper-normalizer   # Whisper's English text normalizer, without torch
 # nvidia-ml-py       # optional: GPU utilization and memory per level (NVIDIA)
+# psutil             # optional: --server-pid on a local server

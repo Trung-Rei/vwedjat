@@ -909,6 +909,9 @@ def level_block(mode: str, n, lv: dict, uploads=None) -> str:
                    f"in flight mean {_f(inf.get('mean'), '.1f')}, max {_f(inf.get('max'), 'g')}")
         out.append(f"    backlog (due, not answered) mean {b['mean']:.1f}, max {b['max']}, by window "
                    + " ".join(f"{x:.1f}" for x in b["windows"]))
+    for group, label, key, fmt in RESOURCE_COLUMNS:
+        if lv.get(group):
+            out.append(f"    {label}: {_f(lv[group].get(key), fmt)}")
     gauges = ((lv.get("server") or {}).get("gauges") or {})
     if gauges:
         out.append("    server: " + " | ".join(f"{name} " + ", ".join(f"{k or 'all'} {v['mean']:.1f} (max {v['max']:g})"
@@ -936,6 +939,20 @@ def _wer_cell(wg: dict) -> str:
     if wg.get("word_coverage") is None or wg["status"] == "off":
         return wg["status"]
     return f"{wg['status']} ({wg['word_coverage']:.0%} of words)"
+
+
+RESOURCE_COLUMNS = (
+    ("server_process", "server CPU (cores)", "cpu_cores", ".2f"),
+    ("server_process", "server CPU peak over 1 s (cores)", "cpu_cores_peak_1s", ".2f"),
+    ("server_process", "server mean RSS (MiB)", "rss_mean_mib", ".1f"),
+    ("server_process", "server peak RSS (MiB)", "rss_max_mib", ".1f"),
+    ("gpu", "local GPU 0 mean (%)", "util_mean", ".1f"),
+    ("gpu", "local GPU 0 P95 (%)", "util_p95", ".0f"),
+    ("gpu", "local GPU 0 peak VRAM (MiB)", "mem_max_mib", ".1f"),
+    ("gpu", "local GPU 0 mean power (W)", "power_mean_w", ".0f"),
+    ("gpu", "local GPU 0 P95 power (W)", "power_p95_w", ".0f"),
+    ("gpu", "local GPU 0 peak power (W)", "power_max_w", ".0f"),
+)
 
 
 def _batch(lv):
@@ -986,6 +1003,9 @@ def table(levels: list[dict]) -> str:
     cols += [("RTFx", g("rtfx", ".1f")), ("WER", g("wer", ".2%")),
              ("WER gate", lambda lv: _wer_cell(lv.get("wer_gate") or {})), ("match", g("match", ".1%")),
              ("batch", _batch), ("status", lambda lv: lv["status"])]
+    for group, label, key, fmt in RESOURCE_COLUMNS:
+        if any(lv.get(group) for lv in levels):
+            cols.append((label, lambda lv, g=group, k=key, f=fmt: _f((lv.get(g) or {}).get(k), f)))
     return _rows("| " + " | ".join(h for h, _ in cols) + " |", ["| " + " | ".join(f(lv) for _, f in cols) + " |" for lv in levels])
 
 

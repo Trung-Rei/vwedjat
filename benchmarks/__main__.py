@@ -285,6 +285,7 @@ def parse(argv: list[str] | None = None):
     continuous)."""
     ap = argparse.ArgumentParser(prog="python -m benchmarks", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--server-pid", type=int, help="local server PID for CPU cores and sampled peak RSS (requires psutil)")
     ap.add_argument("--base-url", default="http://127.0.0.1:8080")
     ap.add_argument("--model", help="served model name (default: the first of /v1/models)")
     ap.add_argument("--wait", type=float, default=120.0, help="seconds to wait for the server to answer")
@@ -621,7 +622,7 @@ def main(argv: list[str] | None = None) -> int:
 
     unit = "req/s" if rate_mode else "in flight" if a.mode == "closed" else "streams" if continuous else "users"
     failed, first_alone, capacity, bounds = False, {}, {}, {}
-    with server.GpuMonitor() as gpu, server.Monitor(a.base_url, cpu_s) as mon, (out / "requests.jsonl").open("w") as f:
+    with server.ResourceMonitor(a.server_pid) as resources, server.Monitor(a.base_url, cpu_s) as mon, (out / "requests.jsonl").open("w") as f:
         mon.model = server.model_label(info, a.model, server.scrape(a.base_url), a.metrics_model)
         results["server_metrics"] = mon.model
         if mon.metrics:
@@ -675,7 +676,7 @@ def main(argv: list[str] | None = None) -> int:
             warm = a.warmup_requests if a.warmup_requests is not None else 0 if a.mode == "suite" else n
             client.window = None
             mon.reset()  # a level reads its own samples only: none is kept from the levels before
-            gpu.reset()
+            resources.reset()
             c0, t0, started_at = cpu_s(), time.perf_counter(), time.time()
             up = None
             if uploads is not None:
@@ -718,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
                 level["request_rate"] = n
             seen = mon.between(lo, hi, a.trend_windows) or {}
             # the server, the GPU and the client's CPU over the measured window, warm-up left out
-            level.update(started_at=started_at, ended_at=time.time(), server=seen.get("server"), gpu=gpu.between(lo, hi),
+            level.update(started_at=started_at, ended_at=time.time(), server=seen.get("server"), **resources.between(lo, hi),
                          client_cpu_cores=seen.get("cpu_cores", (c1 - c0) / (t1 - t0)))
             if mode == "realtime" and continuous:
                 if a.progress in ("auto", "metrics"):
