@@ -114,9 +114,14 @@ gr.compute(gf);
 for (int slot : slots) pool.commit(group, slot, n);
 ```
 
-- **Order of reads and writes.** Reading `write()`'s result reads what this step wrote, and the
-  graph has the dependency. To read the cache as it was before the step, read `pool.state(group,
-  layer)` and expand the writes into the graph after everything that reads.
+- **Write first, then read.** Reading `write()`'s result gives the history with this step in it, and
+  the graph has the dependency. Reading the old cache and concatenating the new keys costs more
+  than it looks: ggml's CUDA concat along an inner dimension launches a kernel per batch item. If a model
+  needs the cache as it was before the step, it reads `pool.state(group, layer)` and expands the
+  writes into the graph after everything that reads.
+- **A read copies.** The slots of a batch are in no order, so `read()` gathers them with
+  `ggml_get_rows`. A view would do only for a batch that is one run of slots, and its offset would be
+  part of the graph.
 - **Order of the elements written.** `[head_dim, block, n_heads, n_positions / block, n_batch]`, or
   with `head_dim` and `block` exchanged for `PositionFirst`. With a block of 1 this is a projection
   reshaped to heads, without a permute.
@@ -125,7 +130,8 @@ for (int slot : slots) pool.commit(group, slot, n);
 - **Padded batches.** A pool with a padding slot takes fewer slots than the graph has items. The rest
   read and write the padding slot, which belongs to nobody.
 - **Masks.** Items have different lengths: mask what is past `length(group, slot)`. In a ring,
-  `next(group, slot)` is where the oldest block of a full ring starts, for the mask and positions.
+  `next(group, slot)` is where the next block goes, over the oldest of a full ring: what the mask
+  and the positions start from.
 
 ## Add a pool to a model
 
@@ -145,18 +151,20 @@ positions in blocks of `chunk_enc()`, F32, K `DimFirst` and V `PositionFirst`, w
 ```text
 Two blocks of left context, one letter per chunk
 
-incoming   ring before   attends to   ring after   next
-A          [ - - - ]     A            [ A - - ]    1
-B          [ A - - ]     A B          [ A B - ]    2
-C          [ A B - ]     A B C        [ A B C ]    0
-D          [ A B C ]     B C D        [ D B C ]    1
-E          [ D B C ]     C D E        [ D E C ]    2
+incoming   ring before   ring read and attended to   next
+A          [ - - - ]     [ A - - ]                   1
+B          [ A - - ]     [ A B - ]                   2
+C          [ A B - ]     [ A B C ]                   0
+D          [ A B C ]     [ D B C ]                   1
+E          [ D B C ]     [ D E C ]                   2
 ```
 
-The graph reads the ring before the step and concatenates the chunk's own K and V, then writes them
-over the oldest block. The encoder masks that block and the positions not filled yet, and picks
-the relative position scores in ring order from `next()`. The convolution caches stay in the
-encoder: they are not K/V, and are read by the same slot rows.
+The ring has room for the left context and the chunk, so the block that a chunk goes over is the one
+that its frames no longer see. The graph writes the chunk, then reads the ring: a full ring is exactly
+what the chunk attends to, and the mask hides only the blocks not filled yet. The keys stay in ring
+order. The encoder computes the position scores oldest key first and picks them in ring order, from
+`next()`. The convolution caches stay in the encoder: they are not K/V, and are read by the same slot
+rows.
 
 ### An encoder-decoder
 

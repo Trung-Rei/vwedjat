@@ -179,13 +179,11 @@ struct EncoderInput {
     bool          first        = false;   // mel starts with the stream's first chunk: first_pad() zero frames, then its frames
 };
 
-// The relative shift of Transformer-XL (NeMo's rel_shift), for keys oldest first. scores
-// [n_pos, n_frames, r]: column i holds frame i's scores for n_pos keys in a row, oldest first;
-// a frame's keys start a row after those of the frame before, frame 0's at row 1. Returns
-// [n_keys, n_frames, r] with the scores at their keys' rows, without those past the last
-// key; the other pairs get a zero or a neighbour's score, for a mask to drop.
-// n_keys >= n_pos.
-ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys);
+// The relative shift of Transformer-XL (NeMo's rel_shift) for keys oldest first, as a view.
+// scores [n_keys + n_frames - 1, n_frames, ..]: a row per relative position, the farthest back
+// first. Returns [n_keys, n_frames, ..]: the frames are the newest keys, so frame i's scores
+// start n_frames - 1 - i rows down its column.
+ggml_tensor * rel_scores(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys);
 
 // The encoder's projected keys and values of the last left_context + chunk_enc() frames of each
 // stream: a ring of chunks, laid out as the attention products read them.
