@@ -61,6 +61,7 @@ def parse(argv):
         "stagger": 0.0,
         "chunk_ms": 80.0,
         "playback_ms": 160.0,
+        "playback_reserve_ms": 80.0,
         "timeout": 900.0,
         "handshake_timeout": 30.0,
         "final_timeout": 60.0,
@@ -80,6 +81,7 @@ def parse(argv):
         "warmup": "seconds before realtime measurement, offline uses one warm-up batch if positive",
         "duration": "measurement seconds for realtime or closed",
         "stagger": "seconds over which to spread audio starts before warm-up",
+        "playback_reserve_ms": "reference delay after each reply’s first chunk (milliseconds)",
         "playback_ms": "initial playback buffer in milliseconds",
         "max_miss": "exclusive upper limit on missed playback or processing deadlines",
         "max_underrun": "exclusive upper limit on the fraction of playback time lost",
@@ -100,7 +102,11 @@ def parse(argv):
         if (
             not math.isfinite(value)
             or value < 0
-            or (not value and key not in ("warmup", "stagger", "max_reject", "max_late_share", "refine", "seed"))
+            or (
+                not value
+                and key
+                not in ("warmup", "playback_reserve_ms", "stagger", "max_reject", "max_late_share", "refine", "seed")
+            )
         ):
             ap.error(f"invalid --{key.replace('_', '-')}")
     for k in ("min_success", "max_reject", "min_fulfillment", "max_miss", "max_underrun", "max_late_share"):

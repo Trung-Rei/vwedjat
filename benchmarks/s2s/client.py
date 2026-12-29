@@ -14,6 +14,7 @@ import numpy as np
 
 from benchmarks.load import _packets, _SGLangStream, _stream_audio
 
+from . import reference
 from .audio import recording, wav64, wav_info
 from .metrics import playback, stats, violations
 
@@ -82,13 +83,17 @@ async def connect(session, a, row):
 
 async def listen(ws, start, row, trace, total):
     seq = units = 0
+    previous = -1
+    timing = trace["timing"] = []
     ended = False
     accepted = 0.0
     while True:
         event = await receive(ws)
         at = now() - start
         kind = event["type"]
-        samples = None
+        samples = zeros = None
+        media = event.get("sglang", {}).get("media_time")
+        reply = event.get("response_id") or event.get("response", {}).get("id")
         if kind == "sglang.input_audio.accepted":
             if event["seq"] != seq or ended or event["accepted_end_ms"] <= accepted:
                 raise ValueError("invalid accepted receipt")
@@ -116,20 +121,26 @@ async def listen(ws, start, row, trace, total):
                 drain_s=at - total / 1000,
             )
         elif kind == "sglang.unit.done":
-            if event["unit_id"] != f"unit_{units}":
+            prefix, _, number = event["unit_id"].partition("_")
+            if prefix != "unit" or not number.isdigit() or int(number) <= previous:
                 raise ValueError("out-of-order unit receipt")
+            previous = int(number)
             units += 1
-            trace["units"].append((at, event.get("sglang", {}).get("mock_processing_ms")))
+            trace["units"].append((previous, at, event.get("sglang", {}).get("mock_processing_ms")))
         elif kind == "response.output_audio.delta":
             pcm = base64.b64decode(event["delta"], validate=True)
             if not pcm or len(pcm) % 2:
                 raise ValueError("invalid PCM16 delta")
             samples = len(pcm) // 2
+            # Keep timing and silence length only, never the PCM payload.
+            zeros = (len(pcm) - len(pcm.lstrip(b"\x00"))) // 2
             trace["audio"].append((at, samples))
         elif kind == "response.done" and event["response"]["status"] != "completed":
             raise ValueError("incomplete response")
         elif kind == "session.closed":
             raise ConnectionError("closed before drain")
+        if kind in ("sglang.unit.done", "response.created", "response.output_audio.delta"):
+            timing.append((kind, at, media, reply, samples, zeros))
         if "events" in trace:
             trace["events"].append(
                 {
@@ -138,6 +149,9 @@ async def listen(ws, start, row, trace, total):
                     "seq": event.get("seq"),
                     "unit_id": event.get("unit_id"),
                     "samples": samples,
+                    "media_time": media,
+                    "response_id": reply,
+                    "leading_zero_samples": zeros,
                     "accepted_end_ms": event.get("accepted_end_ms"),
                     "consumed_ms": event.get("consumed_ms"),
                 }
@@ -193,6 +207,13 @@ def measure(row, a, p, lo, hi):
     st = trace["state"]
     if "_sent" not in st:
         return
+    if row["ok"]:
+        try:
+            row["reference"] = reference.score(
+                trace["timing"], st, p, row["planned_units"], a.playback_reserve_ms / 1000
+            )
+        except (ValueError, KeyError, IndexError, TypeError) as e:
+            row.update(reference=None, reference_error=str(e))
     times = np.asarray(st["_sent"]) - st["audio0"]
     sent = np.asarray(st["_audio"])
     mask = (times >= lo) & (times <= hi)
@@ -221,7 +242,7 @@ def measure(row, a, p, lo, hi):
     # A unit receipt can precede audio. Its RTT is never a server processing measurement.
     endpoints = sent.cumsum()
     ack, processing = [], []
-    for i, (t, ms) in enumerate(trace["units"]):
+    for i, t, ms in trace["units"]:
         ready = (i + 1) * p.frame
         if not lo < ready <= hi + 1e-8:
             continue
@@ -241,6 +262,9 @@ async def realtime(session, a, p, pcm, n):
     span = ramp + a.warmup + a.duration
     inputs = [recording(pcm, p.input_rate, span - offset, a.seed, i) for i, offset in enumerate(offsets)]
     rows = [{"index": i, "ok": False, "offset_s": offset} for i, offset in enumerate(offsets)]
+    unit_bytes = 2 * round(p.input_rate * p.frame)
+    for row, audio in zip(rows, inputs):
+        row["planned_units"] = (len(audio) + unit_bytes - 1) // unit_bytes
     sockets = [None] * n
 
     async def admit(i):

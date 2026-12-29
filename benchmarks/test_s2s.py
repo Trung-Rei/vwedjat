@@ -106,6 +106,13 @@ class LocalServer(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("delta", self.events[0])
         self.assertEqual(self.rows[0]["accepted_packets"], 32)
         self.assertEqual(self.rows[0]["completed_units"], 16)
+        ref = result["runs"][0]["reference"]
+        self.assertEqual(ref["unit_lag_s"]["count"], 16)
+        self.assertEqual(ref["first_audio_latency_s"]["count"], 0)
+        self.assertEqual(ref["playback_reserve_s"], 0.08)
+        self.assertEqual(ref["replies_with_audio_after_text"], 1)
+        self.assertEqual(self.rows[0]["reference"]["units_done"], 16)
+        self.assertEqual(result["runs"][1]["reference"]["unit_miss_rate"], 1)
 
     async def test_stall(self):
         result = await self.exercise(stall_ms=350, fault_unit=7)
@@ -175,7 +182,7 @@ class NativeFixture(unittest.IsolatedAsyncioTestCase):
             else:
                 await client.listen(ws, 0, {}, trace, 160)
                 self.assertEqual(trace["audio"][0][1], 2)
-                self.assertEqual([t for _, t in trace["units"]], [None, None])
+                self.assertEqual([t for _, _, t in trace["units"]], [None, None])
 
     def test_mixed_wav_resampling(self):
         import numpy as np

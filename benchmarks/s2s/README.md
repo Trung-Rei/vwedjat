@@ -150,3 +150,43 @@ Use a fresh output directory per run. Audio payloads are not logged.
 
 Run the CPU regression suite from the repository root with
 `python -m unittest discover -s benchmarks -t .`.
+
+## Compare native session timing with SGLang-Omni
+
+Realtime runs score the same events twice. Use the **reference** section to
+compare native duplex timing with SGLang-Omni. The top-level playback fields
+describe vwedjat's continuous-call SLA. They still determine client capacity.
+The reference scorer covers the whole call, including warm-up and drain, while
+the continuous playback checks cover the measurement window.
+
+| Reference field | Definition |
+| --- | --- |
+| `unit_lag_s` | Receipt time of `sglang.unit.done` minus the time the last packet covering its media interval finished sending. A short final unit also waits for input end. |
+| `unit_miss_rate` | Missing units plus units whose lag exceeds the unit duration, divided by all expected units, including the padded tail. Failed calls contribute all planned units as misses. |
+| `first_audio_latency_s` | Time from readiness of the unit carrying the first audio chunk to the first nonzero sample on an unbuffered player. Silent replies have no value. Session `ttfa_s` still measures the first received PCM, including silence, from the caller's start. |
+| `startup_buffer_needed_s` | Minimum delay after the first chunk that prevents any gap in the reply. |
+| `underrun_s` | Sum of gaps when each reply starts a fixed time after its first chunk. Set `--playback-reserve-ms` (default 80, zero allowed). The separate `--playback-ms` controls how much PCM the continuous player collects before starting. |
+| `real_time_factor` | Per reply, elapsed time between first and last chunk divided by the duration before the last chunk. A single chunk and the native run aggregate have no RTF. |
+
+The run's `reference` object in `results.json` pools unit and reply samples at
+P50, P90, P99 and max. Read individual replies in `requests.jsonl` and columns
+prefixed `reference_` in `summary.csv`. Missing media timestamps or reply
+identifiers leave the reference score unavailable with `reference_error` on
+the affected request. Receipt timing includes network delay and cannot verify
+GPU execution time. Identical scorer output does not establish identical load
+generation, admission handling or capacity.
+
+For a reproducible CPU comparison, use a local upstream checkout at
+`280eea0750ffb8f610dcb33c82cc0bb4770ecf5a`. In the benchmark environment run
+
+```sh
+uv pip install pydantic websockets
+SGLANG_OMNI_SOURCE=/path/to/sglang-omni python -m unittest benchmarks.test_s2s_reference
+```
+
+The optional test calls upstream `benchmarks.duplex.serving.score_session`
+in a separate process. It supplies the Moshi profile (24 kHz PCM16, 80 ms units)
+and corresponding input byte rate in memory. Both scorers receive the same
+synthetic events. The comparison checks every returned session and reply field
+for steady audio, a stall, silence, leading zeros, a padded tail, two replies
+and a missing receipt. Without the checkout the local fixture tests still run.

@@ -102,6 +102,10 @@ def create_app(
         samples = seq = units = 0
         size = round(p.frame * p.input_rate)
 
+        def metadata(index):
+            start = index * p.frame_ms
+            return {"media_time": {"t_start_ms": start, "duration_ms": min(p.frame_ms, ms - start)}}
+
         async def process():
             pending = 0
             await asyncio.sleep(startup_ms / 1000)
@@ -109,7 +113,7 @@ def create_app(
                 item = await queue.get()
                 if item is None:
                     if pending:
-                        await emit(pending)
+                        await emit(pending, units - pending)
                     await ws.send_json({"type": "response.done", "response": {"status": "completed"}})
                     await ws.send_json(
                         {
@@ -130,13 +134,21 @@ def create_app(
                 if i == fault_unit:
                     delay += stall_ms
                 await asyncio.sleep(max(1.5 * p.frame_ms if slow else 0, delay) / 1000)
+                if i == 0:
+                    await ws.send_json(
+                        {
+                            "type": "response.created",
+                            "response": {"id": "mock", "status": "in_progress"},
+                            "sglang": metadata(i),
+                        }
+                    )
                 # Mock-only extension exercises optional server timing without inferring it from RTT.
                 await ws.send_json(
                     {
                         "type": "sglang.unit.done",
                         "unit_id": f"unit_{i}",
                         "sglang": {
-                            "media_time": {"t_start_ms": i * p.frame_ms, "duration_ms": p.frame_ms},
+                            **metadata(i),
                             "mock_processing_ms": (perf_counter() - ready) * 1000,
                         },
                     }
@@ -144,12 +156,17 @@ def create_app(
                 if i >= p.initial_units:
                     pending += 1
                     if pending == group:
-                        await emit(pending)
+                        await emit(pending, i + 1 - pending)
                         pending = 0
 
-        async def emit(n):
+        async def emit(n, first):
             await ws.send_json(
-                {"type": "response.output_audio.delta", "delta": base64.b64encode(bytes(frame_bytes * n)).decode()}
+                {
+                    "type": "response.output_audio.delta",
+                    "response_id": "mock",
+                    "sglang": metadata(first),
+                    "delta": base64.b64encode(bytes(frame_bytes * n)).decode(),
+                }
             )
 
         worker = asyncio.create_task(process())

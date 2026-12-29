@@ -9,6 +9,7 @@ import numpy as np
 
 from benchmarks.report import jsonable, rising
 
+from . import reference
 from .metrics import stats
 
 
@@ -45,6 +46,7 @@ def summarize(a, p, rows, elapsed, loop, resources, synthetic):
     }
     invalid = False
     if live:
+        result["reference"] = reference.summarize(rows, a.playback_reserve_ms / 1000)
         for r in ok:
             reasons.update(r["issues"])
         packets = total("packets")
@@ -130,10 +132,19 @@ def write(out, result):
     )
     table = []
     for r in data["runs"]:
-        row = {k: v for k, v in r.items() if not isinstance(v, (dict, list)) and k != "server_processing"}
+        row = {
+            k: v
+            for k, v in r.items()
+            if not isinstance(v, (dict, list)) and k not in ("server_processing", "reference")
+        }
         row["reasons"] = ", ".join(r["reasons"])
         for key in ("handshake", "ttfa", "latency", "server_processing"):
             row.update({key + "_" + k: v for k, v in (r.get(key) or {}).items()})
+        for key, value in (r.get("reference") or {}).items():
+            if isinstance(value, dict):
+                row.update({f"reference_{key}_{k}": v for k, v in value.items()})
+            else:
+                row[f"reference_{key}"] = value
         gpu = r["resources"]["gpu"] or {}
         host = r["resources"].get("server_process", {})
         row.update(
@@ -148,6 +159,25 @@ def write(out, result):
             f"| {r['ccu']} | {r['length_s'] or '-'} | {r['repeat']} | {r['status']} | "
             f"{r['success_rate']:.1%} | {r['output_rtfx']:.2f} | {r['processing']} | {issues} |"
         )
+    if data["config"]["mode"] == "realtime":
+        lines.extend(
+            [
+                "",
+                "## Reference timing over full sessions",
+                "",
+                "| CCU | Run | Missed units | P90 unit lag | P90 first audible | P90 buffer needed | Underrun |",
+                "|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in table:
+            values = [
+                row.get("reference_" + k)
+                for k in ("unit_lag_s_p90", "first_audio_latency_s_p90", "startup_buffer_needed_s_p90", "underrun_s")
+            ]
+            times = " | ".join(f"{v * 1000:.2f} ms" if v is not None else "—" for v in values)
+            rate = row.get("reference_unit_miss_rate")
+            missed = "unavailable" if rate is None else f"{rate:.2%}"
+            lines.append(f"| {row['ccu']} | {row['repeat']} | {missed} | {times} |")
     with (out / "summary.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, list(dict.fromkeys(k for row in table for k in row)))
         writer.writeheader()
