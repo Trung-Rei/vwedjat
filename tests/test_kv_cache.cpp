@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -46,7 +47,7 @@ public:
     static constexpr int kLayers = 2, kSelfHeads = 2, kCrossHeads = 4, kDim = 4, kText = 10, kSource = 6;
 
     DecoderPool(ggml_backend_dev_t device, int max_slots, ggml_type type = GGML_TYPE_F32)
-        : KVCachePool("test decoder", device, max_slots, /*padding_slot =*/ false, groups(type)) {}
+        : KVCachePool("test decoder", device, max_slots, /*padding_slots =*/ 0, groups(type)) {}
 
 private:
     static std::vector<KVGroupConfig> groups(ggml_type type) {
@@ -74,7 +75,8 @@ class RingPool : public KVCachePool {
 public:
     static constexpr int kLayers = 2, kHeads = 2, kDim = 4, kBlock = 3, kBlocks = 4, kRing = kBlock * kBlocks;
 
-    RingPool(ggml_backend_dev_t device, int max_slots) : KVCachePool("test encoder", device, max_slots, /*padding_slot =*/ true, {group()}) {}
+    RingPool(ggml_backend_dev_t device, int max_slots, int padding_slots = 1)
+        : KVCachePool("test encoder", device, max_slots, padding_slots, {group()}) {}
     void start(int slot, int64_t position) { reset_at(0, slot, position); }
 
 private:
@@ -394,6 +396,80 @@ static void test_ring(ggml_backend_dev_t device) {
     CHECK(refused([&] { pool.start(3, 0); }, "slot 3 outside"));
 }
 
+// Every item of a batch writes rows of its own, those that fill it up too: ggml leaves two
+// writes to one row undefined.
+static void test_padding(ggml_backend_dev_t device) {
+    GraphRunner gr(device, 1);
+    RingPool pool(device, 9, 2); // 2 padding slots of 4 blocks
+    const auto values = [](const ggml_tensor * t) {
+        std::vector<int32_t> ids(size_t(ggml_nelements(t)));
+        ggml_backend_tensor_get(t, ids.data(), 0, ggml_nbytes(t));
+        return ids;
+    };
+    for (const int64_t blocks : {1, 2}) {
+        const StepGraph g = build(gr, uint64_t(blocks), pool, 0, kRingShape, 9, blocks * RingPool::kBlock, RingPool::kRing, true);
+        for (int n_real = 9 - int(8 / blocks); n_real <= 9; ++n_real) {
+            std::vector<Item> items;
+            for (int i = 0; i < n_real; ++i) {
+                items.push_back({(i * 2 + 1) % 9, 1, 0});
+                pool.reset(items.back().slot);
+            }
+            std::vector<int> slots;
+            for (const Item & item : items) slots.push_back(item.slot);
+            pool.set_rows(g.next, slots); // looked at before the graph runs: it can use the memory again
+            for (const ggml_tensor * t : {g.next.k, g.next.v}) {
+                const std::vector<int32_t> ids = values(t);
+                const int64_t rows_per_slot = (t == g.next.k ? RingPool::kHeads : RingPool::kHeads * RingPool::kDim) * RingPool::kBlocks;
+                CHECK(std::set<int32_t>(ids.begin(), ids.end()).size() == ids.size());
+                CHECK(*std::min_element(ids.begin(), ids.end()) >= 0 && *std::max_element(ids.begin(), ids.end()) < 11 * rows_per_slot);
+                for (size_t i = ids.size() / 9 * size_t(n_real); i < ids.size(); ++i) CHECK(ids[i] >= 9 * rows_per_slot); // no request's
+            }
+            const Cache cache = compute(gr, g, pool, items); // the others write NaN
+            for (int i = 0; i < n_real; ++i) CHECK(holds(g, cache, i, prefix(1, blocks * RingPool::kBlock, RingPool::kRing)));
+        }
+        std::vector<int> few;
+        for (int i = 0; i < 9 - int(8 / blocks) - 1; ++i) few.push_back(i);
+        if (!few.empty()) CHECK(refused([&] { pool.set_rows(g.next, few); }, "the padding slots have 8"));
+    }
+}
+
+// Blocks of several positions: a write ends on a block, so that the next one can start.
+class BlockPool : public KVCachePool {
+public:
+    BlockPool(ggml_backend_dev_t device, KVHistory history) : KVCachePool("test blocks", device, 1, 0, {group(history)}) {}
+
+private:
+    static KVGroupConfig group(KVHistory history) {
+        KVGroupConfig c;
+        c.name     = "blocks";
+        c.history  = history;
+        c.n_layers = 1;
+        c.n_heads  = 1;
+        c.head_dim = 4;
+        c.capacity = 12;
+        c.block    = 4;
+        return c;
+    }
+};
+
+static void test_blocks(ggml_backend_dev_t device) {
+    GraphRunner gr(device, 1);
+    for (const KVHistory history : {KVHistory::Append, KVHistory::SlidingWindow}) {
+        BlockPool pool(device, history);
+        const KVWriteRows rows = build(gr, 1, pool, 0, {1, 4, 12, 4, 1, KVLayout::DimFirst}, 1, 4, 12, true).next;
+        for (int64_t length = 0; length < 12; length += 4) {
+            for (const int64_t part : {1, 3, 5}) CHECK(refused([&] { pool.commit(0, 0, part); }, "blocks of 4"));
+            CHECK(pool.length(0, 0) == length); // a refused commit changes nothing, and the next write goes on
+            pool.set_rows(rows, {0});
+            pool.commit(0, 0, 4);
+        }
+        if (history == KVHistory::Append) CHECK(refused([&] { pool.set_rows(rows, {0}); }, "holds 12 of 12"));
+    }
+    BlockPool source(device, KVHistory::Static); // written once: it can end anywhere
+    source.commit(0, 0, 5);
+    CHECK(source.length(0, 0) == 5);
+}
+
 // A step that is not committed can run again; a slot whose request ended has nothing of it left.
 static void test_reuse(ggml_backend_dev_t device) {
     GraphRunner gr(device, 1);
@@ -479,6 +555,8 @@ int main() {
         test_span(device);
         test_static(device);
         test_ring(device);
+        test_padding(device);
+        test_blocks(device);
         test_reuse(device);
         test_refusals(device);
         std::printf("test_kv_cache: ok on %s\n", ggml_backend_dev_name(device));

@@ -36,9 +36,12 @@ void set(ggml_tensor * t, const std::vector<int32_t> & data) {
 
 } // namespace
 
-KVCachePool::KVCachePool(std::string name, ggml_backend_dev_t device, int max_slots, bool padding_slot, std::vector<KVGroupConfig> groups)
-    : name_(std::move(name)), max_slots_(max_slots), padding_slot_(padding_slot) {
-    if (max_slots < 1 || groups.empty()) refuse(std::to_string(max_slots) + " slots of " + std::to_string(groups.size()) + " groups");
+KVCachePool::KVCachePool(std::string name, ggml_backend_dev_t device, int max_slots, int padding_slots, std::vector<KVGroupConfig> groups)
+    : name_(std::move(name)), max_slots_(max_slots), padding_slots_(padding_slots) {
+    if (max_slots < 1 || padding_slots < 0 || groups.empty()) {
+        refuse(std::to_string(max_slots) + " slots and " + std::to_string(padding_slots) + " for padding, of " + std::to_string(groups.size()) +
+               " groups");
+    }
     size_t n_tensors = 0;
     for (const KVGroupConfig & c : groups) {
         if (c.n_layers < 1 || c.n_heads < 1 || c.head_dim < 1 || c.capacity < 1 || c.block < 1 || c.capacity % c.block != 0) {
@@ -220,9 +223,9 @@ KVPair KVCachePool::write(ggml_context * ctx, const KVWriteRows & rows, int laye
 }
 
 void KVCachePool::check_batch(const std::vector<int> & slots, int64_t n_batch) const {
-    if (slots.empty() || int64_t(slots.size()) > n_batch || (int64_t(slots.size()) < n_batch && !padding_slot_)) {
+    if (slots.empty() || int64_t(slots.size()) > n_batch || (int64_t(slots.size()) < n_batch && padding_slots_ == 0)) {
         refuse(std::to_string(slots.size()) + " slots for a graph of " + std::to_string(n_batch) + " items" +
-               (padding_slot_ ? "" : ", and no padding slot"));
+               (padding_slots_ > 0 ? "" : ", and no padding slot"));
     }
     std::vector<bool> taken(size_t(max_slots_), false);
     for (const int slot : slots) {
@@ -238,7 +241,7 @@ void KVCachePool::check_write(const Group & g, int slot, int64_t n) const {
     const SlotState & st = g.slots[size_t(slot)];
     bool ok = n >= 1 && n <= c.capacity;
     switch (c.history) {
-        case KVHistory::Append:        ok = ok && st.length + n <= c.capacity && st.length % c.block == 0; break;
+        case KVHistory::Append:        ok = ok && st.length + n <= c.capacity && n % c.block == 0; break;
         case KVHistory::Static:        ok = ok && st.length == 0; break;
         case KVHistory::SlidingWindow: ok = ok && n % c.block == 0; break;
     }
@@ -271,16 +274,21 @@ void KVCachePool::set_rows(const KVWriteRows & rows, const std::vector<int> & sl
     const KVGroupConfig & c = g.config;
     check_batch(slots, rows.n_batch);
     for (const int slot : slots) check_write(g, slot, rows.n_positions);
-    const int64_t blocks = c.capacity / c.block, n_blocks = rows.n_positions / c.block;
+    const int64_t blocks = c.capacity / c.block, n_blocks = rows.n_positions / c.block, n_real = int64_t(slots.size());
+    if ((rows.n_batch - n_real) * n_blocks > padding_slots_ * blocks) {
+        refuse(c.name + ": " + std::to_string(rows.n_batch - n_real) + " padding items write " + std::to_string(n_blocks) +
+               " blocks each, the padding slots have " + std::to_string(padding_slots_ * blocks));
+    }
     const auto fill = [&](ggml_tensor * t, int64_t per_slot) {
         std::vector<int32_t> ids(size_t(rows.n_batch * n_blocks * per_slot));
         int32_t * id = ids.data();
         for (int64_t b = 0; b < rows.n_batch; ++b) {
-            const bool    real  = b < int64_t(slots.size());
-            const int64_t slot  = real ? slots[size_t(b)] : max_slots_;
-            const int64_t first = real ? g.slots[size_t(slot)].next / c.block : 0;
+            const bool    real = b < n_real;
+            // the padding slots are one run of blocks, each written by one item
+            const int64_t first = real ? g.slots[size_t(slots[size_t(b)])].next / c.block : (b - n_real) * n_blocks;
             for (int64_t i = 0; i < n_blocks; ++i) {
-                const int64_t block = (first + i) % blocks; // only a ring gets past its end
+                const int64_t slot  = real ? slots[size_t(b)] : max_slots_ + (first + i) / blocks;
+                const int64_t block = (first + i) % blocks; // only a ring gets past its slot's end
                 const int64_t at = slot * per_slot * blocks + block;
                 for (int64_t r = 0; r < per_slot; ++r) id[r] = int32_t(at + r * blocks);
                 id += per_slot;

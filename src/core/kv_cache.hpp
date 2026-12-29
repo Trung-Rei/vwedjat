@@ -91,7 +91,7 @@ public:
     KVCachePool & operator=(const KVCachePool &) = delete;
 
     int     max_slots() const { return max_slots_; }
-    size_t  bytes() const;                  // device memory of the pool, padding slot included
+    size_t  bytes() const;                  // device memory of the pool, padding slots included
     size_t  slot_bytes() const;             // K and V of one slot, all groups
     int64_t capacity(int group) const { return at(group).config.capacity; }
 
@@ -127,19 +127,24 @@ public:
     // --- Running it ---
 
     // Fills the inputs of an allocated graph for these slots, each at most once. The batch's
-    // items past them get the padding slot. Changes no slot: a step that fails leaves the
-    // lengths as they were, and the same step can run again.
+    // items past them read the first padding slot, and write a block each of the padding slots:
+    // ggml_set_rows leaves rows that overlap undefined. Changes no slot: a step that fails
+    // leaves the lengths as they were, and the same step can run again.
     void set_rows(const KVReadRows & rows, const std::vector<int> & slots) const;
     void set_rows(const KVWriteRows & rows, const std::vector<int> & slots) const;
 
     // The step that wrote n positions of this slot succeeded. Once per step, not per layer.
-    // n can be less than the graph wrote (a padded batch): the rest is written over next.
+    // n can be less than the graph wrote (a padded batch), but not more. Append and
+    // SlidingWindow take whole blocks, so that the next write starts on one: with a block of 1,
+    // any n that fits; the last tokens of a longer block cannot be left out. Static takes any
+    // n up to the capacity: nothing follows.
     void commit(int group, int slot, int64_t n);
 
 protected:
-    // name: the model and stage, for messages. padding_slot: one more slot, for the items
-    // that fill a batch up to the shape of its graph.
-    KVCachePool(std::string name, ggml_backend_dev_t device, int max_slots, bool padding_slot, std::vector<KVGroupConfig> groups);
+    // name: the model and stage, for messages. padding_slots: more slots, for the items that
+    // fill a batch up to the shape of its graph: enough for a write of each, a slot has
+    // capacity / block blocks.
+    KVCachePool(std::string name, ggml_backend_dev_t device, int max_slots, int padding_slots, std::vector<KVGroupConfig> groups);
     ~KVCachePool() = default; // not virtual: a runner owns the subclass
 
     // reset(), with the next write of a ring at physical position `position`.
@@ -164,11 +169,11 @@ private:
     void              check_slot(int slot) const;
     void              check_batch(const std::vector<int> & slots, int64_t n_batch) const;
     void              check_write(const Group & g, int slot, int64_t n) const;
-    int64_t           n_slots() const { return int64_t(max_slots_) + (padding_slot_ ? 1 : 0); }
+    int64_t           n_slots() const { return int64_t(max_slots_) + padding_slots_; }
 
     std::string                                          name_;
     int                                                  max_slots_ = 0;
-    bool                                                 padding_slot_ = false;
+    int                                                  padding_slots_ = 0;
     std::vector<Group>                                   groups_;
     std::unique_ptr<ggml_context, FreeContext>           ctx_;
     std::unique_ptr<ggml_backend_buffer, FreeBuffer>     buf_;

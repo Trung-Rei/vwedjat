@@ -169,6 +169,11 @@ private:
 // 8, 12, 16, 24, 32, .. (at most `max`): each is built once and keeps its memory, and CUDA replays
 // it. What fills a batch up is ignored.
 int64_t batch_shape(int64_t n, int64_t max);
+int64_t max_padding(int64_t max); // the most items that fill a batch of 1 .. max up
+
+// State rows of a batch of B items: its slots, then a row each of those after the slots for
+// the items that fill it up. No row twice: two writes to one row are undefined.
+std::vector<int32_t> state_rows(const std::vector<int> & slots, int64_t B, int max_slots);
 
 // One stream's chunk for the encoder.
 struct EncoderInput {
@@ -191,7 +196,7 @@ class NemotronEncoderKVCachePool : public KVCachePool {
 public:
     static constexpr int kSelf = 0;
 
-    NemotronEncoderKVCachePool(const Params & p, ggml_backend_dev_t device, int max_slots);
+    NemotronEncoderKVCachePool(const Params & p, ggml_backend_dev_t device, int max_slots, int max_batch);
 
     // A new stream, whose first chunk goes to this block of the ring.
     void start(int slot, int ring_block);
@@ -233,7 +238,7 @@ private:
         uint64_t      generation = 0;          // the runner's, for the key, when it was allocated
         uint64_t      used       = 0;          // the call that last ran it
         ggml_cgraph * gf         = nullptr;
-        ggml_tensor * mel_in = nullptr, * mask = nullptr, * pos_ids = nullptr;
+        ggml_tensor * mel_in = nullptr, * mask = nullptr, * pos_ids = nullptr, * conv_rows = nullptr;
         KVReadRows    past;                                                      // the items' rings
         KVWriteRows   next;                                                      // where their chunks go
         ggml_tensor * sub_mask[2] = {nullptr, nullptr};                          // zeroes the history of first chunks
@@ -245,7 +250,7 @@ private:
     ggml_context *        ctx_ = nullptr;      // the other state tensors
     ggml_backend_buffer_t buf_ = nullptr;      // on the weights' device
     struct LayerState {
-        ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots + 1] depthwise conv inputs
+        ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots + max_padding()] depthwise conv inputs
         ggml_tensor * pos;                     // [head_dim, rows, n_head] linear_pos(pos_emb window), chunk-invariant
     };
     std::vector<LayerState> state_;

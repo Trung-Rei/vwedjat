@@ -37,6 +37,18 @@ int64_t batch_shape(int64_t n, int64_t max) {
     return std::min(b, max);
 }
 
+int64_t max_padding(int64_t max) {
+    int64_t most = 0;
+    for (int64_t n = 1; n <= max; ++n) most = std::max(most, batch_shape(n, max) - n);
+    return most;
+}
+
+std::vector<int32_t> state_rows(const std::vector<int> & slots, int64_t B, int max_slots) {
+    std::vector<int32_t> rows(slots.begin(), slots.end());
+    for (int64_t b = int64_t(slots.size()); b < B; ++b) rows.push_back(int32_t(max_slots + b - int64_t(slots.size())));
+    return rows;
+}
+
 int64_t Params::sub_bins() const {
     // each stride-2 conv with causal padding (2 left, 1 right) maps f bins to f / 2 + 1:
     // 128 -> 65 -> 33 -> 17 for Nemotron
@@ -182,17 +194,22 @@ KVGroupConfig encoder_history(const Params & p) {
     return c;
 }
 
+// The items that fill a batch up write a chunk each, and a slot has room for a ring of them.
+int padding_slots(const Params & p, int max_batch) {
+    const int64_t blocks = p.left_context / p.chunk_enc() + 1;
+    return int((max_padding(max_batch) + blocks - 1) / blocks);
+}
+
 } // namespace
 
-// the padding slot is that of the items that fill a batch up (batch_shape)
-NemotronEncoderKVCachePool::NemotronEncoderKVCachePool(const Params & p, ggml_backend_dev_t device, int max_slots)
-    : KVCachePool("nemotron-3.5-asr-streaming encoder", device, max_slots, /*padding_slot =*/ true, {encoder_history(p)}),
+NemotronEncoderKVCachePool::NemotronEncoderKVCachePool(const Params & p, ggml_backend_dev_t device, int max_slots, int max_batch)
+    : KVCachePool("nemotron-3.5-asr-streaming encoder", device, max_slots, padding_slots(p, max_batch), {encoder_history(p)}),
       chunk_(p.chunk_enc()) {}
 
 void NemotronEncoderKVCachePool::start(int slot, int ring_block) { reset_at(kSelf, slot, ring_block * chunk_); }
 
 Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batch)
-    : s_(s), gr_(gr), max_slots_(max_slots), max_batch_(std::min(max_batch, max_slots)), kv_(s.p, gr.device(), max_slots) {
+    : s_(s), gr_(gr), max_slots_(max_slots), max_batch_(std::min(max_batch, max_slots)), kv_(s.p, gr.device(), max_slots, max_batch_) {
     const Params & p = s.p;
     const int64_t d = p.n_embd, H = p.n_head, dk = d / H, L = p.left_context, T = p.chunk_enc();
     const int64_t kv = L + T, rows = kv + T - 1;
@@ -200,8 +217,8 @@ Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batc
     ctx_ = ggml_init(params);
     for (uint32_t l = 0; l < p.n_layer; ++l) {
         LayerState st;
-        // a row per slot of the attention cache, its padding slot last
-        st.conv = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, d, p.conv_kernel - 1, max_slots + 1);
+        // the last rows are those of the items that fill a batch up (state_rows)
+        st.conv = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, d, p.conv_kernel - 1, max_slots + max_padding(max_batch_));
         st.pos  = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, dk, rows, H);
         state_.push_back(st);
     }
@@ -258,7 +275,7 @@ void Encoder::build(int64_t B, bool fuse, uint64_t key) {
     const EncoderWeights & w = s_.enc;
     const DecoderWeights & dec = s_.dec;
     const int64_t d = p.n_embd, H = p.n_head, dk = d / H, L = p.left_context, T = p.chunk_enc();
-    const int64_t kv = L + T, K = p.conv_kernel, S = max_slots_ + 1, n_frames = p.chunk_mel();
+    const int64_t kv = L + T, K = p.conv_kernel, n_frames = p.chunk_mel();
 
     // room for every tensor of the graph: ggml aborts past the limit
     ggml_context * ctx = gr_.begin(key, 512 + 224 * size_t(p.n_layer));
@@ -270,11 +287,11 @@ void Encoder::build(int64_t B, bool fuse, uint64_t key) {
     ggml_tensor * mask   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kv, T, 1, B);
     const KVReadRows  past = kv_.read_rows(ctx, kv_.kSelf, B, kv);
     const KVWriteRows next = kv_.write_rows(ctx, kv_.kSelf, B, T);
-    ggml_tensor * slots  = past.k; // a whole ring is a row per slot, as a conv cache is
+    ggml_tensor * conv_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
     // which position scores, computed oldest key first, belong to the keys as they lie in the
     // ring: the same for all layers
     ggml_tensor * pos_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv * B);
-    for (ggml_tensor * t : {mel_in, mask, pos_ids}) ggml_set_input(t);
+    for (ggml_tensor * t : {mel_in, mask, pos_ids, conv_rows}) ggml_set_input(t);
     // Before a stream's first chunk there is nothing: its mel frames start with zeros, and
     // what the first two stride-2 stages make of those zeros (their biases) is zeroed too,
     // so that every stage pads the chunk with zeros as when it had fewer frames. 1 elsewhere.
@@ -286,9 +303,6 @@ void Encoder::build(int64_t B, bool fuse, uint64_t key) {
     };
 
     // B is the batch. Activations are [d, T * B]: the frames of item b are columns b * T .. b * T + T - 1.
-    // A state tensor [.., .., max_slots] is read and written as rows of [n, max_slots].
-    auto state_rows = [&](ggml_tensor * state, int64_t n) { return ggml_reshape_2d(ctx, state, n, S); };
-    auto read_state = [&](ggml_tensor * state, int64_t n) { return ggml_get_rows(ctx, state_rows(state, n), slots); }; // [n, B]
 
     // subsampling; conv input is (W = mel bin, H = frame, C, N = batch)
     ggml_tensor * x = mel_in;
@@ -372,11 +386,12 @@ void Encoder::build(int64_t B, bool fuse, uint64_t key) {
             ggml_tensor * glu = ggml_mul(ctx, a, ggml_sigmoid(ctx, g));                              // [d, T * B]
             glu = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, glu, d, T, B), 1, 0, 2, 3)); // [T, d, B]
 
-            ggml_tensor * cc = ggml_reshape_3d(ctx, read_state(st.conv, d * (K - 1)), d, K - 1, B);
+            ggml_tensor * table = ggml_reshape_2d(ctx, st.conv, d * (K - 1), st.conv->ne[2]); // a row per slot
+            ggml_tensor * cc = ggml_reshape_3d(ctx, ggml_get_rows(ctx, table, conv_rows), d, K - 1, B);
             ggml_tensor * u  = ggml_concat(ctx, ggml_cont(ctx, ggml_permute(ctx, cc, 1, 0, 2, 3)), glu, 0); // [K - 1 + T, d, B]
             ggml_tensor * last = ggml_cont(ctx, ggml_view_3d(ctx, u, K - 1, d, B, u->nb[1], u->nb[2], size_t(T) * ggml_element_size(u)));
             last = ggml_cont(ctx, ggml_permute(ctx, last, 1, 0, 2, 3));                              // [d, K - 1, B]
-            stores.push_back(ggml_set_rows(ctx, state_rows(st.conv, d * (K - 1)), ggml_reshape_2d(ctx, last, d * (K - 1), B), slots));
+            stores.push_back(ggml_set_rows(ctx, table, ggml_reshape_2d(ctx, last, d * (K - 1), B), conv_rows));
 
             // As a 2-D depthwise conv of height 1: that op is one node with a batch axis, where
             // ggml_conv_1d_dw() expands the input into columns and multiplies them with the kernel.
@@ -407,7 +422,7 @@ void Encoder::build(int64_t B, bool fuse, uint64_t key) {
     ggml_cgraph * gf = gr_.graph(proj);
     for (ggml_tensor * t : stores) ggml_build_forward_expand(gf, t);
     gr_.alloc(gf);
-    graphs_[key] = {key, gr_.generation(key), ++calls_, gf, mel_in, mask, pos_ids, past, next,
+    graphs_[key] = {key, gr_.generation(key), ++calls_, gf, mel_in, mask, pos_ids, conv_rows, past, next,
                     {sub_mask[0], sub_mask[1]}, onehot, proj};
 
     // every shape keeps its memory: give back that of the shapes used longest ago
@@ -462,7 +477,7 @@ void Encoder::forward(const std::vector<EncoderInput> & items, std::vector<float
     silence_.resize(mel_bytes / sizeof(float), 0.0f);
     const EncoderInput silence{-1, silence_.data(), 0, items[0].prompt, false};
     std::vector<float>   m(size_t(kv * T * B), 0.0f);
-    std::vector<int>     slots; // the items past n take the padding slot
+    std::vector<int>     slots; // the items past n take padding slots
     std::vector<int32_t> pos(size_t(kv * B));
     std::vector<float>   oh(onehot ? size_t(p.n_prompts) * size_t(T * B) : 0, 0.0f);
     std::vector<float>   sub[2];
@@ -496,6 +511,7 @@ void Encoder::forward(const std::vector<EncoderInput> & items, std::vector<float
     ggml_backend_tensor_set(mask, m.data(), 0, ggml_nbytes(mask));
     kv_.set_rows(graph.past, slots);
     kv_.set_rows(graph.next, slots);
+    ggml_backend_tensor_set(graph.conv_rows, state_rows(slots, B, max_slots_).data(), 0, ggml_nbytes(graph.conv_rows));
     ggml_backend_tensor_set(graph.pos_ids, pos.data(), 0, ggml_nbytes(graph.pos_ids));
     for (int stage = 0; stage < 2; ++stage) {
         ggml_backend_tensor_set(graph.sub_mask[stage], sub[stage].data(), 0, ggml_nbytes(graph.sub_mask[stage]));

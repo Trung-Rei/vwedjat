@@ -53,16 +53,18 @@ request ends, is cancelled or fails: nothing to do; the next owner resets the sl
 A pool has one or more groups: attention caches with their own number of layers, K/V heads, head
 dimension, capacity, type, layouts and history. Lengths are kept per group and slot.
 
-| `KVHistory` | A write goes to | Refused | For |
-| --- | --- | --- | --- |
-| `Append` | The position after the last one | Past the capacity | Self-attention of a decoder |
-| `Static` | Position 0, once per request | A second write before `reset()` | Cross-attention to a source |
-| `SlidingWindow` | The next block of a ring, over the oldest when full | A part of a block | Streaming with a limited left context |
+| `KVHistory` | A write goes to | `commit(n)` takes | Refused | For |
+| --- | --- | --- | --- | --- |
+| `Append` | The position after the last one | Whole blocks | Past the capacity | Self-attention of a decoder |
+| `Static` | Position 0, once per request | Any length up to the capacity | A second write before `reset()` | Cross-attention to a source |
+| `SlidingWindow` | The next block of a ring, over the oldest when full | Whole blocks | A part of a block | Streaming with a limited left context |
 
 Append never drops old positions: a model that generates must stop at the capacity.
 
 `block` is how many positions a write stores side by side: 1 for tokens, a chunk for a ring, the
-capacity for a source that is written whole. Larger blocks take fewer rows.
+capacity for a source that is written whole. Larger blocks take fewer rows. A part of a block is refused
+where more can follow, as the next write could not start there: a sequence whose steps have any length
+uses a block of 1.
 
 ## Memory layout
 
@@ -84,7 +86,7 @@ read and write F32 in every case.
 
 ```text
 slot_bytes() = sum over groups of 2 * n_layers * n_heads * head_dim * capacity * bytes per element
-bytes()      = slot_bytes() * (max_slots + 1 if there is a padding slot) + the device's alignment
+bytes()      = slot_bytes() * (max_slots + padding_slots) + the device's alignment
 ```
 
 `bytes()` is the allocated size. It covers the pool only: weights, graphs and the model's other
@@ -127,8 +129,10 @@ for (int slot : slots) pool.commit(group, slot, n);
   reshaped to heads, without a permute.
 - **Part of the history.** `n_read` below the capacity reads positions `0 .. n_read - 1` of each
   slot. It is part of the graph's shape: round it up to a few sizes and give each its own key.
-- **Padded batches.** A pool with a padding slot takes fewer slots than the graph has items. The rest
-  read and write the padding slot, which belongs to nobody.
+- **Padded batches.** A pool with padding slots takes fewer slots than the graph has items. The items
+  past them read the first padding slot, whose content means nothing. Each writes blocks of its own,
+  because `ggml_set_rows` is undefined where two writes meet: the padding slots need room for a write of
+  every padding item, and a batch that has more is refused.
 - **Masks.** Items have different lengths: mask what is past `length(group, slot)`. In a ring,
   `next(group, slot)` is where the next block goes, over the oldest of a full ring: what the mask
   and the positions start from.
@@ -146,7 +150,8 @@ for (int slot : slots) pool.commit(group, slot, n);
 ### A streaming encoder: Nemotron
 
 `NemotronEncoderKVCachePool` has one group: `SlidingWindow`, all layers, `left_context + chunk_enc()`
-positions in blocks of `chunk_enc()`, F32, K `DimFirst` and V `PositionFirst`, with a padding slot.
+positions in blocks of `chunk_enc()`, F32, K `DimFirst` and V `PositionFirst`. A padding slot has room for a ring of chunks: one is
+enough up to batches of 64 with the published checkpoint, and batches of 128 take three.
 
 ```text
 Two blocks of left context, one letter per chunk
@@ -163,8 +168,8 @@ The ring has room for the left context and the chunk, so the block that a chunk 
 that its frames no longer see. The graph writes the chunk, then reads the ring: a full ring is exactly
 what the chunk attends to, and the mask hides only the blocks not filled yet. The keys stay in ring
 order. The encoder computes the position scores oldest key first and picks them in ring order, from
-`next()`. The convolution caches stay in the encoder: they are not K/V, and are read by the same slot
-rows.
+`next()`. The convolution caches stay in the encoder, which gives the padding items rows of their own
+there too: they are not K/V.
 
 ### An encoder-decoder
 
@@ -176,7 +181,7 @@ class MyDecoderKVCachePool : public KVCachePool {
 public:
     enum Group { kSelf, kCross };
     MyDecoderKVCachePool(const Params & p, ggml_backend_dev_t device, int max_slots)
-        : KVCachePool("my-model decoder", device, max_slots, /*padding_slot =*/ false, groups(p)) {}
+        : KVCachePool("my-model decoder", device, max_slots, /*padding_slots =*/ 0, groups(p)) {}
 
 private:
     static std::vector<KVGroupConfig> groups(const Params & p) {

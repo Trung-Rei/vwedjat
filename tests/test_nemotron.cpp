@@ -36,6 +36,7 @@
 #include <fstream>
 #include <memory>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -277,6 +278,26 @@ static bool close(const std::vector<float> & a, const std::vector<float> & b) {
     return std::sqrt(err / norm) < 1e-4;
 }
 
+// The items that fill a batch up have state rows of their own.
+static void test_padding_rows() {
+    for (const int64_t max : {1, 4, 5, 12, 16, 100, 128}) {
+        int64_t most = 0;
+        for (int64_t n = 1; n <= max; ++n) {
+            const int64_t B = batch_shape(n, max);
+            CHECK(B >= n && B <= max);
+            most = std::max(most, B - n);
+            std::vector<int> slots;
+            for (int64_t i = 0; i < n; ++i) slots.push_back(int(max - 1 - i));
+            const std::vector<int32_t> rows = state_rows(slots, B, int(max));
+            CHECK(int64_t(rows.size()) == B && std::set<int32_t>(rows.begin(), rows.end()).size() == rows.size());
+            CHECK(std::equal(slots.begin(), slots.end(), rows.begin()));
+            for (size_t i = slots.size(); i < rows.size(); ++i) CHECK(rows[i] >= max && rows[i] < max + max_padding(max));
+        }
+        CHECK(max_padding(max) == most);
+    }
+    CHECK(max_padding(16) == 3 && max_padding(128) == 31);
+}
+
 // What a chunk attends to: the left context before it and itself, at their distances, wherever
 // the ring stands, and nothing of other streams or of the slot's last one.
 static void test_encoder_window(int chunk) {
@@ -332,6 +353,21 @@ static void test_encoder_window(int chunk) {
         }
     }
     CHECK(done[1] == n && done[3] == n);
+
+    // 13 streams run as 16, 9 as 12: three rows fill the batch up, more than the ring of a
+    // slot has blocks if the left context is short.
+    TinyEncoder many(uint32_t(chunk), uint32_t(chunk), 16), one(uint32_t(chunk), uint32_t(chunk), 1);
+    one.enc->reset_slot(0);
+    for (int c = 0; c < 6; ++c) {
+        const std::vector<float> want = one.run({one.item(0, 1, c, c)});
+        std::vector<EncoderInput> items;
+        for (int i = 0; i < (c < 4 ? 13 : 9); ++i) items.push_back(many.item((i * 5) % 16, i % 3 ? i : 1, c, c));
+        const std::vector<float> out = many.run(items);
+        for (size_t i = 0; i < items.size(); i += 3) {
+            const auto at = out.begin() + std::ptrdiff_t(i * want.size());
+            CHECK(close({at, at + std::ptrdiff_t(want.size())}, want));
+        }
+    }
 }
 
 // max |a - b|
@@ -1053,6 +1089,7 @@ int main() {
     test_features();
     test_detokenize();
     test_rel_scores();
+    test_padding_rows();
     test_encoder_window(4);
     test_encoder_window(1); // a chunk is a frame
     test_checkpoints();
