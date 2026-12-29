@@ -2,6 +2,7 @@ add_library(vwedjat STATIC
     core/backend.cpp
     core/cpu.cpp
     core/graph.cpp
+    core/kv_cache.cpp
     core/metrics.cpp
     core/model_loader.cpp
     core/gguf_loader.cpp

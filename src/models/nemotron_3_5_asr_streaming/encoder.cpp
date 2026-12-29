@@ -167,19 +167,41 @@ constexpr uint64_t kPrecomputeKey = 0;
 // the one in use is kept whatever its size.
 constexpr size_t kGraphBytes = size_t(2) << 30;
 
+namespace {
+
+KVGroupConfig encoder_history(const Params & p) {
+    KVGroupConfig c;
+    c.name     = "self-attention";
+    c.history  = KVHistory::SlidingWindow;
+    c.n_layers = p.n_layer;
+    c.n_heads  = p.n_head;
+    c.head_dim = p.n_embd / p.n_head;
+    c.capacity = p.left_context + p.chunk_enc();
+    c.block    = p.chunk_enc();
+    c.k_layout = KVLayout::DimFirst;
+    c.v_layout = KVLayout::PositionFirst;
+    return c;
+}
+
+} // namespace
+
+// the padding slot is that of the items that fill a batch up (batch_shape)
+NemotronEncoderKVCachePool::NemotronEncoderKVCachePool(const Params & p, ggml_backend_dev_t device, int max_slots)
+    : KVCachePool("nemotron-3.5-asr-streaming encoder", device, max_slots, /*padding_slot =*/ true, {encoder_history(p)}),
+      chunk_(p.chunk_enc()) {}
+
+void NemotronEncoderKVCachePool::start(int slot, int ring_block) { reset_at(kSelf, slot, ring_block * chunk_); }
+
 Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batch)
-    : s_(s), gr_(gr), max_slots_(max_slots), max_batch_(std::min(max_batch, max_slots)) {
+    : s_(s), gr_(gr), max_slots_(max_slots), max_batch_(std::min(max_batch, max_slots)), kv_(s.p, gr.device(), max_slots) {
     const Params & p = s.p;
     const int64_t d = p.n_embd, H = p.n_head, dk = d / H, L = p.left_context, T = p.chunk_enc();
     const int64_t kv = L + T, rows = kv + T - 1;
-    block_.assign(size_t(max_slots), 0);
-    ggml_init_params params = {ggml_tensor_overhead() * (4 * p.n_layer + 1), nullptr, /*no_alloc =*/ true};
+    ggml_init_params params = {ggml_tensor_overhead() * (2 * p.n_layer + 1), nullptr, /*no_alloc =*/ true};
     ctx_ = ggml_init(params);
     for (uint32_t l = 0; l < p.n_layer; ++l) {
         LayerState st;
-        // the last row is the slot of the items that fill a batch up (batch_shape)
-        st.k    = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, d, L + T, max_slots + 1);
-        st.v    = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, d, L + T, max_slots + 1);
+        // a row per slot of the attention cache, its padding slot last
         st.conv = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, d, p.conv_kernel - 1, max_slots + 1);
         st.pos  = ggml_new_tensor_3d(ctx_, GGML_TYPE_F32, dk, rows, H);
         state_.push_back(st);
@@ -187,7 +209,7 @@ Encoder::Encoder(const Shared & s, GraphRunner & gr, int max_slots, int max_batc
     buf_ = ggml_backend_alloc_ctx_tensors_from_buft(ctx_, ggml_backend_dev_buffer_type(gr.device()));
     if (!buf_) {
         ggml_free(ctx_);
-        throw std::runtime_error(std::string("nemotron-3.5-asr-streaming: cannot allocate the encoder caches on ") +
+        throw std::runtime_error(std::string("nemotron-3.5-asr-streaming: cannot allocate the encoder's conv caches on ") +
                                  ggml_backend_dev_name(gr.device()));
     }
     ggml_backend_buffer_clear(buf_, 0);
@@ -224,17 +246,10 @@ void Encoder::precompute() {
 }
 
 void Encoder::reset_slot(int slot, int ring_block) {
+    kv_.start(slot, ring_block);
     for (const LayerState & st : state_) {
-        for (ggml_tensor * t : {st.k, st.v, st.conv}) {
-            ggml_backend_tensor_memset(t, 0, size_t(slot) * t->nb[2], t->nb[2]);
-        }
+        ggml_backend_tensor_memset(st.conv, 0, size_t(slot) * st.conv->nb[2], st.conv->nb[2]);
     }
-    const int blocks = int((s_.p.left_context + s_.p.chunk_enc()) / s_.p.chunk_enc());
-    if (ring_block < 0 || ring_block >= blocks) {
-        throw std::logic_error("nemotron-3.5-asr-streaming: ring block " + std::to_string(ring_block) + ", the ring has " +
-                                 std::to_string(blocks));
-    }
-    block_[size_t(slot)] = ring_block;
 }
 
 // The graph of a batch of B streams, a chunk each: built once per shape and kept while the
@@ -255,13 +270,13 @@ void Encoder::build(int64_t B, bool fuse, uint64_t key) {
     // own frames. The mask leaves them the left_context frames before the chunk and the chunk.
     const int64_t KV = kv + T;
     ggml_tensor * mask   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, KV, T, 1, B);
-    ggml_tensor * slots  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
-    // where the chunk's K and V go in each item's ring, and which position scores, computed
-    // oldest key first, belong to the keys as they lie in the ring: the same for all layers
-    ggml_tensor * k_rows  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, H * B);
-    ggml_tensor * v_rows  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, d * B);
+    const KVReadRows  past = kv_.read_rows(ctx, kv_.kSelf, B, kv);
+    const KVWriteRows next = kv_.write_rows(ctx, kv_.kSelf, B, T);
+    ggml_tensor * slots  = past.k; // a whole ring is a row per slot, as a conv cache is
+    // which position scores, computed oldest key first, belong to the keys as they lie in the
+    // ring: the same for all layers
     ggml_tensor * pos_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, KV * B);
-    for (ggml_tensor * t : {mel_in, mask, slots, k_rows, v_rows, pos_ids}) ggml_set_input(t);
+    for (ggml_tensor * t : {mel_in, mask, pos_ids}) ggml_set_input(t);
     // Before a stream's first chunk there is nothing: its mel frames start with zeros, and
     // what the first two stride-2 stages make of those zeros (their biases) is zeroed too,
     // so that every stage pads the chunk with zeros as when it had fewer frames. 1 elsewhere.
@@ -327,13 +342,12 @@ void Encoder::build(int64_t B, bool fuse, uint64_t key) {
             // The cache of an item is a ring of kv frames in that layout, read before the call
             // overwrites its oldest block: the frames stay in ring order, and the mask and
             // the positions follow them.
-            ggml_tensor * k_all = ggml_concat(ctx, ggml_reshape_4d(ctx, read_state(st.k, d * kv), dk, kv, H, B), k, 1); // [dk, KV, H, B]
-            ggml_tensor * v_all = ggml_concat(ctx, ggml_reshape_4d(ctx, read_state(st.v, d * kv), kv, dk, H, B), v, 0); // [KV, dk, H, B]
-
-            ggml_tensor * k_new = ggml_reshape_2d(ctx, k, dk * T, H * B); // a row: a head's block
-            ggml_tensor * v_new = ggml_reshape_2d(ctx, v, T, d * B);      // a row: a block of one of a head's dims
-            stores.push_back(ggml_set_rows(ctx, ggml_reshape_2d(ctx, st.k, dk * T, (kv / T) * H * S), k_new, k_rows));
-            stores.push_back(ggml_set_rows(ctx, ggml_reshape_2d(ctx, st.v, T, (kv / T) * d * S), v_new, v_rows));
+            const KVPair ring   = kv_.read(ctx, past, kv_.state(kv_.kSelf, int(l)));
+            const KVPair stored = kv_.write(ctx, next, int(l), {k, v});
+            stores.push_back(stored.k);
+            stores.push_back(stored.v);
+            ggml_tensor * k_all = ggml_concat(ctx, ring.k, k, 1); // [dk, KV, H, B]
+            ggml_tensor * v_all = ggml_concat(ctx, ring.v, v, 0); // [KV, dk, H, B]
 
             ggml_tensor * q_p = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, q, dk, H, T, B), 0, 2, 1, 3)); // [dk, T, H, B]
             ggml_tensor * qu  = ggml_add(ctx, q_p, ggml_reshape_3d(ctx, Lw.pos_bias_u, dk, 1, H));
@@ -402,7 +416,7 @@ void Encoder::build(int64_t B, bool fuse, uint64_t key) {
     ggml_cgraph * gf = gr_.graph(proj);
     for (ggml_tensor * t : stores) ggml_build_forward_expand(gf, t);
     gr_.alloc(gf);
-    graphs_[key] = {key, gr_.generation(key), ++calls_, gf, mel_in, mask, slots, k_rows, v_rows, pos_ids,
+    graphs_[key] = {key, gr_.generation(key), ++calls_, gf, mel_in, mask, pos_ids, past, next,
                     {sub_mask[0], sub_mask[1]}, onehot, proj};
 
     // every shape keeps its memory: give back that of the shapes used longest ago
@@ -422,25 +436,13 @@ void Encoder::build(int64_t B, bool fuse, uint64_t key) {
 void Encoder::forward(const std::vector<EncoderInput> & items, std::vector<float> & out) {
     metrics::Span span("encoder");
     const Params & p = s_.p;
-    const int64_t L = p.left_context, T = p.chunk_enc(), kv = L + T, S = max_slots_, n = int64_t(items.size());
+    const int64_t L = p.left_context, T = p.chunk_enc(), kv = L + T, n = int64_t(items.size());
     const int64_t B = batch_shape(n, max_batch_); // the items past n are silence
-    const int64_t d = p.n_embd, H = p.n_head, dk = d / H, blocks = kv / T;
     const int64_t KV = kv + T;
 
     if (n < 1 || n > max_batch_) {
         throw std::logic_error("nemotron-3.5-asr-streaming: encoder batch of " + std::to_string(n) + " items, the encoder takes " +
                                  std::to_string(max_batch_));
-    }
-    std::vector<bool> taken(size_t(S), false);
-    for (const EncoderInput & item : items) {
-        if (item.slot < 0 || item.slot >= S) {
-            throw std::logic_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " outside the encoder's " +
-                                     std::to_string(S) + " slots");
-        }
-        if (taken[size_t(item.slot)]) {
-            throw std::logic_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " is in the encoder batch twice");
-        }
-        taken[size_t(item.slot)] = true;
     }
     const DecoderWeights & dec = s_.dec;
     const bool fuse = items[0].prompt >= 0 && dec.prompt_w[0];
@@ -463,15 +465,15 @@ void Encoder::forward(const std::vector<EncoderInput> & items, std::vector<float
     Graph & graph = graphs_.at(key);
     graph.used    = ++calls_;
     ggml_cgraph * gf     = graph.gf;
-    ggml_tensor * mel_in = graph.mel_in, * mask = graph.mask, * slots = graph.slots;
+    ggml_tensor * mel_in = graph.mel_in, * mask = graph.mask;
     ggml_tensor * onehot = graph.onehot, * proj = graph.proj;
 
     const size_t mel_bytes = size_t(p.n_mels) * size_t(p.chunk_mel()) * sizeof(float);
     silence_.resize(mel_bytes / sizeof(float), 0.0f);
-    const EncoderInput silence{max_slots_, silence_.data(), 0, items[0].prompt, false};
+    const EncoderInput silence{-1, silence_.data(), 0, items[0].prompt, false};
     std::vector<float>   m(size_t(KV * T * B), 0.0f);
-    std::vector<int32_t> ids(static_cast<size_t>(B));
-    std::vector<int32_t> kr(size_t(H * B)), vr(size_t(d * B)), pos(size_t(KV * B));
+    std::vector<int>     slots; // the items past n take the padding slot
+    std::vector<int32_t> pos(size_t(KV * B));
     std::vector<float>   oh(onehot ? size_t(p.n_prompts) * size_t(T * B) : 0, 0.0f);
     std::vector<float>   sub[2];
     for (int stage = 0; stage < 2; ++stage) sub[stage].assign(size_t(ggml_nelements(graph.sub_mask[stage])), 1.0f);
@@ -485,22 +487,15 @@ void Encoder::forward(const std::vector<EncoderInput> & items, std::vector<float
             }
         }
         ggml_backend_tensor_set(mel_in, item.mel, size_t(b) * mel_bytes, mel_bytes);
-        // the chunk goes to ring block `at`, the ring's oldest
-        const int64_t at = b < n ? block_[size_t(item.slot)] : 0;
-        if (b < n) block_[size_t(item.slot)] = int((at + 1) % blocks);
+        // the chunk goes over the ring's oldest block, from frame `at`
+        const int64_t at = b < n ? kv_.next(kv_.kSelf, item.slot) : 0;
+        if (b < n) slots.push_back(item.slot);
         // NeMo's warm-up rule: the first left_context - cache_filled cache rows are not real frames yet
         const int64_t empty = std::max<int64_t>(0, L - item.cache_filled);
-        ids[size_t(b)] = item.slot;
-        for (int64_t h = 0; h < H; ++h) {
-            kr[size_t(b * H + h)] = int32_t((item.slot * H + h) * blocks + at);
-            for (int64_t i = 0; i < dk; ++i) {
-                vr[size_t((b * H + h) * dk + i)] = int32_t(((item.slot * H + h) * dk + i) * blocks + at);
-            }
-        }
         // Key j is `age` frames into [the ring, oldest first | the call's frames]; the frames
         // of the last left_context start at T, after the block the call overwrites first.
         for (int64_t j = 0; j < KV; ++j) {
-            const int64_t age = j < kv ? ((j - at * T) % kv + kv) % kv : j;
+            const int64_t age = j < kv ? (j - at + kv) % kv : j;
             pos[size_t(b * KV + j)] = int32_t(b * KV + age);
             // the chunk attends to the left_context frames before it and to itself
             if (age >= T + empty) continue;
@@ -511,15 +506,15 @@ void Encoder::forward(const std::vector<EncoderInput> & items, std::vector<float
         }
     }
     ggml_backend_tensor_set(mask, m.data(), 0, ggml_nbytes(mask));
-    ggml_backend_tensor_set(slots, ids.data(), 0, ggml_nbytes(slots));
-    ggml_backend_tensor_set(graph.k_rows, kr.data(), 0, ggml_nbytes(graph.k_rows));
-    ggml_backend_tensor_set(graph.v_rows, vr.data(), 0, ggml_nbytes(graph.v_rows));
+    kv_.set_rows(graph.past, slots);
+    kv_.set_rows(graph.next, slots);
     ggml_backend_tensor_set(graph.pos_ids, pos.data(), 0, ggml_nbytes(graph.pos_ids));
     for (int stage = 0; stage < 2; ++stage) {
         ggml_backend_tensor_set(graph.sub_mask[stage], sub[stage].data(), 0, ggml_nbytes(graph.sub_mask[stage]));
     }
     if (onehot) ggml_backend_tensor_set(onehot, oh.data(), 0, ggml_nbytes(onehot));
     gr_.compute(gf);
+    for (const int slot : slots) kv_.commit(kv_.kSelf, slot, T);
 
     out.resize(size_t(p.joint_dim) * size_t(T * n));
     ggml_backend_tensor_get(proj, out.data(), 0, out.size() * sizeof(float));

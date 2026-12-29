@@ -64,7 +64,8 @@ Terms:
   its own stages), which becomes the next stage's input.
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
-  it sees a request id the slot did not hold before (`SlotRequests`).
+  it sees a request id the slot did not hold before (`SlotRequests`). Attention keys and values
+  that outlive a step are kept by a `KVCachePool`: [KV cache](kv-cache.md).
 - **Units:** what schedulers count. These are PCM samples, tokens or text bytes,
   depending on the stage.
 - **Errors:** if a model runner throws, only the requests in that batch fail. The
@@ -174,7 +175,7 @@ include/vwedjat/            public API
   metrics.hpp                 Prometheus counters / gauges / histograms, Span, Chrome trace
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
-                              the CPU count for compute threads (affinity and cgroup quota)
+                              the CPU count for compute threads (affinity and cgroup quota), GraphRunner, KVCachePool
   layers/                     blocks shared by models: mel filterbank
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
