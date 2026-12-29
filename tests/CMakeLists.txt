@@ -26,6 +26,8 @@ endif()
 target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
 vwedjat_test(test_graph)
 target_include_directories(test_graph PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/graph.hpp
+vwedjat_test(test_kv_cache)
+target_include_directories(test_kv_cache PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/kv_cache.hpp
 vwedjat_test(test_layers)
 target_include_directories(test_layers PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/
 vwedjat_test(test_cpu "${CMAKE_CURRENT_BINARY_DIR}")

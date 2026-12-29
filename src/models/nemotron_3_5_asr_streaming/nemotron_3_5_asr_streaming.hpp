@@ -8,6 +8,7 @@
 
 #include <vwedjat/model_runner.hpp>
 
+#include "core/kv_cache.hpp"
 #include "core/model_loader.hpp"
 
 #include <ggml-backend.h>
@@ -168,6 +169,11 @@ private:
 // 8, 12, 16, 24, 32, .. (at most `max`): each is built once and keeps its memory, and CUDA replays
 // it. What fills a batch up is ignored.
 int64_t batch_shape(int64_t n, int64_t max);
+int64_t max_padding(int64_t max); // the most items that fill a batch of 1 .. max up
+
+// State rows of a batch of B items: its slots, then a row each of those after the slots for
+// the items that fill it up. No row twice: two writes to one row are undefined.
+std::vector<int32_t> state_rows(const std::vector<int> & slots, int64_t B, int max_slots);
 
 // One stream's chunk for the encoder.
 struct EncoderInput {
@@ -178,13 +184,26 @@ struct EncoderInput {
     bool          first        = false;   // mel starts with the stream's first chunk: first_pad() zero frames, then its frames
 };
 
-// The relative shift of Transformer-XL (NeMo's rel_shift), for keys oldest first. scores
-// [n_pos, n_frames, r]: column i holds frame i's scores for n_pos keys in a row, oldest first;
-// a frame's keys start a row after those of the frame before, frame 0's at row 1. Returns
-// [n_keys, n_frames, r] with the scores at their keys' rows, without those past the last
-// key; the other pairs get a zero or a neighbour's score, for a mask to drop.
-// n_keys >= n_pos.
-ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys);
+// The relative shift of Transformer-XL (NeMo's rel_shift) for keys oldest first, as a view.
+// scores [n_keys + n_frames - 1, n_frames, ..]: a row per relative position, the farthest back
+// first. Returns [n_keys, n_frames, ..]: the frames are the newest keys, so frame i's scores
+// start n_frames - 1 - i rows down its column.
+ggml_tensor * rel_scores(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys);
+
+// The encoder's projected keys and values of the last left_context + chunk_enc() frames of each
+// stream: a ring of chunks, laid out as the attention products read them.
+class NemotronEncoderKVCachePool : public KVCachePool {
+public:
+    static constexpr int kSelf = 0;
+
+    NemotronEncoderKVCachePool(const Params & p, ggml_backend_dev_t device, int max_slots, int max_batch);
+
+    // A new stream, whose first chunk goes to this block of the ring.
+    void start(int slot, int ring_block);
+
+private:
+    int64_t chunk_; // encoder frames of a chunk: a block
+};
 
 // Cache-aware FastConformer, one chunk of each of several streams per call.
 // Keeps the attention K/V and conv caches of `max_slots` streams on the device; a call takes
@@ -219,24 +238,22 @@ private:
         uint64_t      generation = 0;          // the runner's, for the key, when it was allocated
         uint64_t      used       = 0;          // the call that last ran it
         ggml_cgraph * gf         = nullptr;
-        ggml_tensor * mel_in = nullptr, * mask = nullptr, * slots = nullptr;
-        ggml_tensor * k_rows = nullptr, * v_rows = nullptr, * pos_ids = nullptr; // the items' places in their rings
+        ggml_tensor * mel_in = nullptr, * mask = nullptr, * pos_ids = nullptr, * conv_rows = nullptr;
+        KVReadRows    past;                                                      // the items' rings
+        KVWriteRows   next;                                                      // where their chunks go
         ggml_tensor * sub_mask[2] = {nullptr, nullptr};                          // zeroes the history of first chunks
         ggml_tensor * onehot = nullptr, * proj = nullptr;
     };
     std::map<uint64_t, Graph> graphs_;
     uint64_t                  calls_ = 0;
-    ggml_context *        ctx_ = nullptr;      // state tensors
+    NemotronEncoderKVCachePool kv_;
+    ggml_context *        ctx_ = nullptr;      // the other state tensors
     ggml_backend_buffer_t buf_ = nullptr;      // on the weights' device
     struct LayerState {
-        ggml_tensor * k, * v;                  // [n_embd, kv, max_slots + 1] projected keys / values of the last kv = left_context +
-                                               // chunk frames, a ring of chunks; a slot's row is [head_dim, kv, n_head] for k,
-                                               // [kv, head_dim, n_head] for v
-        ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots + 1] depthwise conv inputs
+        ggml_tensor * conv;                    // [n_embd, conv_kernel - 1, max_slots + max_padding()] depthwise conv inputs
         ggml_tensor * pos;                     // [head_dim, rows, n_head] linear_pos(pos_emb window), chunk-invariant
     };
     std::vector<LayerState> state_;
-    std::vector<int>        block_;            // per slot: the ring block its next chunk overwrites
     std::vector<float>      silence_;          // mel frames of the items that fill a batch up to a shape in use
 };
 

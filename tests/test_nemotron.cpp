@@ -1,4 +1,4 @@
-// Nemotron ASR pieces that need no checkpoint (log-mel, detokenize), and with the
+// Nemotron ASR pieces that need no checkpoint (log-mel, detokenize, an encoder with random weights), and with the
 // official checkpoints of https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b:
 //   VWEDJAT_TEST_NEMOTRON=<the .gguf>
 //   VWEDJAT_TEST_NEMOTRON_SAFETENSORS=<folder with model.safetensors, config.json,
@@ -32,9 +32,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -153,39 +155,217 @@ static void test_detokenize() {
 }
 
 // The position scores of a frame land on the keys they are for.
-static void test_rel_shift() {
+static void test_rel_scores() {
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu) { init_backends(); cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU); }
     CHECK(cpu);
     GraphRunner gr(cpu, 1);
-    // chunks of 2 frames, 6 keys in the ring, a call of 3 chunks: 7 positions, as the
-    // encoder's kv + chunk - 1, and 12 keys
-    const int64_t n_pos = 7, n_frames = 6, n_keys = 12, r = 2;
+    const int64_t n_frames = 3, n_keys = 8, n_pos = n_keys + n_frames - 1, r = 2;
     ggml_context * ctx = gr.begin();
     ggml_tensor *  in  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_pos, n_frames, r);
     ggml_set_input(in);
-    ggml_tensor * out = rel_shift(ctx, in, n_keys);
+    ggml_tensor * out = ggml_cont(ctx, rel_scores(ctx, in, n_keys));
     ggml_set_output(out);
     ggml_cgraph * gf = gr.graph(out);
     gr.alloc(gf);
-    const auto score = [](int64_t p, int64_t i, int64_t k) { return float(1 + p + 10 * i + 100 * k); };
-    std::vector<float> a(size_t(n_pos * n_frames * r));
-    for (int64_t k = 0; k < r; ++k) {
-        for (int64_t i = 0; i < n_frames; ++i) {
-            for (int64_t p = 0; p < n_pos; ++p) a[size_t((k * n_frames + i) * n_pos + p)] = score(p, i, k);
-        }
-    }
+    // row p is n_keys - 1 - p frames back
+    const auto score = [](int64_t back, int64_t i, int64_t k) { return float(back + 100 * i + 1000 * k); };
+    std::vector<float> a;
+    for (int64_t k = 0; k < r; ++k) for (int64_t i = 0; i < n_frames; ++i) for (int64_t p = 0; p < n_pos; ++p) a.push_back(score(n_keys - 1 - p, i, k));
     ggml_backend_tensor_set(in, a.data(), 0, ggml_nbytes(in));
     gr.compute(gf);
     CHECK(out->ne[0] == n_keys && out->ne[1] == n_frames && out->ne[2] == r);
     std::vector<float> b(size_t(n_keys * n_frames * r));
     ggml_backend_tensor_get(out, b.data(), 0, ggml_nbytes(out));
-    for (int64_t k = 0; k < r; ++k) {
-        for (int64_t i = 0; i < n_frames; ++i) {
-            // a later frame's last positions are keys after the newest: not there
-            for (int64_t p = 0; p < n_pos && p + i + 1 < n_keys; ++p) {
-                CHECK(b[size_t((k * n_frames + i) * n_keys + p + i + 1)] == score(p, i, k));
+    for (int64_t k = 0; k < r; ++k) for (int64_t i = 0; i < n_frames; ++i) for (int64_t key = 0; key < n_keys; ++key) {
+        const int64_t frame = n_keys - n_frames + i; // the frames are the newest keys
+        CHECK(b[size_t((k * n_frames + i) * n_keys + key)] == score(frame - key, i, k));
+    }
+    bool refused = false;
+    try {
+        rel_scores(ctx, in, n_keys + 1);
+    } catch (const std::logic_error &) {
+        refused = true;
+    }
+    CHECK(refused);
+}
+
+// A one-layer encoder with random weights: small enough for the CPU, and what one layer sees
+// is known exactly.
+struct TinyEncoder {
+    Shared                      s;
+    ggml_context *              ctx = nullptr;
+    ggml_backend_buffer_t       buf = nullptr;
+    std::unique_ptr<GraphRunner> gr;
+    std::unique_ptr<Encoder>     enc;
+
+    TinyEncoder(uint32_t left_context, uint32_t chunk, int slots) {
+        Params & p = s.p;
+        p.n_mels = 16; p.n_layer = 1; p.n_embd = 16; p.n_head = 2; p.n_ff = 32; p.conv_kernel = 3; p.subsampling = 8;
+        p.sub_channels = 4; p.pos_emb_max = 64; p.left_context = left_context; p.right_context = chunk - 1; p.joint_dim = 8;
+        s.device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ctx = ggml_init({ggml_tensor_overhead() * 64, nullptr, true});
+        std::vector<ggml_tensor *> random;
+        const auto t = [&](int64_t a, int64_t b = 1, int64_t c = 1, int64_t d = 1) {
+            random.push_back(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, a, b, c, d));
+            return random.back();
+        };
+        const int64_t d = p.n_embd, ff = p.n_ff, c = p.sub_channels;
+        const int64_t conv[5][4] = {{3, 3, 1, c}, {3, 3, 1, c}, {1, 1, c, c}, {3, 3, 1, c}, {1, 1, c, c}};
+        for (int i = 0; i < 5; ++i) {
+            s.enc.sub_conv_w[i] = t(conv[i][0], conv[i][1], conv[i][2], conv[i][3]);
+            s.enc.sub_conv_b[i] = t(c);
+        }
+        s.enc.sub_out_w = t(c * p.sub_bins(), d);
+        s.enc.sub_out_b = t(d);
+        ConformerLayer L;
+        for (ggml_tensor ** v : {&L.ff1_norm_w, &L.ff1_norm_b, &L.att_norm_w, &L.att_norm_b, &L.conv_norm_w, &L.conv_norm_b, &L.dw_norm_w,
+                                 &L.dw_norm_b, &L.ff2_norm_w, &L.ff2_norm_b, &L.out_norm_w, &L.out_norm_b}) *v = t(d);
+        for (ggml_tensor ** m : {&L.q, &L.k, &L.v, &L.out, &L.pos, &L.pw2}) *m = t(d, d);
+        L.ff1_up = t(d, ff); L.ff1_down = t(ff, d); L.ff2_up = t(d, ff); L.ff2_down = t(ff, d);
+        L.pos_bias_u = t(d / p.n_head, p.n_head); L.pos_bias_v = t(d / p.n_head, p.n_head);
+        L.pw1 = t(d, 2 * d); L.dw = t(p.conv_kernel, 1, d);
+        s.enc.layers.push_back(L);
+        s.dec.joint_enc_w = t(d, p.joint_dim);
+        s.dec.joint_enc_b = t(p.joint_dim);
+        s.enc.pos_emb = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, 2 * int64_t(p.pos_emb_max) - 1);
+        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(s.device));
+        std::mt19937 rng(3);
+        for (ggml_tensor * w : random) {
+            std::vector<float> x(size_t(ggml_nelements(w)));
+            for (float & v : x) v = float(rng() % 2001) / 1000.0f - 1.0f;
+            ggml_backend_tensor_set(w, x.data(), 0, ggml_nbytes(w));
+        }
+        const std::vector<float> pe = rel_pos_encoding(d, p.pos_emb_max);
+        ggml_backend_tensor_set(s.enc.pos_emb, pe.data(), 0, ggml_nbytes(s.enc.pos_emb));
+        gr  = std::make_unique<GraphRunner>(s.device, 1);
+        enc = std::make_unique<Encoder>(s, *gr, slots, slots);
+    }
+    ~TinyEncoder() {
+        enc.reset();
+        gr.reset();
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // chunk `chunk` of a signal, as the `done`th of its stream; the signal goes on for ever
+    EncoderInput item(int slot, int signal, int chunk, int done) {
+        const Params & p = s.p;
+        std::vector<float> & mel = mels.emplace_back();
+        for (int64_t f = 0; f < p.chunk_mel(); ++f) for (int64_t m = 0; m < p.n_mels; ++m) {
+            const double t = double(chunk * p.chunk_frames() + f);
+            mel.push_back(float(std::sin(0.37 * t * (1 + signal) + 0.9 * double(m)) + 0.5 * std::sin(0.011 * t * t + double(m * signal))));
+        }
+        return {slot, mel.data(), int(std::min<int64_t>(done * p.chunk_enc(), p.left_context)), -1, false};
+    }
+    std::vector<float> run(const std::vector<EncoderInput> & items) {
+        std::vector<float> out;
+        enc->forward(items, out);
+        mels.clear();
+        return out;
+    }
+    std::deque<std::vector<float>> mels;
+};
+
+static bool close(const std::vector<float> & a, const std::vector<float> & b) {
+    CHECK(a.size() == b.size());
+    double err = 0, norm = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        err  += (double(a[i]) - b[i]) * (double(a[i]) - b[i]);
+        norm += double(a[i]) * a[i];
+    }
+    CHECK(norm > 0);
+    return std::sqrt(err / norm) < 1e-4;
+}
+
+// The items that fill a batch up have state rows of their own.
+static void test_padding_rows() {
+    for (const int64_t max : {1, 4, 5, 12, 16, 100, 128}) {
+        int64_t most = 0;
+        for (int64_t n = 1; n <= max; ++n) {
+            const int64_t B = batch_shape(n, max);
+            CHECK(B >= n && B <= max);
+            most = std::max(most, B - n);
+            std::vector<int> slots;
+            for (int64_t i = 0; i < n; ++i) slots.push_back(int(max - 1 - i));
+            const std::vector<int32_t> rows = state_rows(slots, B, int(max));
+            CHECK(int64_t(rows.size()) == B && std::set<int32_t>(rows.begin(), rows.end()).size() == rows.size());
+            CHECK(std::equal(slots.begin(), slots.end(), rows.begin()));
+            for (size_t i = slots.size(); i < rows.size(); ++i) CHECK(rows[i] >= max && rows[i] < max + max_padding(max));
+        }
+        CHECK(max_padding(max) == most);
+    }
+    CHECK(max_padding(16) == 3 && max_padding(128) == 31);
+}
+
+// What a chunk attends to: the left context before it and itself, at their distances, wherever
+// the ring stands, and nothing of other streams or of the slot's last one.
+static void test_encoder_window(int chunk) {
+    const int window = 3; // chunks of left context
+    TinyEncoder tiny(uint32_t(window * chunk), uint32_t(chunk), 8);
+    const int n = 3 * (window + 1) + 2; // round the ring three times
+    std::vector<std::vector<float>> alone;
+    tiny.enc->reset_slot(0);
+    for (int c = 0; c < n; ++c) alone.push_back(tiny.run({tiny.item(0, 1, c, c)}));
+
+    // One chunk of the stream has other audio. It counts for the chunks that see it, and for
+    // those whose convolution reads frames that saw it: all of these, and no later one.
+    const int reach = window + (int(tiny.s.p.conv_kernel) - 1 + chunk - 1) / chunk;
+    for (int other = 0; other < n; ++other) {
+        tiny.enc->reset_slot(1, other % (window + 1)); // from any block of the ring
+        for (int c = 0; c < n; ++c) {
+            const std::vector<float> out = tiny.run({tiny.item(1, c == other ? 2 : 1, c, c)});
+            CHECK(close(out, alone[size_t(c)]) == (c < other || c > other + reach));
+        }
+    }
+
+    // A longer left context changes nothing before the shorter one is full: what is not
+    // filled yet is not seen.
+    TinyEncoder longer(uint32_t(4 * window * chunk), uint32_t(chunk), 1);
+    longer.enc->reset_slot(0);
+    for (int c = 0; c <= window + 1; ++c) CHECK(close(longer.run({longer.item(0, 1, c, c)}), alone[size_t(c)]) == (c <= window));
+
+    // Streams at other points of their rings, in any order, in batches with a row to fill up
+    // (5 streams run as 6) and with slots that had another stream before.
+    std::vector<int> done(5, 0);
+    for (int slot = 0; slot < 5; ++slot) tiny.enc->reset_slot(slot);
+    for (int step = 0; step < 3 * n; ++step) {
+        std::vector<EncoderInput> items;
+        for (int i = 0; i < 5; ++i) {
+            const int slot = (i * 3 + step) % 5;
+            if ((step + slot) % 4 == 0 || done[size_t(slot)] == n) continue;
+            if (slot == 1 && step == 9) { // cancelled: a new stream has the slot
+                tiny.enc->reset_slot(slot);
+                done[size_t(slot)] = 0;
             }
+            items.push_back(tiny.item(slot, slot % 2 ? 1 : slot + 2, done[size_t(slot)], done[size_t(slot)]));
+        }
+        if (items.empty()) continue;
+        std::vector<int> slots;
+        for (const EncoderInput & item : items) slots.push_back(item.slot);
+        const std::vector<float> out = tiny.run(items);
+        const auto size = std::ptrdiff_t(out.size() / slots.size());
+        for (size_t i = 0; i < slots.size(); ++i) {
+            int & c = done[size_t(slots[i])];
+            const auto at = out.begin() + std::ptrdiff_t(i) * size;
+            if (slots[i] % 2) CHECK(close({at, at + size}, alone[size_t(c)]));
+            ++c;
+        }
+    }
+    CHECK(done[1] == n && done[3] == n);
+
+    // 13 streams run as 16, 9 as 12: three rows fill the batch up, more than the ring of a
+    // slot has blocks if the left context is short.
+    TinyEncoder many(uint32_t(chunk), uint32_t(chunk), 16), one(uint32_t(chunk), uint32_t(chunk), 1);
+    one.enc->reset_slot(0);
+    for (int c = 0; c < 6; ++c) {
+        const std::vector<float> want = one.run({one.item(0, 1, c, c)});
+        std::vector<EncoderInput> items;
+        for (int i = 0; i < (c < 4 ? 13 : 9); ++i) items.push_back(many.item((i * 5) % 16, i % 3 ? i : 1, c, c));
+        const std::vector<float> out = many.run(items);
+        for (size_t i = 0; i < items.size(); i += 3) {
+            const auto at = out.begin() + std::ptrdiff_t(i * want.size());
+            CHECK(close({at, at + std::ptrdiff_t(want.size())}, want));
         }
     }
 }
@@ -908,7 +1088,10 @@ static void test_checkpoints() {
 int main() {
     test_features();
     test_detokenize();
-    test_rel_shift();
+    test_rel_scores();
+    test_padding_rows();
+    test_encoder_window(4);
+    test_encoder_window(1); // a chunk is a frame
     test_checkpoints();
     std::printf("test_nemotron: ok\n");
     return 0;
