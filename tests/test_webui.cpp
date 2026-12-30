@@ -46,6 +46,7 @@ int main() {
     CHECK(page.find("\"/v1/realtime\"") != std::string::npos);
     CHECK(page.find("data-mode=\"s2s\"") != std::string::npos);            // the conversation tab
     CHECK(page.find("response.output_audio.delta") != std::string::npos);   // plays the assistant's audio
+    CHECK(page.find("talkSchedule(T, out.currentTime") != std::string::npos); // and keeps its delay bounded
     CHECK(page.find("://") == std::string::npos); // nothing from the internet: works offline
 
     const auto on = get("/");

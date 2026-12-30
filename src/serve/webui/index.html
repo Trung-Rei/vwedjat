@@ -720,7 +720,26 @@ async function startRecording() {
 // frame and plays as it arrives. Output frame k answers once input frame k + 1 has been
 // sent: its latency is the time between the two.
 
-const TALK_SLACK = 0.1; // seconds of assistant audio buffered before it plays
+const TALK_SLACK = 0.1;     // seconds of assistant audio buffered before it plays
+const TALK_MAX_QUEUE = 0.5; // seconds of it that may wait to play: more is a delay the user hears
+
+// When `seconds` of audio that arrive at `now` start to play. After a stall the late frames
+// come all at once; played in full they would delay everything after them, so what waits is
+// dropped for the newest. The audio left after Stop plays to its end.
+function talkSchedule(T, now, seconds) {
+  if (T.next < now) { // the queue ran dry: start again after some slack
+    if (T.gotFrames > 1) T.under++;
+    T.next = now + TALK_SLACK;
+  } else if (!T.stopping && T.next - now > TALK_MAX_QUEUE) {
+    for (const src of T.playing) src.stop();
+    T.playing.clear();
+    T.skipped += T.next - now - TALK_SLACK;
+    T.next = now + TALK_SLACK;
+  }
+  const at = T.next;
+  T.next += seconds;
+  return at;
+}
 
 function pct(xs, q) {
   if (!xs.length) return 0;
@@ -732,7 +751,7 @@ function talkStats(T) {
   const ms = (s) => Math.round(s * 1000) + " ms";
   const behind = Math.max(0, T.sentFrames - 1 - T.gotFrames) * T.frame / T.rate;
   return [T.lat.length && "latency " + ms(T.lat[T.lat.length - 1]) + " · p50 " + ms(pct(T.lat, 0.5)) + " · p95 " + ms(pct(T.lat, 0.95)),
-          "behind " + ms(behind), "underruns " + T.under, T.gotFrames + " frames"].filter(Boolean);
+          "behind " + ms(behind), "underruns " + T.under, T.skipped > 0 && "skipped " + ms(T.skipped), T.gotFrames + " frames"].filter(Boolean);
 }
 
 function talkIdle(error) {
@@ -749,7 +768,7 @@ async function startTalk() {
   if (!navigator.mediaDevices) return talkIdle("The microphone needs https or localhost.");
   const model = $("s2s-model").value, rate = (state.info[model] && state.info[model].sample_rate) || 24000;
   const out = new AudioContext(); // made on the click, so that it may play
-  const T = talk = { model, rate, outRate: rate, frame: 0, buf: [], sent: [], sentFrames: 0, gotFrames: 0, lat: [], under: 0,
+  const T = talk = { model, rate, outRate: rate, frame: 0, buf: [], sent: [], sentFrames: 0, gotFrames: 0, lat: [], under: 0, skipped: 0, playing: new Set(),
                      next: 0, text: "", t0: performance.now(), done: false };
   updateButtons();
 
@@ -799,15 +818,12 @@ async function startTalk() {
       ch[i] = (v >= 0x8000 ? v - 0x10000 : v) / 32768;
       peak = Math.max(peak, Math.abs(ch[i]));
     }
-    if (T.next < out.currentTime) { // the queue ran dry: start again after some slack
-      if (T.gotFrames > 1) T.under++;
-      T.next = out.currentTime + TALK_SLACK;
-    }
     const src = out.createBufferSource();
     src.buffer = buf;
     src.connect(out.destination);
-    src.start(T.next);
-    T.next += buf.duration;
+    src.onended = () => T.playing.delete(src);
+    src.start(talkSchedule(T, out.currentTime, buf.duration));
+    T.playing.add(src);
     them.push(Math.min(1, 0.04 + peak * 1.6));
     them.shift();
   };

@@ -425,6 +425,11 @@ private:
 // frame of raw PCM16, and hands it to `append`; session.update gets `session` as it is
 // (nothing a client sets is applied yet). Returns true at input_audio_buffer.commit,
 // false when the connection ends first. A bad event gets an error and is skipped.
+// TODO: end the session of a client that vanished without closing (a dropped network). It
+// holds its place until httplib's read timeout (300 s), and a conversation has no queue to
+// wait in. A shorter ws.set_read_timeout() with more frequent pings does it, as a pong
+// restarts the timeout; set_websocket_max_missed_pongs() does not: pongs count only while
+// the server reads, so it would cut a session still sending its output after the commit.
 bool read_audio(RealtimeSocket & rt, const json & session, const std::function<void(std::vector<float>)> & on_audio) {
     auto append = [&](std::vector<float> pcm) {
         if (!pcm.empty()) on_audio(std::move(pcm));
