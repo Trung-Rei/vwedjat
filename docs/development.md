@@ -122,7 +122,7 @@ than one graph. Nemotron's runners also round a batch up to one of a few sizes
 A model sets each stage's limits in `pipeline_config()` (`SchedulerParams`). The command
 line can replace two of them for every stage of the models of a task, as sglang-omni's
 `--<stage>.engine.*` does for one stage: `--asr.engine.max_slots`, `--asr.engine.max_batch_size`
-(`--tts.engine.*` for TTS). `resolve_pipeline_config()` applies them (`EngineArgs`) before the
+(`--tts.engine.*` for TTS, `--s2s.engine.*` for S2S). `resolve_pipeline_config()` applies them (`EngineArgs`) before the
 stages, their schedulers and their model runners are built, so a runner that sizes its states
 by `stage.params` gets the new values; every entry point (`serve`, `inspect`, `bench`,
 `transcribe`) goes through it, and `inspect`, the server log and `/model_info` show the result.
@@ -130,7 +130,8 @@ A model must not read limits from anywhere but `stage.params`. The server's admi
 (`--max-running-requests`, `--max-queued-requests`) is separate from both.
 
 The server sends an endpoint only to a model that declares it in `Model::capabilities()`:
-`transcription`, `realtime`, `speech`. An offline model does not declare `realtime`: its
+`transcription`, `realtime`, `speech`, `conversation` (S2S: `/v1/realtime` as a live conversation).
+An offline model does not declare `realtime`: its
 `SimpleScheduler` waits for all the audio, so a speaker would see no text before the commit.
 
 ### Models
