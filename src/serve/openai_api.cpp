@@ -27,9 +27,16 @@ using nlohmann::json;
 
 namespace {
 
+// JSON text of a body or an event. A model's text may hold an incomplete character (a
+// token can be part of one), on which a plain dump() throws, and in the thread that sends
+// a live session's output that would end the server: the bad bytes become U+FFFD.
+std::string to_text(const json & body) {
+    return body.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
 void send_json(httplib::Response & res, const json & body, int status = 200) {
     res.status = status;
-    res.set_content(body.dump(), "application/json");
+    res.set_content(to_text(body), "application/json");
 }
 
 void send_error(httplib::Response & res, const ProtocolError & e) {
@@ -66,7 +73,7 @@ bool form_bool(const std::string & value, const char * param) {
 }
 
 std::string sse(const json & event) {
-    return "data: " + event.dump() + "\n\n";
+    return "data: " + to_text(event) + "\n\n";
 }
 
 // The model named in the request (by its served name or its architecture) when it
@@ -406,7 +413,7 @@ public:
 
     void send(json event) { // from the reading thread and the one sending the output
         event["event_id"] = "event_" + std::to_string(next_event_++);
-        ws_.send(event.dump());
+        ws_.send(to_text(event));
     }
 
     // `client_event`: the event_id of the client event it answers, if any
@@ -575,7 +582,7 @@ void converse(ServedModel & m, RealtimeSocket & rt, bool report_progress) {
     const int         rate     = int(m.model->sample_rate());
     const json        session  = {{"type", "realtime"}, {"model", m.name}, {"input_audio_format", "pcm16"},
                                   {"output_audio_format", "pcm16"}, {"input_sample_rate", rate}, {"output_sample_rate", rate},
-                                  {"input_frame_samples", m.model->pipeline_config().stages.front().params.chunk}};
+                                  {"input_frame_samples", m.runner->config().stages.front().params.chunk}};
     rt.send({{"type", "session.created"}, {"session", session}});
     rt.send({{"type", "response.created"}, {"response", {{"id", response}, {"status", "in_progress"}}}});
     const json part = {{"response_id", response}, {"item_id", item}, {"output_index", 0}, {"content_index", 0}};

@@ -52,16 +52,16 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
         It takes a streaming model only (Nemotron); an offline one transcribes uploads.</p>
 
       <h2>Live conversation</h2>
-      <p>With a speech-to-speech model (Moshi), <code>/v1/realtime?model=&lt;it&gt;</code> is a full-duplex conversation.
-        Send audio the same way, without pause and silence included, at the rate <code>session.created</code> gives
-        (24 kHz for Moshi). The model answers one frame (<code>session.input_frame_samples</code>, 80 ms) for each
+      <p>No speech-to-speech model is included yet (<a href="../models/moshi/">Moshi</a> is coming). With one, <code>/v1/realtime?model=&lt;it&gt;</code> is a full-duplex conversation.
+        Send audio the same way, without pause and silence included, at the rate <code>session.created</code> gives.
+        The model takes frames of <code>session.input_frame_samples</code> and answers one for each
         frame it hears: <code>response.output_audio.delta</code> carries base64 PCM16 of the assistant, and
         <code>response.output_audio_transcript.delta</code> its text. <code>input_audio_buffer.commit</code> ends the
         conversation: the rest comes out, then <code>response.output_audio_transcript.done</code> and
         <code>response.done</code>. Closing the connection without a commit stops the conversation at once.</p>
       <p>Add <code>&amp;progress=true</code> to the URL, for either kind of session, to also get
         <code>vwedjat.input_audio.processed</code> events. Their <code>audio_end_ms</code> says how much of the audio
-        you sent is through the model. Moshi reports its first frame together with the second.</p>
+        you sent is through the model.</p>
 
       <h2>Load control</h2>
       <p>Each model takes up to <code>--max-running-requests</code> requests in its pipeline at once (256 by default).
@@ -69,7 +69,7 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
         answers <code>503</code> at once with a <code>server is busy</code> error, so an overloaded client learns it
         right away and can retry, instead of waiting without end. A live session on <code>/v1/realtime</code>
         holds a place for as long as it is open. A speech-to-speech model runs at most as many conversations as it
-        has slots (2 for Moshi) and queues none: a conversation that waited would hear nothing.</p>
+        has slots and queues none: a conversation that waited would hear nothing.</p>
       <p>Inside the pipeline, each stage runs as many requests at once as it has slots, and batches up to its
         batch size; the admitted requests past that wait in the stage. Both are the model's own unless
         <code>--asr.engine.max_slots</code> and <code>--asr.engine.max_batch_size</code> (or

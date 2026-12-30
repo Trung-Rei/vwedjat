@@ -261,7 +261,8 @@ static void test_events() {
 }
 
 // S2S, as Moshi's frames: each whole frame of 4 samples gives them back at half the
-// level, with a letter on even frames only; a shorter tail gives nothing.
+// level, with a letter on even frames only; a shorter tail gives nothing. A frame that
+// starts above 0.9 makes the model fail, one below -0.9 gives half a character as text.
 constexpr int kEchoFrame = 4;
 
 struct EchoRunner : ModelRunner {
@@ -271,9 +272,11 @@ struct EchoRunner : ModelRunner {
             const BatchItem & item = batch.items[i];
             StagePayload frame;
             if (item.phase != Phase::Decode && int(inputs[i].pcm.size()) == kEchoFrame) {
+                if (inputs[i].pcm[0] > 0.9f) throw std::runtime_error("echo: a sample out of range");
                 for (const float x : inputs[i].pcm) frame.pcm.push_back(0.5f * x);
                 const int64_t k = item.pos / kEchoFrame;
                 if (k % 2 == 0) frame.text = std::string(1, char('a' + k / 2 % 26));
+                if (inputs[i].pcm[0] < -0.9f) frame.text = "\xE2";
             }
             const int64_t done = item.phase == Phase::Decode ? 0 : item.pos + int64_t(inputs[i].pcm.size());
             out.push_back({item.id, frame, item.phase == Phase::Decode, done});
@@ -455,6 +458,36 @@ static void test_conversation() {
         const Conversation p = finish_conversation(asked, asked_id);
         CHECK(p.pcm.empty() && !p.processed_ms.empty());
         CHECK(p.processed_ms.back() == kEchoFrame * 1.5 * 1e3 / 24000);
+
+        // text that is not UTF-8 is repaired, and the conversation goes on
+        {
+            httplib::ws::WebSocketClient broken(ws_url(port, "?model=echo"));
+            broken.set_read_timeout(30);
+            CHECK(broken.connect());
+            CHECK(next_event(broken)["type"] == "session.created");
+            const std::string id  = next_event(broken)["response"]["id"];
+            const std::string pcm = encode_pcm16(std::vector<float>(kEchoFrame, -0.95f));
+            CHECK(broken.send(pcm.data(), pcm.size()));
+            CHECK(broken.send(json{{"type", "input_audio_buffer.commit"}}.dump()));
+            const Conversation b = finish_conversation(broken, id);
+            CHECK(b.pcm.size() == size_t(kEchoFrame));
+            CHECK(b.deltas == "\xEF\xBF\xBD" && b.transcript == b.deltas); // U+FFFD
+        }
+        // the model fails: an error without its message, then the server closes
+        {
+            httplib::ws::WebSocketClient failed(ws_url(port, "?model=echo"));
+            failed.set_read_timeout(30);
+            CHECK(failed.connect());
+            CHECK(next_event(failed)["type"] == "session.created");
+            CHECK(next_event(failed)["type"] == "response.created");
+            const std::string pcm = encode_pcm16(std::vector<float>(kEchoFrame, 0.95f));
+            CHECK(failed.send(pcm.data(), pcm.size()));
+            const json e = next_event(failed);
+            CHECK(e["type"] == "error" && e["error"]["type"] == "server_error" && e["error"]["code"] == "internal_error");
+            CHECK(e["error"]["message"].get<std::string>().find("out of range") == std::string::npos);
+            std::string msg;
+            CHECK(failed.read(msg) == httplib::ws::Fail);
+        }
     });
     stop(models);
 }
