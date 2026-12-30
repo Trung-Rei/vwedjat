@@ -246,7 +246,7 @@ src/
 tools/cli/                    the vwedjat command: serve, bench, inspect, devices
 tools/convert/                checkpoint converters (Python)
 benchmarks/                   accuracy and capacity of a running server over HTTP (Python):
-                              datasets, WER, load modes, report; test_benchmarks.py
+                              datasets, WER, load modes, report; s2s/ for speech to speech; test_*.py
 tests/                        scheduler, pipeline (threaded), model loading, graphs, layers, CPU count, WAV, metrics, downloads
 examples/monitoring/          Prometheus + Grafana with the vwedjat dashboard
 examples/vkong/               build, benchmark and serve on a rented GPU
@@ -286,7 +286,9 @@ they apply:
 Audio counts as processed when the terminal stage says so: a runner sets
 `ModelRunnerOutput::audio_done` to the samples of the request that are through the whole
 pipeline once that output is out (Nemotron's decoder: those behind the encoder chunks it
-has decoded, each sample once whatever the chunks' overlap and padding). The Coordinator
+has decoded, each sample once whatever the chunks' overlap and padding; Moshi's Mimi
+decoder: one input frame more than it has output, as the LM's first step gives none, so
+the first input frame is reported with the second). The Coordinator
 keeps the largest, never more than it received, and counts the rest of a request when it
 completes, so a model that says nothing is counted at the end of each request. A client
 that asks for it (`OmniRequest::report_progress`; `/v1/realtime?progress=true` sends it

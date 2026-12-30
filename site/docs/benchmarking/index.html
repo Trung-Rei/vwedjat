@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarking · vwedjat</title>
-  <meta name="description" content="Speed in process, and accuracy and capacity of a running server.">
+  <meta name="description" content="Measure live streams, simultaneous uploads and sustained traffic. Read latency, accuracy and capacity together.">
   <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -20,40 +20,125 @@
     <aside class="docs-nav" data-docs-nav></aside>
     <article class="prose">
       <h1>Benchmarking</h1>
-      <p class="lead">Two tools: <code>vwedjat bench</code> for the speed of a model in process, and
-        <code>python -m benchmarks</code> for accuracy and capacity of any OpenAI-compatible server under load.</p>
-
-      <h2>In process</h2>
-      <pre><code class="language-bash">vwedjat bench --model models/nemotron.gguf --device CUDA0 speech.wav  # real-time factor
-vwedjat bench --model models/nemotron.gguf --device CUDA0 --streams 8 --realtime speech.wav  # 8 live streams
-vwedjat bench --model models/moshi.gguf --device CUDA0 --streams 2 --realtime speech24k.wav  # 2 conversations</code></pre>
-      <p><code>bench</code> prints the real-time factor, the time to the first and the final text (p50, p95), and the
-        time of each stage and model step. A speech-to-speech model also gets the latency of each 80 ms frame (with
-        <code>--realtime</code>), and takes at most as many streams as it has slots. <code>--trace out.json</code> writes a trace for
-        <a href="https://ui.perfetto.dev">Perfetto</a>.</p>
-
-      <h2>Under load</h2>
-      <pre><code class="language-bash">uv venv &amp;&amp; uv pip install -r benchmarks/requirements.txt
-vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --max-running-requests 1024 --enable-metrics
-python -m benchmarks --dataset librispeech-clean --concurrency 1,8,32  # N requests in flight
-python -m benchmarks --dataset librispeech-clean --min-seconds 9.75 --max-seconds 10.25 \
-    --mode sustain --concurrency 64,128,256  # N users talking
-python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 8,32  # streaming
-python -m benchmarks --dataset librispeech-clean --mode s2s --concurrency 1,2 --sla 0.3  # speech to speech</code></pre>
-      <p>Per level: latency p50 / p90 / p95 / p99, RTFx (seconds of audio per second), WER, the share of texts equal
-        to the sample transcribed alone, and each stage's batch size and busy share (from <code>/metrics</code>).</p>
+      <p class="lead">Benchmark speech recognition (ASR) or <a href="#s2s">speech-to-speech (S2S)</a> with live audio or complete recordings.</p>
       <div class="table-scroll"><table>
-        <thead><tr><th>Mode</th><th>What it measures</th></tr></thead>
+        <thead><tr><th scope="col">ASR workload</th><th scope="col">Test</th><th scope="col">One unit of load</th></tr></thead>
         <tbody>
-          <tr><td><code>closed</code></td><td>N requests in flight</td></tr>
-          <tr><td><code>burst</code></td><td>N requests sent at once, latency includes queueing</td></tr>
-          <tr><td><code>sustain</code></td><td>N users talking without pause; the delay from the end of each utterance to its text</td></tr>
-          <tr><td><code>realtime</code></td><td>N live sessions over <code>/v1/realtime</code>; end of speech to final text</td></tr>
-          <tr><td><code>s2s</code></td><td>N live conversations with a speech-to-speech model over <code>/v1/realtime</code>, the samples as the user's side; the latency of each output frame, and the first audio. No WER: the text is the assistant's</td></tr>
+          <tr><td><a href="#live">Streaming · live audio</a></td><td><code>realtime</code></td><td>One open microphone</td></tr>
+          <tr><td><a href="#files">Offline · simultaneous uploads</a></td><td><code>burst</code></td><td>One uploaded file</td></tr>
+          <tr><td><a href="#users">Offline · clips after pauses</a></td><td><code>sustain</code></td><td>One person speaking on and off</td></tr>
         </tbody>
       </table></div>
-      <p>Past <code>--max-running-requests</code> plus <code>--max-queued-requests</code> in flight, <code>serve</code>
-        answers 503: raise them above the highest level you measure. Results go to <code>bench-results/</code>.</p>
+      <p>For example, 64 people on a live call keep 64 streams open. If your app uploads a clip only when someone stops speaking, those same 64 people may send just a few requests at once.</p>
+
+      <h2 id="setup">Set up the client</h2>
+      <p>From the repository root, install the benchmark client once. Keep this terminal for the test commands.</p>
+      <pre><code class="language-bash">uv venv
+uv pip install -r benchmarks/requirements.txt
+source .venv/bin/activate</code></pre>
+      <p>Start <strong>one server</strong> in a second terminal using the command for your workload below. The client uses <code>http://127.0.0.1:8080</code> and LibriSpeech test-clean by default. The first run downloads the dataset. For another address, add <code>--base-url</code> to the client command.</p>
+
+      <h2 id="s2s">Speech-to-speech</h2>
+      <p>Try continuous audio without a checkpoint. Start the synthetic server in the second terminal.</p>
+      <pre><code class="language-bash">python -m benchmarks.s2s.mock_server --port 8000 --max-sessions 2</code></pre>
+      <p>Run the client in the first terminal. These checks use generated audio and need no dataset or GPU.</p>
+      <pre><code class="language-bash">python -m benchmarks --task s2s --model mock --base-url http://127.0.0.1:8000 \
+  --mode realtime --scenario tone --concurrency 1,2 --warmup 1 --duration 2 --repeats 1
+python -m benchmarks --task s2s --model mock --base-url http://127.0.0.1:8000 \
+  --mode burst --scenario silence --lengths 1,2 --concurrency 1,2 --repeats 1</code></pre>
+      <p>The mock checks playback deadlines, underruns and admission handling. Its capacity is synthetic. See the <a href="https://github.com/dotieuthien/vwedjat/tree/main/benchmarks/s2s">S2S benchmark guide</a> for SGLang-Omni launches, load profiles and results. The client speaks SGLang-Omni’s realtime protocol, which the vwedjat server does not: it serves S2S with OpenAI Realtime events. To time <a href="../models/moshi/">Moshi</a> in vwedjat, run the model without a server on a 24 kHz WAV file.</p>
+      <pre><code class="language-bash">vwedjat bench --model models/moshi.gguf --device CUDA0 \
+  --streams 2 --realtime speech24k.wav</code></pre>
+      <p>An output frame is due once the next input frame is in. <strong>Frame latency</strong> is the time between the two.</p>
+
+      <h2 id="live">Streaming ASR</h2>
+      <p><strong>Server</strong> · Start <a href="../models/nemotron/">Nemotron</a> with metrics so the client can check how much audio the model processed.</p>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
+  --port 8080 --enable-metrics</code></pre>
+      <p><strong>Client</strong> · Start with one microphone, then try 16 and 64. Each stream sends 100 ms packets at speaking speed, even while it waits for text.</p>
+      <pre><code class="language-bash">python -m benchmarks --mode realtime --concurrency 1,16,64 \
+  --duration 300 --warmup 15</code></pre>
+      <p>Each load gets 15 seconds to ramp up and five minutes of continuous audio. Allow extra time for final transcripts, accuracy checks and any additional loads the client tries near the limit.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">What to read</th><th scope="col">When the clock starts</th><th scope="col">When it stops</th></tr></thead>
+        <tbody>
+          <tr><td>First text</td><td>Audio starts, including leading silence</td><td>First non-empty transcript</td></tr>
+          <tr><td>Final text</td><td>Client signals the end of audio</td><td>Final transcript arrives</td></tr>
+
+        </tbody>
+      </table></div>
+      <p><strong>Processing lag</strong> is the difference between audio sent and audio processed, in seconds. Watch whether the gap grows as the test runs.</p>
+      <div class="callout"><div class="callout-title">Can the server keep up and still feel slow?</div>
+      <p>Yes. In a <a href="../../blog/nemotron-asr-streaming/#continuous">60-second test with 1,024 streams</a>, every stream kept pace. Final P95 was 135 ms, but first text P95 was 1.37 s. The run missed the one-second target. A fast finish alone cannot establish capacity.</p></div>
+      <p>For higher loads, check <a href="../models/nemotron/">slots and VRAM</a> first. Each open session needs a slot. To test an app that reconnects after each utterance, add <code>--realtime-workload sessions</code>.</p>
+
+      <h2 id="offline">Offline ASR</h2>
+      <p><strong>Server</strong> · Stop the streaming server before starting <a href="../models/zipformer/">Zipformer</a> on the same port. Use this server for both file tests.</p>
+      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en --port 8080 --enable-metrics</code></pre>
+      <h3 id="files">Burst · simultaneous uploads</h3>
+      <p><strong>Client</strong> · Send files together in five rounds at each load. Check how long individual files take and when the last file in each round finishes.</p>
+      <pre><code class="language-bash">python -m benchmarks --mode burst --concurrency 1,16,64,128 \
+  --lengths 10,mixed --repeats 5 --seed 17</code></pre>
+      <p>Read the two profiles separately. <code>10</code> joins complete utterances and transcripts to make clips close to ten seconds. <code>mixed</code> keeps the original lengths. A long file can extend the round even when most people get their text quickly.</p>
+
+      <h3 id="users">Sustain · users who pause between phrases</h3>
+      <p>Use <code>sustain</code> when a voice activity detector (VAD) sends a recording after each phrase. The client simulates people speaking half the time and pausing the rest. Each new recording arrives on schedule, even if the previous reply is late.</p>
+      <pre><code class="language-bash">python -m benchmarks --mode sustain --concurrency 16,64,128 \
+  --speech-ratio 0.5 --duration 300 --warmup 15</code></pre>
+      <p>Watch <strong>delay</strong> from the end of speech to the transcript. It includes time spent waiting to send a request. If delay keeps growing while request latency looks fine, work is piling up before it reaches the server.</p>
+      <details><summary>My traffic is measured in requests per second</summary>
+      <p>Use random arrivals at the specified average rates. This example limits the client to 256 simultaneous requests. Report capacity in requests per second for this test.</p>
+      <pre><code class="language-bash">python -m benchmarks --mode sustain --request-rate 2,4,8,16 \
+  --max-concurrency 256</code></pre>
+      </details>
+
+      <h2 id="results">Read the results</h2>
+      <p>Open <code>results.json</code> in the run folder under <code>bench-results/</code>. Start with the status for each load. Use <code>requests.jsonl</code> to inspect individual slow or failed requests.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">Status</th><th scope="col">What it means</th><th scope="col">Next step</th></tr></thead>
+        <tbody>
+          <tr><td><strong>PASS</strong></td><td>The load met the applicable checks.</td><td>Try a higher load. If every level passed, you have a lower bound.</td></tr>
+          <tr><td><strong>FAIL</strong></td><td>A latency, delivery, accuracy or other check failed.</td><td>Read the reason printed under the row. Check <a href="../monitoring/">server metrics</a> at that load.</td></tr>
+          <tr><td><strong>INVALID</strong></td><td>The client could not produce a reliable measurement.</td><td>Check client CPU, open files and packet timing. Repeat that level before counting it.</td></tr>
+        </tbody>
+      </table></div>
+      <p><strong>P95</strong> means 95% of measurements were at or below that value. The default latency target is one second. <strong>RTFx</strong> measures seconds of audio completed per second of wall time. A high RTFx can coexist with slow individual requests.</p>
+      <h3>Offline ASR · what should I report?</h3>
+      <p>For burst, report the largest passing number of simultaneous files for each clip length. For sustain, report users at the tested speech ratio or requests per second if you set a rate. Include P95 and the test duration or round count. Use <code>capacity</code> in the results file to find the passing levels.</p>
+      <h3>Streaming ASR · which stream count should I report?</h3>
+      <p>For continuous streams, start with <code>verified_processing_capacity</code> in <code>capacity_bounds</code>. It counts loads that passed the client checks and had server evidence that processing kept up. Report the duration, first and final P95, and word error rate (WER) alongside it.</p>
+      <ul>
+      <li><code>client_sla_capacity</code> covers what the client could confirm. Without progress data, the server may have caught up only at the end.</li>
+      <li><code>processing_capacity</code> shows how many streams the server kept up with even if latency targets were missed. Use it to investigate throughput.</li>
+      </ul>
+      <p>A missing verified value means you cannot claim that capacity. Check the lower loads and the server’s progress reports. The client normally tries up to three extra levels near a boundary. Use <code>--refine 0</code> for a fixed sweep.</p>
+
+      <h2 id="checks">Check a surprising result</h2>
+      <details><summary>Audio went out on time, but processing is unverified</summary>
+      <p>With <code>--progress auto</code>, the client uses per-stream progress events and server counters. Received audio can still be queued. A final transcript alone tells you the stream ended, without showing how far behind it fell along the way.</p>
+      <p>Run one model instance without unrelated traffic. Check <code>/metrics</code> for received, processed and dropped audio plus the backlog. Metrics use the model architecture label. Two served names sharing that label cannot be separated. For another server, identify its label with <code>--metrics-model</code>.</p>
+      <p>By default, event verification needs progress from at least 99% of streams and enough processed audio to cover 99% of the requested pace. The client limits each stream’s contribution to its own pace. Conflicting evidence blocks verification. A growing backlog or dropped audio fails the level.</p>
+      </details>
+      <details><summary>Only a few streams are slow</summary>
+      <p>The client also checks individual streams. A failed session, empty transcript for speech or severely late final can fail a level. Processing lag includes the packet just sent and any unfinished model chunk. For Nemotron, 100 ms packets and 320 ms chunks can account for about 420 ms. Check the worst stream’s lag over time before changing <code>--sla-lag</code>.</p>
+      <p>By default more than 1% of packets over 50 ms late due to the client can invalidate a run. If the server holds up writes instead, the level can fail. Check the reported reason before adding client workers.</p>
+      </details>
+      <details><summary>Accuracy changes under load</summary>
+      <p>The client compares up to 16 sampled streams or recordings with the same audio sent alone. An increase above one percentage point of WER fails the default accuracy check. Check the sample coverage before generalizing. A missing baseline leaves accuracy unverified.</p>
+      <p>After changing weights, use <code>--wer-baseline-refresh</code> or supply a new <code>--checkpoint-id</code>. Use <code>--wer-baseline-pace 1</code> if recognition depends on packet timing.</p>
+      </details>
+      <details><summary>Requests return HTTP 503</summary>
+      <p>Check <code>--max-running-requests</code> and <code>--max-queued-requests</code>. Once both limits are full, new requests can be rejected. For a production test keep your deployed limits. For a throughput experiment allow enough requests to reach the load you want to measure.</p>
+      </details>
+      <details><summary>Compare one file with a batch or inspect model speed</summary>
+      <p>Use <code>closed</code> to keep a fixed number of uploads in flight. Use <code>suite</code> on a streaming server to compare uploads, live sessions and mixed traffic. The suite produces comparison tables without a capacity estimate.</p>
+      <pre><code class="language-bash">python -m benchmarks --mode closed --concurrency 1,8,32</code></pre>
+      <pre><code class="language-bash">python -m benchmarks --mode suite --quick</code></pre>
+      <p>To time the model locally without an HTTP server, replace <code>speech.wav</code> with your own file. See <a href="../monitoring/#tracing">tracing</a> to inspect individual stages.</p>
+      <pre><code class="language-bash">vwedjat bench --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
+  --streams 8 --realtime speech.wav</code></pre>
+      </details>
+      <p>For CPU, RAM, VRAM and GPU power, see <a href="../monitoring/#resources">measure resource use</a>. Run <code>python -m benchmarks --help</code> for all thresholds and options.</p>
       <nav class="pager" data-docs-pager></nav>
     </article>
     <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>

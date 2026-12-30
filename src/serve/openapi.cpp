@@ -125,12 +125,18 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
          "Send audio without pause, silence included: the assistant answers one frame for each frame it hears. "
          "Live conversations are limited to the model's slots (2 for Moshi); one more gets the busy error at once. "
          "A connection closed without a commit stops the conversation.\n\n"
+         "**With `progress=true`:** `vwedjat.input_audio.processed`: `audio_end_ms`, how much of the session's audio, "
+         "from its start, is through the model.\n\n"
          "**Both:** `error`: `error.message`. Swagger UI cannot open a WebSocket: try it from the web UI at `/`."},
         {"parameters", {{
             {"name", "model"}, {"in", "query"}, {"required", false},
             {"description", "A served ASR or S2S model (its served name or architecture); default: the first ASR model, "
                             "else the first S2S model"},
             {"schema", {{"type", "string"}, {"example", realtime_models.empty() ? json("whisper-1") : realtime_models[0]}}},
+        }, {
+            {"name", "progress"}, {"in", "query"}, {"required", false},
+            {"description", "Also send vwedjat.input_audio.processed events"},
+            {"schema", {{"type", "boolean"}, {"default", false}}},
         }}},
         {"responses", {{"101", {{"description", "Switching to the WebSocket protocol"}}}}},
     };

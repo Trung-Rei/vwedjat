@@ -19,7 +19,7 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   framework; `tests/CMakeLists.txt` registers it, linking `vwedjat_serve` if it needs WAV
   or HTTP.
 - Benchmark client tests (Python): `pip install -r benchmarks/requirements.txt`, then
-  `python -m unittest benchmarks.test_benchmarks` from the repo root.
+  `python -m unittest discover -s benchmarks -t .` from the repo root.
 - Configure hangs at `GGML_MACHINE_SUPPORTS_...`: add `-DGGML_NATIVE=OFF`.
 - Offline: `-DVWEDJAT_GGML_SOURCE_DIR=<ggml checkout>`.
 - Checkpoints go in `models/` (git-ignored), or are downloaded by `--model user/name` to

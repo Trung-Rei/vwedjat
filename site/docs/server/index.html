@@ -58,6 +58,9 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
         <code>response.output_audio_transcript.delta</code> its text. <code>input_audio_buffer.commit</code> ends the
         conversation: the rest comes out, then <code>response.output_audio_transcript.done</code> and
         <code>response.done</code>. Closing the connection without a commit stops the conversation at once.</p>
+      <p>Add <code>&amp;progress=true</code> to the URL, for either kind of session, to also get
+        <code>vwedjat.input_audio.processed</code> events. Their <code>audio_end_ms</code> says how much of the audio
+        you sent is through the model. Moshi reports its first frame together with the second.</p>
 
       <h2>Load control</h2>
       <p>Each model takes up to <code>--max-running-requests</code> requests in its pipeline at once (256 by default).

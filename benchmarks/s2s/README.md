@@ -3,7 +3,9 @@
 Use this client with a **continuous audio** model such as Moshi. It expects the
 server to return PCM even when the agent is silent. A model that stops producing
 samples while listening needs a different playback policy. The client measures
-delivery, not what the agent says. The vwedjat C++ server does not yet serve S2S.
+delivery, not what the agent says. It speaks
+SGLang-Omni's realtime protocol. The vwedjat C++ server serves S2S with OpenAI
+Realtime events, which this client does not support yet. Use `vwedjat bench` there.
 
 ## Try it without a model
 

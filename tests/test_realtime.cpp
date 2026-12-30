@@ -138,7 +138,8 @@ struct EchoRunner : ModelRunner {
                 const int64_t k = item.pos / kEchoFrame;
                 if (k % 2 == 0) frame.text = std::string(1, char('a' + k / 2 % 26));
             }
-            out.push_back({item.id, frame, item.phase == Phase::Decode});
+            const int64_t done = item.phase == Phase::Decode ? 0 : item.pos + int64_t(inputs[i].pcm.size());
+            out.push_back({item.id, frame, item.phase == Phase::Decode, done});
         }
         return out;
     }
@@ -198,6 +199,7 @@ struct Conversation {
     std::vector<float>       pcm;
     std::string              deltas, transcript;
     std::vector<std::string> errors; // error events on the way
+    std::vector<double>      processed_ms; // vwedjat.input_audio.processed, with ?progress=true
 };
 
 static Conversation finish_conversation(httplib::ws::WebSocketClient & ws, const std::string & response_id) {
@@ -212,6 +214,9 @@ static Conversation finish_conversation(httplib::ws::WebSocketClient & ws, const
         } else if (type == "response.output_audio_transcript.delta") {
             CHECK(!event["delta"].get<std::string>().empty());
             c.deltas += event["delta"].get<std::string>();
+        } else if (type == "vwedjat.input_audio.processed") {
+            CHECK(event["item_id"].is_string());
+            c.processed_ms.push_back(event["audio_end_ms"]);
         } else if (type == "error") {
             c.errors.push_back(event["error"]["message"]);
         } else {
@@ -277,6 +282,27 @@ static void test_conversation() {
         for (float & x : want) x *= 0.5f;
         CHECK(c.pcm == decode_pcm16(encode_pcm16(want)));
         CHECK(c.deltas == "abc" && c.transcript == c.deltas); // frames 0, 2, 4
+        CHECK(c.processed_ms.empty()); // not asked for
+
+        // ?progress=true: how far the input is after each frame's output, and all of it at
+        // the end, the tail that gives no output included
+        httplib::ws::WebSocketClient asked(ws_url(port, "?model=echo&progress=true"));
+        asked.set_read_timeout(30);
+        CHECK(asked.connect());
+        CHECK(next_event(asked)["type"] == "session.created");
+        const std::string asked_id = next_event(asked)["response"]["id"];
+        const std::string frame = encode_pcm16(std::vector<float>(kEchoFrame, 0.25f));
+        CHECK(asked.send(frame.data(), frame.size()));
+        CHECK(next_event(asked)["type"] == "response.output_audio.delta");
+        CHECK(next_event(asked)["type"] == "response.output_audio_transcript.delta");
+        const json processed = next_event(asked);
+        CHECK(processed["type"] == "vwedjat.input_audio.processed");
+        CHECK(processed["audio_end_ms"] == kEchoFrame * 1e3 / 24000);
+        CHECK(asked.send(frame.data(), frame.size() / 2));
+        CHECK(asked.send(json{{"type", "input_audio_buffer.commit"}}.dump()));
+        const Conversation p = finish_conversation(asked, asked_id);
+        CHECK(p.pcm.empty() && !p.processed_ms.empty());
+        CHECK(p.processed_ms.back() == kEchoFrame * 1.5 * 1e3 / 24000);
     });
     stop(models);
 }
@@ -426,7 +452,7 @@ static void test_moshi(const char * model_path, const char * ref_dir) {
     }
 
     with_server(models, [&](int port) {
-        httplib::ws::WebSocketClient ws(ws_url(port, "?model=moshi"));
+        httplib::ws::WebSocketClient ws(ws_url(port, "?model=moshi&progress=true"));
         ws.set_read_timeout(600);
         CHECK(ws.connect());
         const json created = next_event(ws);
@@ -442,6 +468,11 @@ static void test_moshi(const char * model_path, const char * ref_dir) {
         std::printf("moshi over /v1/realtime: %zu samples, text: %s\n", c.pcm.size(), c.transcript.c_str());
         CHECK(c.transcript == want_text && c.deltas == want_text);
         CHECK(c.pcm == decode_pcm16(encode_pcm16(want_pcm))); // the same samples, as PCM16
+        // output frame n answers input frame n + 1; at the end, all the audio
+        const size_t frames = c.pcm.size() / 1920;
+        CHECK(frames > 0 && c.processed_ms.size() == frames + 1);
+        for (size_t n = 0; n < frames; ++n) CHECK(c.processed_ms[n] == double(n + 2) * 80);
+        CHECK(c.processed_ms.back() == double(input.size()) * 1e3 / 24000);
     });
     stop(models);
 }

@@ -59,6 +59,6 @@ Use metrics::Span for runtime work, vwedjat bench for model throughput and pytho
 ## Verification and handoff
 
 - For fixes, reproduce the failure and add a test that catches it. For behavior changes, cover the new path and unchanged defaults.
-- For C++ changes, run `cmake --build --preset cpu-debug` and `ctest --preset cpu-debug`. For model changes, run the applicable real-checkpoint tests and check whether optional cases were skipped. For benchmark changes, run `python -m unittest benchmarks.test_benchmarks`.
+- For C++ changes, run `cmake --build --preset cpu-debug` and `ctest --preset cpu-debug`. For model changes, run the applicable real-checkpoint tests and check whether optional cases were skipped. For benchmark changes, run `python -m unittest discover -s benchmarks -t .`.
 - For site changes, preview with `python3 -m http.server 8000 --directory site`. Check changed pages, navigation, desktop/mobile layouts and both themes. Keep historical measurements tied to the code and workload that produced them.
 - Report changes, checks, known limitations and untested devices. Include reproduction commands for performance claims. Never invent missing metrics. Before a PR, review the complete diff against the intended base. Separate shared runtime changes from model policy. Follow vkong-cli for paid machines.
