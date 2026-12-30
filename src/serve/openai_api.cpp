@@ -72,11 +72,11 @@ std::string sse(const json & event) {
 // The model named in the request (by its served name or its architecture) when it
 // declares this capability, otherwise the first one that does, so clients sending
 // "whisper-1" or "tts-1" still work.
-ServedModel * pick_model(std::vector<ServedModel> & models, bool ModelCapabilities::*capability,
+ServedModel * pick_model(std::vector<ServedModel> & models, Capability capability,
                          const std::string & name) {
     ServedModel * first = nullptr;
     for (auto & m : models) {
-        if (!(m.model->capabilities().*capability)) continue;
+        if (!m.model->capabilities().supports(capability)) continue;
         if (name == m.name || name == m.model->arch()) return &m;
         if (!first) first = &m;
     }
@@ -251,7 +251,7 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
     try {
         form.stream = form_bool(field("stream", "false"), "stream");
         form.validate();
-        m = pick_model(models, &ModelCapabilities::transcription, form.model);
+        m = pick_model(models, Capability::Transcription, form.model);
         if (!m) throw ProtocolError("no model that transcribes audio is loaded", "model", "model_not_found", 404);
         client = m->client.get();
         try {
@@ -337,7 +337,7 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
     ServedModel * m = nullptr;
     try {
         body = CreateSpeechRequest::from_json(req.body);
-        m    = pick_model(models, &ModelCapabilities::speech, body.model);
+        m    = pick_model(models, Capability::Speech, body.model);
         if (!m) throw ProtocolError("no model that speaks text is loaded", "model", "model_not_found", 404);
     } catch (const ProtocolError & e) {
         return send_error(res, e);
@@ -638,10 +638,10 @@ void converse(ServedModel & m, RealtimeSocket & rt, bool report_progress) {
 ServedModel * pick_realtime_model(std::vector<ServedModel> & models, const std::string & name) {
     for (auto & m : models) {
         const ModelCapabilities c = m.model->capabilities();
-        if ((c.realtime || c.conversation) && (name == m.name || name == m.model->arch())) return &m;
+        if ((c.supports(Capability::RealtimeTranscription) || c.supports(Capability::RealtimeConversation)) && (name == m.name || name == m.model->arch())) return &m;
     }
-    ServedModel * live = pick_model(models, &ModelCapabilities::realtime, name);
-    return live ? live : pick_model(models, &ModelCapabilities::conversation, name);
+    ServedModel * live = pick_model(models, Capability::RealtimeTranscription, name);
+    return live ? live : pick_model(models, Capability::RealtimeConversation, name);
 }
 
 void realtime(std::vector<ServedModel> & models, const httplib::Request & req, httplib::ws::WebSocket & ws) {
@@ -654,7 +654,7 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
         return;
     }
     const bool report_progress = req.get_param_value("progress") == "true";
-    if (m->model->capabilities().conversation) converse(*m, rt, report_progress);
+    if (m->model->capabilities().supports(Capability::RealtimeConversation)) converse(*m, rt, report_progress);
     else transcribe_live(*m, rt, report_progress);
 }
 

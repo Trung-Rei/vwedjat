@@ -392,13 +392,12 @@ static void test_attention_wrap() {
     std::vector<float> values(2 * 3000 * 2, 1.0f);
     ggml_backend_tensor_set(cache.v[0], values.data(), 0, values.size() * sizeof(float));
     auto * ctx = gr.begin();
-    auto * gf = ggml_new_graph_custom(ctx, GraphRunner::kMaxNodes, false);
     GraphInputs in;
     auto * qkv = ggml_reshape_2d(ctx, in.f32(ctx, {0, 0, 0, 0, 7, 9, 0, 0, 0, 0, 3001, 6001}), 6, 2);
     AttentionBatch batch(ctx, in, cache, {{1, 0}, {0, 3000}}, /*rope=*/true);
     auto * out = attention(ctx, qkv, cache, 0, batch);
     ggml_set_output(out);
-    ggml_build_forward_expand(gf, out);
+    auto * gf = gr.graph(out);
     int writes = 0, softmax = 0, products = 0;
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
         const auto op = ggml_graph_node(gf, i)->op;
@@ -461,7 +460,9 @@ static void test_set_sampling() {
         uint32_t       sample_rate() const override { return 16000; }
         std::string    describe() const override { return {}; }
         PipelineConfig pipeline_config() const override { return {}; }
+        ModelCapabilities capabilities() const override { return {}; }
         std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override { return nullptr; }
+        std::unique_ptr<Scheduler> create_scheduler(const StageConfig &) const override { return nullptr; }
     } other;
     bool threw = false;
     try { moshi_s2s_streaming::set_sampling(other, {}); } catch (const std::invalid_argument &) { threw = true; }
@@ -664,7 +665,7 @@ static void test_kyutai_config(const fs::path & dir) {
     CHECK(p.dep_dim == 128 && p.dep_layers == 1 && p.dep_heads == 4 && p.dep_ffn_dim == 352 && p.acoustic_delay == 1);
     CHECK(load_pieces(*ml).size() == 4);
     const auto model = load_model(ok.string(), header_only);
-    CHECK(std::string(model->arch()) == "moshi-s2s-streaming" && model->capabilities().conversation);
+    CHECK(std::string(model->arch()) == "moshi-s2s-streaming" && model->capabilities().supports(Capability::RealtimeConversation));
 
     const auto refused = [&](const std::string & name, const std::string & config, const std::string & message) {
         const fs::path folder = write_kyutai_dir(dir / name, config);

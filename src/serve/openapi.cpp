@@ -96,8 +96,8 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
 
     // OpenAPI has no WebSocket: the upgrade request, with the protocol in the description
     const json realtime_models = [&] {
-        json ids = model_ids(models, Task::ASR);
-        for (const auto & id : model_ids(models, Task::S2S)) ids.push_back(id);
+        json ids = model_ids(models, Capability::RealtimeTranscription);
+        for (const auto & id : model_ids(models, Capability::RealtimeConversation)) ids.push_back(id);
         return ids;
     }();
     const json realtime = {

@@ -137,7 +137,7 @@ Use `Task` to select engine limits. Declare each operation the model serves in
 | `Transcription` | `transcription` | Upload a recording to `/v1/audio/transcriptions` |
 | `RealtimeTranscription` | `realtime` | Transcribe live audio over `/v1/realtime` |
 | `Speech` | `speech` | Synthesize audio at `/v1/audio/speech` |
-| `RealtimeConversation` | `conversation` | Full-duplex audio session (handler pending) |
+| `RealtimeConversation` | `conversation` | Full-duplex audio session over `/v1/realtime` |
 
 Nemotron declares both `{Capability::Transcription, Capability::RealtimeTranscription}`.
 Zipformer waits for a whole utterance and declares only `{Capability::Transcription}`.
@@ -163,7 +163,9 @@ the assistant's audio and its text. The `lm` stage feeds its own output of a fra
 into the next step (`FrameAligner`), so the Temporal Transformer and the DepFormer stay in
 one stage; stages cannot feed back into an earlier stage yet. Each stream starts with the same
 seed and samples text at temperature 0.7 with top-k 25 and audio at 0.8 with top-k 250.
-Each stage runs one graph per batch of complete frames, one frame per ready stream.
+Each stage runs one graph per batch of complete frames, one frame per ready stream: its
+scheduler (`Moshi<Stage>SessionScheduler`) uses the `chunked_session` hooks with the stage's
+chunk, one frame.
 The LM graph (`moshi_lm`) keeps the same rows through Temporal and all eight DepFormer
 steps. KV caches, convolution histories, alignment and RNG state follow the session
 slot when batch order changes. Attention updates the cache by slot and masks shorter

@@ -565,9 +565,7 @@ public:
     Task         task() const override { return Task::S2S; }
     uint32_t     sample_rate() const override { return MimiParams::sample_rate; }
     ModelCapabilities capabilities() const override {
-        ModelCapabilities c;
-        c.conversation = true;
-        return c;
+        return {Capability::RealtimeConversation};
     }
 
     std::string describe() const override {

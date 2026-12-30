@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Models · vwedjat</title>
-  <meta name="description" content="Supported models, checkpoints and pipelines.">
+  <meta name="description" content="Choose a speech model and size one server for your workload.">
   <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -20,40 +20,21 @@
     <aside class="docs-nav" data-docs-nav></aside>
     <article class="prose">
       <h1>Models</h1>
-      <p class="lead">Each model is a pipeline of stages. <code>vwedjat inspect --model M</code> prints its hparams and pipeline without loading weights.</p>
-
-      <h2>Supported models</h2>
+      <p class="lead">Choose how audio reaches your server. Guides for available models include a launch command, measured GPU memory and latency at different loads.</p>
+      <h2>Speech recognition</h2>
       <div class="table-scroll"><table>
-        <thead><tr><th>Model</th><th>Task</th><th>Checkpoint</th></tr></thead>
+        <thead><tr><th>Model</th><th>Input</th><th>What to count</th></tr></thead>
         <tbody>
-          <tr><td><a href="https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b">Nemotron 3.5 ASR Streaming 0.6B</a></td><td>speech recognition, streaming, multilingual</td><td><code>--load-format gguf</code> (Q8_0, 742 MB) or <code>--load-format safetensors</code> (F32, 2.5 GB)</td></tr>
-          <tr><td><a href="https://huggingface.co/dotieuthien/zipformer-streaming-en">Streaming Zipformer</a> (icefall, LibriSpeech)</td><td>speech recognition, streaming, English</td><td>safetensors F32, 262 MB (in review)</td></tr>
-          <tr><td><a href="https://huggingface.co/dotieuthien/zipformer-en">Zipformer</a> (icefall, LibriSpeech)</td><td>speech recognition, whole utterance, English</td><td>safetensors F32, 260 MB (in review)</td></tr>
-          <tr><td>CosyVoice3</td><td>text to speech</td><td>in progress</td></tr>
-          <tr><td><a href="https://huggingface.co/kyutai/moshiko-pytorch-bf16">Moshi</a></td><td>speech to speech, full duplex</td><td>kyutai's safetensors (BF16, 15 GB) with a <code>config.json</code>, or a Q8_0 GGUF (8.5 GB) from <code>tools/convert/moshi_to_gguf.py</code></td></tr>
+          <tr><td><a href="nemotron/">Nemotron 3.5 ASR Streaming 0.6B</a></td><td>Live multilingual audio</td><td>Open streams</td></tr>
+          <tr><td><a href="zipformer/">Zipformer</a></td><td>Complete English recordings</td><td>Files arriving at once</td></tr>
         </tbody>
       </table></div>
-
-      <h2>Pipelines</h2>
-      <div class="table-scroll"><table>
-        <thead><tr><th>Model</th><th>Stages [scheduler]</th></tr></thead>
-        <tbody>
-          <tr><td><code>nemotron-3.5-asr-streaming</code></td><td><code>asr</code> [session]</td></tr>
-          <tr><td><code>cosyvoice-3-tts-streaming</code></td><td><code>preprocessing</code> [simple] → <code>tts_engine</code> [omni] → <code>vocoder</code> [streaming_vocoder]</td></tr>
-          <tr><td><code>moshi-s2s-streaming</code></td><td><code>mimi_encoder</code> [session] → <code>lm</code> [session] → <code>mimi_decoder</code> [session]</td></tr>
-        </tbody>
-      </table></div>
-
-      <h2>Checkpoints</h2>
-      <ul>
-        <li><strong>Nemotron, GGUF:</strong> NVIDIA's <code>nemotron-3.5-asr-streaming-0.6b.q8_0.gguf</code>. Other GGUFs of this
-          model on Hugging Face use other schemas and do not load.</li>
-        <li><strong>Nemotron, safetensors:</strong> the same repo's <code>model.safetensors</code> (F32) with transformers'
-          configs; the transcripts match the GGUF's.</li>
-        <li><strong>Moshi, safetensors:</strong> kyutai's files as they are (LM, Mimi, SentencePiece model) in one folder with a
-          <code>config.json</code> of the LM's arguments and <code>"model_type": "moshi"</code>, which kyutai's repo does not have.</li>
-      </ul>
-      <p>Adding a model: see <a href="https://github.com/dotieuthien/vwedjat/blob/main/docs/development.md#add-a-model">the developer guide</a>.</p>
+      <p><a href="cohere-transcribe-2/">Cohere Transcribe 2</a> · Coming soon</p>
+      <h2>Text to speech</h2>
+      <p><a href="cosyvoice3/">CosyVoice3</a> · In development</p>
+      <p><a href="zerotts/">ZeroTTS</a> · Coming soon</p>
+      <h2>Full-duplex speech</h2>
+      <p><a href="moshi/">Moshi</a> · Live conversations on <code>/v1/realtime</code>. Count open conversations.</p>
       <nav class="pager" data-docs-pager></nav>
     </article>
     <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>

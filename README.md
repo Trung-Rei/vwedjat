@@ -5,12 +5,12 @@
   </picture>
 </p>
 
-<h3 align="center">Fast speech model serving on ggml, from a laptop to a GPU server</h3>
+<h3 align="center">vwedjat · Fast speech inference and serving with ggml</h3>
 
 <p align="center">
 | <a href="https://dotieuthien.github.io/vwedjat/docs/"><b>Documentation</b></a>
-| <a href="https://dotieuthien.github.io/vwedjat/docs/quickstart/"><b>Quick Start</b></a>
 | <a href="https://dotieuthien.github.io/vwedjat/docs/models/"><b>Models</b></a>
+| <a href="https://github.com/dotieuthien/vwedjat/releases"><b>Releases</b></a>
 | <a href="https://dotieuthien.github.io/vwedjat/blog/"><b>Blog</b></a> |
 </p>
 
@@ -20,70 +20,61 @@
 
 ---
 
-## News
+vwedjat is a lightweight C++17 inference engine for speech models built on
+[ggml](https://github.com/ggml-org/ggml). Run it on a laptop or serve many users from one GPU.
 
-- [2026/12] Offline Zipformer ASR: from one request at a time to 768 users on one RTX 3060.
-  [[Blog](https://dotieuthien.github.io/vwedjat/blog/zipformer-asr-offline/)]
-
-## About
-
-vwedjat is an inference engine for speech models, written in C++17 on
-[ggml](https://github.com/ggml-org/ggml). One binary runs a model on a laptop for a personal
-app, or behind an OpenAI-compatible server for a service with many users.
-
-- **CPU, CUDA and Metal**, through ggml, with no Python at runtime.
-- **Checkpoints as published**: a `.gguf` file, a `config.json` + safetensors folder, or a
-  Hugging Face repo, cached where vLLM and the Python tools find it.
-- **Many streams at once**: each model is a pipeline of stages, each batching on its own
-  scheduler, after the design of [SGLang-Omni](https://github.com/sgl-project/sglang-omni).
-- **OpenAI-compatible API**: `/v1/audio/transcriptions`, live transcription and live
-  conversation on `/v1/realtime`, `/v1/audio/speech`, and a web UI to try the models.
-- **Measured**: Prometheus metrics, a Grafana dashboard, and a load client for accuracy and
-  capacity on public test sets.
-
-## Getting Started
-
-Download a [release](https://github.com/dotieuthien/vwedjat/releases) (macOS on Apple silicon,
-Linux x64, Linux x64 with CUDA) and run it:
-
-```sh
-curl -fsSL https://github.com/dotieuthien/vwedjat/releases/latest/download/vwedjat-linux-x64.tar.gz | tar xz
-cd vwedjat-*-linux-x64
-./vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0
-curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav
-```
-
-Or build from source:
-
-```sh
-git clone https://github.com/dotieuthien/vwedjat && cd vwedjat
-cmake --preset cpu-release && cmake --build --preset cpu-release   # or cuda-release, metal-release
-```
-
-Open http://localhost:8080 to upload audio, or record and see the text as you speak. See
-[Installation](https://dotieuthien.github.io/vwedjat/docs/installation/),
-[Quick start](https://dotieuthien.github.io/vwedjat/docs/quickstart/) and the
-[command line](https://dotieuthien.github.io/vwedjat/docs/cli/) for more.
+- **CPU, CUDA and Metal** in a single binary per platform, with no Python runtime.
+- **Streaming and offline ASR** through an OpenAI-compatible API and a built-in web UI.
+- **Independent batching at each stage** for concurrent streams and file uploads.
+- **GGUF and safetensors** from local files or the Hugging Face Hub.
 
 ## Models
 
-| Model | Task |
-|---|---|
-| [Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | speech recognition, streaming, multilingual |
-| [Streaming Zipformer](https://huggingface.co/dotieuthien/zipformer-streaming-en) (icefall, LibriSpeech) | speech recognition, streaming, English |
-| [Zipformer](https://huggingface.co/dotieuthien/zipformer-en) (icefall, LibriSpeech) | speech recognition, whole utterance, English; long audio in chunks |
-| CosyVoice3 | text to speech (in progress) |
-| [Moshi](https://huggingface.co/kyutai/moshiko-pytorch-bf16) | speech to speech, full duplex, live on `/v1/realtime` |
+| Model | Task | Status |
+|---|---|---|
+| [Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | Streaming ASR · multilingual | [Available](https://dotieuthien.github.io/vwedjat/docs/models/nemotron/) |
+| [Zipformer](https://huggingface.co/dotieuthien/zipformer-en) | Offline ASR · English | [Available](https://dotieuthien.github.io/vwedjat/docs/models/zipformer/) |
+| Cohere Transcribe 2 | ASR | Planned |
+| CosyVoice3 | Text to speech | In development |
+| ZeroTTS | Text to speech | Planned |
+| [Moshi](https://huggingface.co/kyutai/moshiko-pytorch-bf16) | Full-duplex speech | [Available](https://dotieuthien.github.io/vwedjat/docs/models/moshi/) |
 
-The [model list](https://dotieuthien.github.io/vwedjat/docs/models/) has the checkpoints and
-pipelines.
+## Getting started
 
-## Contributing
+[Download a release](https://github.com/dotieuthien/vwedjat/releases) for Apple silicon or Linux x86-64
+(CPU or CUDA). Extract the package and open a terminal in its directory.
+See [installation](https://dotieuthien.github.io/vwedjat/docs/installation/) for build instructions and CUDA dependencies.
 
-[docs/development.md](docs/development.md) explains the runtime, the code layout and how to
-add a model; [AGENTS.md](AGENTS.md) has the checklist for a change.
+**Stream speech with Nemotron**
+
+```sh
+./vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf
+```
+
+**Or transcribe recordings with Zipformer**
+
+```sh
+./vwedjat serve --model dotieuthien/zipformer-en
+```
+
+Open [localhost:8080](http://localhost:8080) to try the model. To transcribe a 16 kHz mono WAV
+file from another terminal, run the following command.
+
+```sh
+curl -fsS http://localhost:8080/v1/audio/transcriptions -F file=@speech.wav
+```
+
+## Documentation
+
+- [Model guides](https://dotieuthien.github.io/vwedjat/docs/models/) · Devices, batch sizes and GPU memory
+- [Server API](https://dotieuthien.github.io/vwedjat/docs/server/) · File uploads and realtime WebSockets
+- [Benchmarking](https://dotieuthien.github.io/vwedjat/docs/benchmarking/) · Streaming, burst and sustained loads
+- [Metrics and tracing](https://dotieuthien.github.io/vwedjat/docs/monitoring/) · Prometheus, Grafana and Perfetto
+- [Developer guide](docs/development.md) · Architecture and adding a model
 
 ## License
 
-[MIT](LICENSE). Files ported from other projects keep their original license, named in
-their header ([Apache-2.0](licenses/Apache-2.0.txt) or MIT).
+vwedjat is licensed under the [MIT License](LICENSE). Files marked
+[Apache-2.0](licenses/Apache-2.0.txt) retain that license. Third-party code retains the
+copyright and license notices in its source files. Model weights are subject to the
+terms published by their providers.
