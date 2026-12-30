@@ -46,10 +46,10 @@ const char * to_string(Task task) {
 
 std::vector<std::string> to_strings(const ModelCapabilities & capabilities) {
     std::vector<std::string> names;
-    if (capabilities.transcription) names.push_back("transcription");
-    if (capabilities.realtime) names.push_back("realtime");
-    if (capabilities.speech) names.push_back("speech");
-    if (capabilities.conversation) names.push_back("conversation");
+    if (capabilities.supports(Capability::Transcription)) names.push_back("transcription");
+    if (capabilities.supports(Capability::RealtimeTranscription)) names.push_back("realtime");
+    if (capabilities.supports(Capability::Speech)) names.push_back("speech");
+    if (capabilities.supports(Capability::RealtimeConversation)) names.push_back("conversation");
     return names;
 }
 

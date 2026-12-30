@@ -98,7 +98,7 @@ struct FakeTts : Model {
     Task         task() const override { return Task::TTS; }
     uint32_t     sample_rate() const override { return 24000; }
     std::string  describe() const override { return ""; }
-    ModelCapabilities capabilities() const override { return {false, false, true}; }
+    ModelCapabilities capabilities() const override { return {Capability::Speech}; }
     PipelineConfig pipeline_config() const override {
         SchedulerParams voc;
         voc.first_chunk = 2;
@@ -165,7 +165,7 @@ struct FakeAsr : Model {
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return 16000; }
     std::string  describe() const override { return ""; }
-    ModelCapabilities capabilities() const override { return {true, true, false}; }
+    ModelCapabilities capabilities() const override { return {Capability::Transcription, Capability::RealtimeTranscription}; }
     PipelineConfig pipeline_config() const override {
         SchedulerParams p;
         p.chunk = 4;

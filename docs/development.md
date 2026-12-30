@@ -129,10 +129,19 @@ by `stage.params` gets the new values; every entry point (`serve`, `inspect`, `b
 A model must not read limits from anywhere but `stage.params`. The server's admission
 (`--max-running-requests`, `--max-queued-requests`) is separate from both.
 
-The server sends an endpoint only to a model that declares it in `Model::capabilities()`:
-`transcription`, `realtime`, `speech`, `conversation` (S2S: `/v1/realtime` as a live conversation).
-An offline model does not declare `realtime`: its
-`SimpleScheduler` waits for all the audio, so a speaker would see no text before the commit.
+Use `Task` to select engine limits. Declare each operation the model serves in
+`Model::capabilities()`. The server checks `supports(Capability::...)` before routing a request.
+
+| C++ capability | API and CLI name | Operation |
+| --- | --- | --- |
+| `Transcription` | `transcription` | Upload a recording to `/v1/audio/transcriptions` |
+| `RealtimeTranscription` | `realtime` | Transcribe live audio over `/v1/realtime` |
+| `Speech` | `speech` | Synthesize audio at `/v1/audio/speech` |
+| `RealtimeConversation` | `conversation` | Full-duplex audio session (handler pending) |
+
+Nemotron declares both `{Capability::Transcription, Capability::RealtimeTranscription}`.
+Zipformer waits for a whole utterance and declares only `{Capability::Transcription}`.
+Streaming the response to a file upload still uses `Transcription`.
 
 ### Models
 
@@ -278,7 +287,7 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
        without building it. The memory adds up over the keys (`bytes()`, `release()`);
      - the `Model` class, whose `pipeline_config()` lists the stages and their core schedulers,
        whose `create_scheduler()` and `create_model_runner()` build the stage's scheduler and runner,
-       and whose `capabilities()` says which endpoints it serves (`realtime` only for a model
+       and whose `capabilities()` says which endpoints it serves (`RealtimeTranscription` only for a model
        that decodes audio as it comes). An ASR model that takes whole utterances enables
        `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
        them whole;
