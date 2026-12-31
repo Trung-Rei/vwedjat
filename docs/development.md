@@ -149,7 +149,7 @@ Streaming the response to a file upload still uses `Transcription`.
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
-| Moshi 7B (`moshi-s2s-streaming`) | `mimi_encoder` [session] → `lm` [session] → `mimi_decoder` [session] | `mimi.cpp`, `lm.cpp`, `attention.cpp` |
+| Moshi 7B (`moshi-s2s-streaming`) | `mimi_encoder` [session] → `lm` [session] → `mimi_decoder` [session] | `mimi.cpp`, `lm.cpp`, `attention.cpp`, `sampling.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
@@ -180,7 +180,7 @@ Within the LM, `mimi_encoder` and `mimi_decoder`, the spans `build`, `alloc`, `u
 it, and reading the outputs back. The Temporal hidden state stays in
 the graph and each sampled id indexes the next codebook's embedding. The host reads all rows of
 text and audio IDs together. On accelerators, the host supplies one vector of
-uniform draws for batched top-k sampling (`layers/sampling.cpp`). CPU workers handle disjoint rows with
+uniform draws for batched top-k sampling (`sampling.cpp`). CPU workers handle disjoint rows with
 `pick_token` inside the graph to preserve double-precision sampling.
 Float rounding and tied logits can change seeded draws across backends. The checkpoint
 test makes it greedy (`set_sampling`) to compare with moshi-ggml.

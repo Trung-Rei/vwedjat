@@ -8,6 +8,7 @@
 //   lm.cpp                   Temporal Transformer + text head, DepFormer
 //   mimi.cpp                 Mimi codec: SEANet, transformer, RVQ, per-slot histories
 //   attention.cpp            attention over a ring of K/V per slot, RoPE
+//   sampling.cpp             top-k sampling as graph ops
 
 #pragma once
 
@@ -129,6 +130,11 @@ struct Sampling {
 // One token from n logits: the first maximum when rng is null, top_k < 2 or temp <= 0;
 // else a draw from the top_k most likely at temperature temp.
 int32_t pick_token(const float * logits, int n, float temp, int top_k, std::mt19937_64 * rng);
+
+// pick_token as graph ops: F32 logits [vocab, batch] -> I32 IDs [batch]. Pass F32 draws
+// [1, batch] in [0, 1) for a draw, or nullptr for greedy decoding.
+ggml_tensor * sample_token(ggml_context * ctx, ggml_tensor * logits, ggml_tensor * uniform,
+                           float temperature, int top_k);
 
 // Sets how a loaded moshi-s2s-streaming model picks its tokens, for the stage runners it
 // creates afterwards. Throws std::invalid_argument for another model.

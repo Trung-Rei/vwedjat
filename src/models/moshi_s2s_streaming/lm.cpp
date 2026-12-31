@@ -15,7 +15,6 @@
 #include <vwedjat/metrics.hpp>
 
 #include "core/graph.hpp"
-#include "layers/sampling.hpp"
 
 #include <algorithm>
 #include <cmath>

@@ -25,7 +25,6 @@
 #include "core/backend.hpp"
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
-#include "layers/sampling.hpp"
 #include "models/moshi_s2s_streaming/moshi_s2s_streaming.hpp"
 
 #include <algorithm>
@@ -48,6 +47,7 @@ using namespace vwedjat;
 namespace fs = std::filesystem;
 using moshi_s2s_streaming::FrameAligner;
 using moshi_s2s_streaming::pick_token;
+using moshi_s2s_streaming::sample_token;
 using moshi_s2s_streaming::Vocab;
 
 #define CHECK(cond)                                                        \

@@ -9,7 +9,6 @@ add_library(vwedjat STATIC
     core/safetensors_loader.cpp
 
     layers/mel.cpp
-    layers/sampling.cpp
 
     scheduling/scheduler.cpp
     scheduling/simple_scheduler.cpp
@@ -47,6 +46,7 @@ add_library(vwedjat STATIC
     models/moshi_s2s_streaming/attention.cpp
     models/moshi_s2s_streaming/lm.cpp
     models/moshi_s2s_streaming/mimi.cpp
+    models/moshi_s2s_streaming/sampling.cpp
 )
 add_library(vwedjat::vwedjat ALIAS vwedjat)
 

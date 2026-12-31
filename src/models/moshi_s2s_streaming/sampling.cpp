@@ -21,12 +21,12 @@
 //
 // Modified for vwedjat.
 
-#include "layers/sampling.hpp"
+#include "models/moshi_s2s_streaming/moshi_s2s_streaming.hpp"
 
 #include <algorithm>
 #include <stdexcept>
 
-namespace vwedjat {
+namespace vwedjat::moshi_s2s_streaming {
 
 ggml_tensor * sample_token(ggml_context * ctx, ggml_tensor * logits, ggml_tensor * uniform,
                            float temperature, int top_k) {
@@ -61,4 +61,4 @@ ggml_tensor * sample_token(ggml_context * ctx, ggml_tensor * logits, ggml_tensor
     return ggml_reshape_1d(ctx, gather(ids, gather(order, rank)), batch);
 }
 
-} // namespace vwedjat
+} // namespace vwedjat::moshi_s2s_streaming
